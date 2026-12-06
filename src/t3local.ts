@@ -8,6 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { redactWith } from "./redact.ts";
 
 const run = promisify(execFile);
 
@@ -32,6 +33,17 @@ function findCli(): string {
   return existsSync(shim) ? shim : "t3";
 }
 
+/** Values of secret-bearing flags in a `t3` argument list (e.g. the pairing code). */
+export function secretArgs(args: string[]): string[] {
+  const out: string[] = [];
+  args.forEach((a, i) => {
+    if (/^--(pairing-code|token|password|secret|credential)$/.test(a) && args[i + 1]) out.push(args[i + 1]!);
+    const m = a.match(/^--(?:pairing-code|token|password|secret|credential)=(.+)$/);
+    if (m) out.push(m[1]!);
+  });
+  return out;
+}
+
 export class LocalT3 {
   readonly cli: string;
   readonly home: string;
@@ -54,15 +66,19 @@ export class LocalT3 {
       });
       return stdout;
     } catch (e: any) {
-      const detail = (e.stderr || e.stdout || e.message || "").toString().trim();
+      // The subprocess can echo its arguments (a pairing code) or print credentials: redact the
+      // literal secret arguments and every known credential shape before the text goes anywhere.
+      const detail = redactWith((e.stderr || e.stdout || e.message || "").toString().trim(), secretArgs(args));
       throw new Error(`\`t3 ${args.slice(0, 2).join(" ")}\` failed: ${detail}`);
     }
   }
 
   async version(): Promise<string> {
-    const { stdout } = await run(this.cli, ["--version"], { timeout: 30_000 });
+    const { stdout } = await run(this.cli, ["--version"], { timeout: 30_000 }).catch((e: any) => {
+      throw new Error(`\`t3 --version\` failed: ${redactWith(String(e?.message ?? e), [])}`);
+    });
     const m = stdout.match(/v?(\d+\.\d+\.\d+)/);
-    if (!m) throw new Error(`cannot parse t3 version from "${stdout.trim()}"`);
+    if (!m) throw new Error(`cannot parse t3 version from "${redactWith(stdout.trim(), [])}"`);
     return m[1];
   }
 
@@ -86,7 +102,7 @@ export class LocalT3 {
     const found = byId ?? byUrl;
     if (found) return found;
     if (m) return { environmentId: m[2], label: m[1], url };
-    throw new Error(`linked, but could not read the environment id from: ${out.trim()}`);
+    throw new Error(`linked, but could not read the environment id from: ${redactWith(out.trim(), [pairingCode])}`);
   }
 
   async list(): Promise<LinkedEnvironment[]> {

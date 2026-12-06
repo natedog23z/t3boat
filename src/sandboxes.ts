@@ -40,6 +40,8 @@ import {
   DEFAULT_SIZE,
   type Size,
   displayRepo,
+  ENV_NAME_RE,
+  isCredentialEnvEntry,
   redactRepo,
   repoLabel,
   validateCreateInput,
@@ -201,8 +203,10 @@ export interface ManagerOptions {
   stateDir?: string;
   /** Provision and pair but don't link locally. Default $T3BOAT_SKIP_LINK === "1". */
   skipLink?: boolean;
-  /** Env used for guards and forwarding. Default process.env. */
+  /** Env used for guards and settings. Default process.env. */
   env?: NodeJS.ProcessEnv;
+  /** Where setup warnings go (already redacted). Default stderr. */
+  warn?: (message: string) => void;
   /** Persists one (already redacted) record file. Default: atomic write (`writeStateFile`). */
   writeState?: (file: string, json: string) => void;
   /** Reaper interval; sets the default TTL extension margin. Default $T3BOAT_REAP_INTERVAL_SECONDS, else 60. */
@@ -444,6 +448,21 @@ const warn = (msg: string) => {
   }
 };
 
+export const FORWARD_ENV_WARNING =
+  "T3BOAT_FORWARD_ENV is set but ignored: t3boat no longer forwards local env vars or credentials to sandboxes. " +
+  "Agents on a sandbox get AI credentials from boat's AI credentials proxy (dashboard: Agents & Proxying; `boat ai proxy on`) " +
+  "or the boat environment. Unset T3BOAT_FORWARD_ENV; run `t3boat doctor` to check the setup.";
+
+/**
+ * `env` without credential-like names, secret-shaped values or invalid names (see `isCredentialEnvEntry`).
+ * A backstop: `validateCreateInput` already rejects such input before any boat call.
+ */
+function withoutCredentials(env: Record<string, string> | undefined): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env ?? {}).filter(([k, v]) => typeof v === "string" && ENV_NAME_RE.test(k) && !isCredentialEnvEntry(k, v)),
+  );
+}
+
 /**
  * A record with every string redacted and `repo` in display form (owner/name for GitHub), migrated from
  * older versions: the idle-claim machinery is gone, so "claimed" goes back to "ready" (nothing was sent to
@@ -631,6 +650,10 @@ export class SandboxManager {
     this.unknownCeilingMinutes = envNumber(this.env.T3BOAT_TTL_UNKNOWN_CEILING_MINUTES) ?? DEFAULT_UNKNOWN_CEILING_MINUTES;
     this.parkedGcHours = envNumber(this.env.T3BOAT_PARKED_GC_HOURS) ?? DEFAULT_PARKED_GC_HOURS;
     this.gcIntervalMinutes = envNumber(this.env.T3BOAT_GC_INTERVAL_MINUTES) ?? DEFAULT_GC_INTERVAL_MINUTES;
+    if (this.env.T3BOAT_FORWARD_ENV !== undefined) {
+      // Name only: the variable's value (and the vars it lists) are never read or printed.
+      (opts.warn ?? warn)(FORWARD_ENV_WARNING);
+    }
     try {
       // Records written before the credential guard may hold raw (credential-bearing) URLs.
       this.store.migrateLegacy(sanitizeRecord);
@@ -783,14 +806,9 @@ export class SandboxManager {
     }
 
     progress(`creating boat sandbox ${name}`);
-    const forwarded = Object.fromEntries(
-      (this.env.T3BOAT_FORWARD_ENV ?? "")
-        .split(",")
-        .map((k) => k.trim())
-        .filter((k) => k && this.env[k])
-        .map((k) => [k, this.env[k]!]),
-    );
-    const env = { ...forwarded, ...opts.env };
+    // Local credentials never reach the VM: T3BOAT_FORWARD_ENV is ignored (see the constructor) and
+    // credential-like keys in opts.env were rejected by validateCreateInput. Strip again as a backstop.
+    const env = withoutCredentials(opts.env);
     // Everything that can fail is computed before the VM exists. The lifetime is measured from just
     // before the create call (after any pacing wait), so boat's creation time is never earlier than createdAt.
     // Queue (never fail) on boat's start limits; the wait is reported as progress.
@@ -893,8 +911,9 @@ export class SandboxManager {
     this.update(s, { phase: "installing" });
     progress(`installing t3 ${t3Version} and provider CLIs`);
     await this.boat.writeFile(id, `${SCRIPT_DIR}/install.sh`, installScript);
-    if (opts.env && Object.keys(opts.env).length) {
-      await this.boat.writeFile(id, `${SCRIPT_DIR}/env`, envFile(opts.env));
+    const vmEnv = withoutCredentials(opts.env);
+    if (Object.keys(vmEnv).length) {
+      await this.boat.writeFile(id, `${SCRIPT_DIR}/env`, envFile(vmEnv));
     }
     const install = await this.boat.exec(
       id,

@@ -16,6 +16,20 @@ export interface CommandResult {
   stderr: string;
 }
 
+/**
+ * `GET /ai-proxy` (https://docs.boat.dev/api/reference/ai-credentials/get-ai-credentials-proxy.md): the
+ * AI credentials proxy switch of the account in scope (the active wallet: you or an organization).
+ * With it on, sandboxes get placeholder AI keys and boat swaps in the real ones. Needs `account.admin`.
+ */
+export interface AiProxySettings {
+  accountId?: string;
+  /** True when `accountId` is an organization. */
+  org?: boolean;
+  enabled: boolean;
+  enabledAt?: string | null;
+  proxyUrl?: string;
+}
+
 export class BoatError extends Error {
   readonly status: number;
   readonly code: string | undefined;
@@ -212,6 +226,25 @@ export class BoatClient {
     // No retry loop: the TTL tick calls this every minute, so a failure is simply retried on the next one.
     const res = await this.request("PATCH", `/sandboxes/${encodeURIComponent(id)}`, input);
     return res.sandbox ?? res;
+  }
+
+  /** Cheapest authenticated call (one page of one sandbox): resolves when boat accepts the key. */
+  async ping(): Promise<void> {
+    await this.request("GET", "/sandboxes?limit=1", undefined, {}, 30_000);
+  }
+
+  /** The AI credentials proxy switch of the account in scope. Throws BoatError (e.g. 403 without `account.admin`). */
+  async getAiProxy(): Promise<AiProxySettings> {
+    const res = await this.request("GET", "/ai-proxy", undefined, {}, 30_000);
+    const body = res?.aiProxy ?? res;
+    if (typeof body?.enabled !== "boolean") throw new Error("boat /ai-proxy answered without a boolean `enabled` field");
+    return {
+      enabled: body.enabled,
+      ...(typeof body.accountId === "string" ? { accountId: body.accountId } : {}),
+      ...(typeof body.org === "boolean" ? { org: body.org } : {}),
+      ...(body.enabledAt !== undefined ? { enabledAt: body.enabledAt } : {}),
+      ...(typeof body.proxyUrl === "string" ? { proxyUrl: body.proxyUrl } : {}),
+    };
   }
 
   /** Permanently deletes the sandbox and its snapshots. */

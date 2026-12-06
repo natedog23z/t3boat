@@ -1,14 +1,16 @@
 // t3boat CLI: the same operations as the MCP tools, for testing and cron.
 //   t3boat create [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>] [--idle <min>] [--ttl <min>]
 //                 [--max-ttl <min>] [--access <mode>]   (--idle is deprecated: accepted, no effect)
-//   t3boat list | destroy <id> [--force] | exec <id> <command> | reap | gc | doctor
+//   t3boat list | destroy <id> [--force] | exec <id> <command> | reap | gc | doctor [--strict]
 // `reap` runs one TTL/park tick and then the GC (which skips itself when it ran within its interval);
 // `gc` runs the GC now, ignoring the interval (still one at a time under its lock).
 import { parseArgs } from "node:util";
 import { BoatClient } from "./boat.ts";
 import type { Size } from "./guards.ts";
-import { errorMessage, redact, redactDeep } from "./redact.ts";
+import { formatDoctor, runDoctor } from "./doctor.ts";
+import { errorMessage, redact, redactedText } from "./redact.ts";
 import { SandboxManager, validateMinutes } from "./sandboxes.ts";
+import { LocalT3 } from "./t3local.ts";
 
 /** A plain number of minutes ("30", "90.5"); anything else ("30m", "", "1e3") is rejected. */
 function parseMinutes(flag: string, value: string | undefined): number | undefined {
@@ -17,7 +19,25 @@ function parseMinutes(flag: string, value: string | undefined): number | undefin
   return Number(value);
 }
 
-const { positionals, values } = parseArgs({
+// Node prints uncaught errors raw (message and stack can echo arguments): report them redacted instead.
+const die = (e: unknown) => {
+  process.stderr.write(`[t3boat] error: ${errorMessage(e)}\n`);
+  process.exit(1);
+};
+process.on("uncaughtException", die);
+process.on("unhandledRejection", die);
+
+/** parseArgs, with its errors (which quote the offending argument) redacted. */
+function parseCli() {
+  try {
+    return parseArgs(cliOptions);
+  } catch (e) {
+    process.stderr.write(`[t3boat] ${errorMessage(e)}\nusage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]\n`);
+    process.exit(2);
+  }
+}
+
+const cliOptions = {
   allowPositionals: true,
   options: {
     repo: { type: "string" },
@@ -29,15 +49,34 @@ const { positionals, values } = parseArgs({
     "max-ttl": { type: "string" },
     access: { type: "string" },
     "keep-alive": { type: "boolean" },
+    strict: { type: "boolean" },
     force: { type: "boolean" },
   },
-});
+} as const;
+const { positionals, values } = parseCli();
 const [cmd, ...rest] = positionals;
 // Everything printed goes through the redactor.
 const log = (m: string) => process.stderr.write(`[t3boat] ${redact(m)}\n`);
-const print = (v: unknown) => console.log(redact(JSON.stringify(redactDeep(v), null, 2)));
+const print = (v: unknown) => console.log(redactedText(v));
 
 const apiKey = process.env.BOAT_API_KEY;
+if (cmd === "doctor") {
+  // Runs without a key too, and never builds a SandboxManager (no state migration, no warnings twice).
+  try {
+    const report = await runDoctor({
+      boat: apiKey ? new BoatClient(apiKey, process.env.BOAT_API_BASE) : undefined,
+      t3: new LocalT3(),
+      env: process.env,
+      strict: values.strict === true || process.env.T3BOAT_DOCTOR_STRICT === "1",
+    });
+    print(report);
+    process.stderr.write(`${redact(formatDoctor(report))}\n`);
+    process.exit(report.ok ? 0 : 1);
+  } catch (e) {
+    log(`doctor failed: ${errorMessage(e)}`);
+    process.exit(1);
+  }
+}
 if (!apiKey) {
   log("BOAT_API_KEY is not set");
   process.exit(1);
@@ -46,15 +85,6 @@ const m = new SandboxManager(new BoatClient(apiKey, process.env.BOAT_API_BASE));
 
 try {
   switch (cmd) {
-    case "doctor": {
-      const out: Record<string, unknown> = { t3Cli: m.t3.cli, t3Home: m.t3.home };
-      out.t3Version = await m.t3.version().catch((e) => `error: ${e.message}`);
-      out.linkedEnvironmentsEnabled = m.t3.linkedEnvironmentsEnabled();
-      out.links = await m.t3.list().catch((e) => `error: ${e.message}`);
-      out.boat = await m.boat.listSandboxes("t3boat=1").then((s) => `ok, ${s.length} labelled sandbox(es)`, (e) => `error: ${e.message}`);
-      print(out);
-      break;
-    }
     case "create": {
       // Parsed and range-checked before any VM is created.
       const minutes = {
@@ -99,7 +129,7 @@ try {
       break;
     }
     default:
-      log("usage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor");
+      log("usage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]");
       process.exit(2);
   }
 } catch (e) {
