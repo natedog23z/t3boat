@@ -130,8 +130,10 @@ describe("TTL extension", () => {
     assert.ok(ttl <= 9 * 60 && ttl >= 9 * 60 - 5, String(ttl));
 
     // At the ceiling: no PATCH, logged once across ticks.
-    m.update(s, { createdAt: iso(Date.now() - 59.5 * MIN) });
-    boat.info[s.sandboxId] = { archiveAfter: iso(Date.now() + 0.5 * MIN) };
+    const t0 = Date.now();
+    m.update(s, { createdAt: iso(t0 - 59.5 * MIN) });
+    // one second inside the ceiling (createdAt + 60 min), so no pull-back either
+    boat.info[s.sandboxId] = { archiveAfter: iso(t0 + 0.5 * MIN - 1000) };
     const { logs, log } = collect();
     await m.reap(log);
     await m.reap(log);
@@ -265,11 +267,20 @@ describe("a thread waiting on the user is not idle", () => {
     const check = (messages: unknown[], pendingRequestCount = 0) =>
       JSON.parse(
         execFileSync("jq", ["-c", ATTENTION_JQ], {
-          input: JSON.stringify({ thread: { threadId: "t1", pendingRequestCount }, messages, error: null }),
+          input: JSON.stringify({ thread: { threadId: "t1", status: "completed", settled: false, latestRunId: "r1", activeRunId: null, updatedAt: "2026-01-01T00:00:00.000Z", pendingRequestCount }, messages, error: null }),
         }).toString(),
       );
     const a = (text: string) => ({ role: "assistant", runId: "r", text });
-    assert.deepEqual(check([a("Should I also update the docs?")]), { threadId: "t1", pendingRequestCount: 0, endedWithQuestion: true });
+    assert.deepEqual(check([a("Should I also update the docs?")]), {
+      threadId: "t1",
+      status: "completed",
+      settled: false,
+      latestRunId: "r1",
+      activeRunId: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      pendingRequestCount: 0,
+      endedWithQuestion: true,
+    });
     assert.equal(check([a("Want **this**?**\n")]).endedWithQuestion, true);
     assert.equal(check([a("Is it `x`?`")]).endedWithQuestion, true);
     assert.equal(check([a("Done. Tests pass.")]).endedWithQuestion, false);
@@ -625,12 +636,12 @@ describe("gap 2: deleting needs a complete scan", () => {
     const out = execFileSync("bash", ["-c", threadAttentionCommand(["good", "bad"])], { env: { HOME: home, PATH: process.env.PATH } }).toString();
     const rows = out.trim().split("\n").map((l) => JSON.parse(l));
     assert.deepEqual(rows, [
-      { threadId: "good", pendingRequestCount: 0, endedWithQuestion: true },
+      { threadId: "good", status: null, settled: null, latestRunId: null, activeRunId: null, updatedAt: null, pendingRequestCount: 0, endedWithQuestion: true },
       { threadId: "bad", t3boatError: true },
     ]);
   });
 
-  it("the thread list command marks a failed project listing (GNU find + bash + jq + stub t3)", { skip: !hasGnuFind() && "needs GNU find and jq" }, () => {
+  it("the thread list command marks a failed project listing (bash + jq + stub t3)", { skip: !hasJq() && "jq not installed" }, () => {
     const home = join(state.dir, "home2");
     for (const d of ["proj/.git", "notproj/.git", "broken/.git", ".local/bin"]) mkdirSync(join(home, d), { recursive: true });
     writeFileSync(
@@ -638,21 +649,12 @@ describe("gap 2: deleting needs a complete scan", () => {
       `#!/usr/bin/env bash\ncase "$5" in\n  */proj) echo '[{"threadId":"a","status":"running"}]' ;;\n  */notproj) echo "No T3 Code project matches '$5'." >&2; exit 1 ;;\n  *) echo "database locked" >&2; exit 1 ;;\nesac\n`,
       { mode: 0o755 },
     );
-    const out = execFileSync("bash", ["-c", threadListCommand], { env: { HOME: home, PATH: process.env.PATH } }).toString();
+    const out = execFileSync("bash", ["-c", threadListCommand()], { env: { HOME: home, PATH: process.env.PATH } }).toString();
     const rows = JSON.parse(out);
     assert.ok(rows.some((r: any) => r.threadId === "a"));
     assert.ok(rows.some((r: any) => r.t3boatListError === true), out);
   });
 });
-
-function hasGnuFind() {
-  try {
-    execFileSync("find", [".", "-maxdepth", "0", "-printf", "x"], { stdio: "ignore" });
-    return hasJq();
-  } catch {
-    return false;
-  }
-}
 
 describe("gap 3: a delete re-checks the record it was decided on", () => {
   it("another manager recording activity between the idle scan and the delete aborts the delete", async () => {
@@ -832,5 +834,218 @@ describe("gap 6: deletions are never undone", () => {
     failOn = undefined;
     assert.equal(store.migrateLegacy((r) => r), 1);
     assert.deepEqual(store.readAll().map((r) => r.sandboxId), ["sbx_2"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Regression tests for QA round 2 on 2381f7a.
+
+describe("round 2 / 1: project discovery fails closed", () => {
+  function stubHome(name: string) {
+    const home = join(state.dir, name);
+    mkdirSync(join(home, "active checkout", ".git"), { recursive: true });
+    mkdirSync(join(home, "notproj", ".git"), { recursive: true });
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    writeFileSync(
+      join(home, ".local", "bin", "t3"),
+      `#!/usr/bin/env bash\ncase "$5" in\n  *"/active checkout") echo '[{"threadId":"a","status":"waiting"}]' ;;\n  *) echo "No T3 Code project matches '$5'." >&2; exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    return home;
+  }
+  const run = (home: string, dirs: string[] = []) =>
+    JSON.parse(execFileSync("bash", ["-c", threadListCommand(dirs)], { env: { HOME: home, PATH: process.env.PATH } }).toString());
+
+  it("keeps a checkout path with spaces whole", { skip: !hasJq() && "jq not installed" }, () => {
+    const rows = run(stubHome("h1"));
+    assert.deepEqual(rows, [{ threadId: "a", status: "waiting" }, { t3boatProjectsScanned: 1 }]);
+  });
+
+  it("a failing find is reported, and the recorded checkout is still listed", { skip: !hasJq() && "jq not installed" }, () => {
+    const home = stubHome("h2");
+    writeFileSync(join(home, ".local", "bin", "find"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    assert.deepEqual(run(home), [{ t3boatListError: true }, { t3boatProjectsScanned: 0 }]);
+    assert.deepEqual(run(home, [join(home, "active checkout")]), [
+      { threadId: "a", status: "waiting" },
+      { t3boatListError: true },
+      { t3boatProjectsScanned: 1 },
+    ]);
+  });
+
+  it("the scan passes the recorded checkout dir to the VM", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, { workspacePath: "/home/user/my repo" });
+    await m.reap();
+    assert.ok(boat.commands.some((c) => c.includes("thread list") && c.includes("for d in '/home/user/my repo'; do")));
+    assert.ok(s);
+  });
+
+  it("zero projects on a sandbox with a checkout is not idle", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, { workspacePath: "/home/user/repo", sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+    boat.projects[s.sandboxId] = 0;
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+  });
+
+  it("zero projects on a sandbox that had threads is not idle", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, { sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+    boat.projects[s.sandboxId] = 0;
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+  });
+
+  it("zero projects on a repo-less sandbox that never ran a thread is still reaped as forgotten", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, { createdAt: iso(Date.now() - 31 * MIN) });
+    boat.projects[s.sandboxId] = 0;
+    await m.reap();
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+  });
+
+  it("output without the project count (truncated) is not idle", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, { createdAt: iso(Date.now() - 31 * MIN) });
+    boat.listResult[s.sandboxId] = { exitCode: 0, stdout: "[]", stderr: "" };
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+  });
+});
+
+describe("round 2 / 2: the idle decision uses one consistent snapshot", () => {
+  const old = () => ({ sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+  const listed: ThreadRow[] = [{ threadId: "t1", status: "completed", settled: false, latestRunId: "r1", updatedAt: "2026-01-01T00:00:00.000Z" }];
+
+  for (const [what, change] of [
+    ["status", { status: "running" }],
+    ["latest run", { latestRunId: "r2" }],
+    ["updatedAt", { updatedAt: "2026-01-01T00:00:05.000Z" }],
+    ["active run", { activeRunId: "r2" }],
+  ] as const) {
+    it(`a thread whose ${what} changed during the question check keeps the sandbox`, async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m, old());
+      boat.threads[s.sandboxId] = listed;
+      boat.attention[s.sandboxId] = JSON.stringify({
+        ...boat.showRow(listed[0]),
+        ...change,
+        threadId: "t1",
+        pendingRequestCount: 0,
+        endedWithQuestion: false,
+      });
+      await m.reap();
+      assert.deepEqual(boat.deleted, []);
+      assert.ok(Date.now() - Date.parse(records()[0]!.lastBusyAt!) < 5000);
+    });
+  }
+
+  it("an unchanged idle thread is still reaped (after a final rescan)", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, old());
+    boat.threads[s.sandboxId] = listed;
+    await m.reap();
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+    assert.equal(boat.commands.filter((c) => c.includes("thread list")).length, 2);
+  });
+
+  it("a thread that starts before the delete (final rescan) keeps the sandbox and releases the claim", async () => {
+    const boat = new FakeBoat();
+    let s!: ManagedSandbox;
+    const m = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test" },
+      hooks: { beforeFinalScan: () => (boat.threads[s.sandboxId] = running) },
+    });
+    s = await ready(m, old());
+    boat.threads[s.sandboxId] = listed;
+    const { logs, log } = collect();
+    await m.reap(log);
+    assert.deepEqual(boat.deleted, []);
+    const rec = records()[0]!;
+    assert.equal(rec.phase, "ready");
+    assert.equal(rec.reapClaim, undefined);
+    assert.ok(Date.now() - Date.parse(rec.lastBusyAt!) < 5000);
+    assert.ok(logs.some((l) => /became busy before deletion/.test(l)), logs.join("\n"));
+    // and the next tick does not treat it as "destroying"
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+  });
+
+  it("a final rescan that fails keeps the sandbox", async () => {
+    const boat = new FakeBoat();
+    let s!: ManagedSandbox;
+    const m = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test" },
+      hooks: { beforeFinalScan: () => (boat.listResult[s.sandboxId] = { exitCode: 1, stdout: "", stderr: "boom" }) },
+    });
+    s = await ready(m, old());
+    boat.threads[s.sandboxId] = listed;
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.phase, "ready");
+  });
+});
+
+describe("round 2 / 3: a deadline past the ceiling is pulled back on every tick", () => {
+  it("after a late PATCH whose correction failed, the next healthy tick pulls it back", async () => {
+    const boat = new FakeBoat();
+    boat.applyDelaysMs = [70_000];
+    const realUpdate = boat.updateSandbox.bind(boat);
+    let calls = 0;
+    boat.updateSandbox = async (id, input) => {
+      calls++;
+      if (calls === 2) throw new Error(`boat 503 unavailable token ghp_${"Xy1".repeat(10)}`);
+      return realUpdate(id, input);
+    };
+    const m = manager(boat, { T3BOAT_TTL_HARD_CEILING_MINUTES: "60" });
+    const s = await ready(m, { createdAt: iso(Date.now() - 50 * MIN) }, { ttlMinutes: 30 });
+    const ceilingAt = Date.parse(s.createdAt) + 60 * MIN;
+    boat.threads[s.sandboxId] = running;
+    boat.info[s.sandboxId] = { archiveAfter: iso(Date.now() + 5 * MIN) };
+    const { logs, log } = collect();
+    await m.reap(log);
+    assert.equal(calls, 2); // extension (applied late) + failed correction
+    assert.ok(logs.some((l) => /could not pull/.test(l)), logs.join("\n"));
+    assert.ok(logs.every((l) => !l.includes("ghp_")));
+    // boat now reports the late deadline, past the ceiling
+    const over = Date.now() + 70_000 + boat.updates[0]!.input.ttlSeconds * 1000;
+    assert.ok(over > ceilingAt);
+    boat.info[s.sandboxId] = { archiveAfter: iso(over) };
+    // next tick, sandbox idle this time (not busy): still corrected
+    boat.threads[s.sandboxId] = [];
+    await m.reap(log);
+    const fix = boat.updates.at(-1)!;
+    assert.equal(fix.input.extendOnly, undefined);
+    assert.ok(Date.now() + fix.input.ttlSeconds * 1000 <= ceilingAt, String(fix.input.ttlSeconds));
+    assert.ok(Date.parse(records()[0]!.expiresAt!) <= ceilingAt);
+  });
+
+  it("keeps retrying while the pull-back fails, and logs redacted", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat, { T3BOAT_TTL_HARD_CEILING_MINUTES: "60" });
+    const s = await ready(m, {}, { ttlMinutes: 30 });
+    boat.threads[s.sandboxId] = running;
+    boat.info[s.sandboxId] = { archiveAfter: iso(Date.parse(s.createdAt) + 90 * MIN) };
+    boat.updateError = new Error("boat 500 https://u:secret@boat.test");
+    const { logs, log } = collect();
+    await m.reap(log);
+    await m.reap(log);
+    assert.equal(logs.filter((l) => /past its ceiling and pulling it back failed/.test(l)).length, 2);
+    assert.ok(logs.every((l) => !l.includes("secret")));
+    boat.updateError = undefined;
+    await m.reap(log);
+    assert.equal(boat.updates.length, 1);
+    assert.equal(boat.updates[0]!.input.extendOnly, undefined);
   });
 });

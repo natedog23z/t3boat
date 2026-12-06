@@ -44,6 +44,8 @@ export class FakeBoat implements BoatApi {
   updateError: Error | undefined;
   /** Per PATCH (in order): how long after the call boat applies the relative TTL. Default 0. */
   applyDelaysMs: number[] = [];
+  /** Projects the fake thread list reports as listed, per sandbox id (default 1). */
+  projects: Record<string, number> = {};
   /** Replaces the whole `t3 thread list` result, per sandbox id. */
   listResult: Record<string, CommandResult> = {};
   private next = 1;
@@ -95,15 +97,30 @@ export class FakeBoat implements BoatApi {
     }
     if (command.includes("auth pairing create")) return { exitCode: 0, stdout: '{"credential":"PAIRCODE"}', stderr: "" };
     if (command.includes("thread list") && this.listResult[id]) return this.listResult[id]!;
-    if (command.includes("thread list")) return { exitCode: 0, stdout: JSON.stringify(this.threads[id] ?? []), stderr: "" };
+    if (command.includes("thread list")) {
+      // Like the real command: thread rows, then how many projects were listed (one checkout).
+      return { exitCode: 0, stdout: JSON.stringify([...(this.threads[id] ?? []), { t3boatProjectsScanned: this.projects[id] ?? 1 }]), stderr: "" };
+    }
     if (command.includes("thread show")) {
       if (this.attention[id] !== undefined) return { exitCode: 0, stdout: this.attention[id]!, stderr: "" };
-      // Default: every requested thread was read and did not end with a question.
+      // Default: every requested thread was re-read unchanged and did not end with a question.
       const ids = [...(command.match(/for t in (.*?); do/)?.[1] ?? "").matchAll(/'([^']*)'/g)].map((m) => m[1]);
-      const stdout = ids.map((t) => JSON.stringify({ threadId: t, pendingRequestCount: 0, endedWithQuestion: false })).join("\n");
+      const stdout = ids
+        .map((t) => {
+          const row = (this.threads[id] ?? []).find((r) => r.threadId === t);
+          return JSON.stringify({ ...this.showRow(row), threadId: t, pendingRequestCount: 0, endedWithQuestion: false });
+        })
+        .join("\n");
       return { exitCode: 0, stdout, stderr: "" };
     }
     return { exitCode: 0, stdout: "", stderr: "" };
+  }
+
+  /** The fields `t3 thread show` reports for a listed thread (as the attention check echoes them). */
+  showRow(row: ThreadRow | undefined): Record<string, unknown> {
+    if (!row) return {};
+    const { status, settled, latestRunId, updatedAt } = row;
+    return { status, settled, latestRunId, updatedAt, activeRunId: null };
   }
 
   async execDetached(id: string, command: string): Promise<string | undefined> {

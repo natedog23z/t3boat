@@ -156,21 +156,38 @@ export function pairingCommand(label: string): string {
 /** Row `threadListCommand` emits when listing a project failed: the scan is then incomplete. */
 export const THREAD_LIST_ERROR = "t3boatListError";
 
+/** Row `threadListCommand` emits last: how many directories were listed as T3 projects. */
+export const PROJECTS_SCANNED = "t3boatProjectsScanned";
+
 /**
  * Thread statuses on the VM; busy ones keep the sandbox alive.
- * `t3 thread list` is per project: try every checkout under $HOME (depth 1-2), merge, dedupe. A checkout
- * that is not a T3 project is skipped (T3 says "No T3 Code project matches"); any other failure adds a
- * `{"t3boatListError": true}` row, so a failed listing is never mistaken for "no threads". If jq fails,
- * the command exits non-zero.
+ * `t3 thread list` is per project. The command lists `knownDirs` (the checkout t3boat made) plus every
+ * checkout under $HOME (depth 1-2) found with `find -print0`, so paths with spaces or newlines stay whole.
+ * - A directory that is not a T3 project is skipped (T3 says "No T3 Code project matches").
+ * - Any other listing failure, and a failing `find`, add a `{"t3boatListError": true}` row.
+ * - The last row is `{"t3boatProjectsScanned": n}`; without it the output is incomplete.
+ * The command exits non-zero if a temp file can't be made or jq fails. Rows are merged and deduplicated
+ * by threadId; marker rows (no threadId) are kept as they are.
  */
-export const threadListCommand = [
-  `export PATH="$HOME/.local/bin:$PATH"; t3b_err=$(mktemp) || exit 1;`,
-  `{ for d in $(find "$HOME" -mindepth 2 -maxdepth 3 -name .git -not -path "*/.*/*" -printf "%h\\n" 2>/dev/null | sort -u); do`,
-  `if t3b_out=$(t3 thread list --json --project "$d" --base-dir "$HOME/.t3" 2>"$t3b_err"); then printf '%s\\n' "$t3b_out";`,
-  `elif grep -q "No T3 Code project matches" "$t3b_err"; then :;`,
-  `else echo '[{"${THREAD_LIST_ERROR}":true}]'; fi; done; echo "[]"; }`,
-  `| jq -s "add | unique_by(.threadId)"; t3b_rc=$?; rm -f "$t3b_err"; exit $t3b_rc`,
-].join(" ");
+export function threadListCommand(knownDirs: string[] = []): string {
+  const known = knownDirs.filter((d) => d && !d.includes("\0")).map(sh).join(" ");
+  return [
+    `export PATH="$HOME/.local/bin:$PATH";`,
+    `t3b_err=$(mktemp) && t3b_found=$(mktemp) && t3b_dirs=$(mktemp) || exit 1;`,
+    `t3b_findfail=; find "$HOME" -mindepth 2 -maxdepth 3 -name .git -not -path '*/.*/*' -print0 >"$t3b_found" 2>/dev/null || t3b_findfail=1;`,
+    `{ for d in ${known}; do printf '%s\\0' "$d"; done;`,
+    `while IFS= read -r -d '' g; do printf '%s\\0' "\${g%/.git}"; done <"$t3b_found"; } | sort -zu >"$t3b_dirs" || t3b_findfail=1;`,
+    `t3b_n=0;`,
+    `{ if [ -n "$t3b_findfail" ]; then echo '[{"${THREAD_LIST_ERROR}":true}]'; fi;`,
+    `while IFS= read -r -d '' d; do`,
+    `if t3b_out=$(t3 thread list --json --project "$d" --base-dir "$HOME/.t3" 2>"$t3b_err"); then printf '%s\\n' "$t3b_out"; t3b_n=$((t3b_n+1));`,
+    `elif grep -q "No T3 Code project matches" "$t3b_err"; then :;`,
+    `else echo '[{"${THREAD_LIST_ERROR}":true}]'; fi; done <"$t3b_dirs";`,
+    `echo "[{\\"${PROJECTS_SCANNED}\\":$t3b_n}]"; }`,
+    `| jq -s 'add | (map(select(.threadId != null)) | unique_by(.threadId)) + map(select(.threadId == null))';`,
+    `t3b_rc=$?; rm -f "$t3b_err" "$t3b_found" "$t3b_dirs"; exit $t3b_rc`,
+  ].join(" ");
+}
 
 /**
  * Run statuses that keep a sandbox alive. These are T3 Code's run statuses (`OrchestrationV2RunStatus`,
@@ -259,12 +276,17 @@ const THREAD_ID_RE = /^[A-Za-z0-9:%._-]{1,300}$/;
 /**
  * For each thread: whether its last message is an assistant message ending in a question mark, and its
  * pending request count. The question test runs in jq on the VM, so message text never leaves it.
- * Prints one JSON object per line: {threadId, pendingRequestCount, endedWithQuestion}, or
+ * Also re-reads the thread's current status, run ids and updatedAt, so the caller can tell whether the
+ * thread changed since the list snapshot.
+ * Prints one JSON object per line: {threadId, status, settled, latestRunId, activeRunId, updatedAt,
+ * pendingRequestCount, endedWithQuestion}, or
  * {threadId, t3boatError: true} when that thread could not be read. Ids that fail validation get no line
  * (the caller treats a missing line as an incomplete scan).
  */
 export const ATTENTION_JQ =
-  '(.messages // [] | last) as $m | {threadId: .thread.threadId, pendingRequestCount: (.thread.pendingRequestCount // 0),' +
+  '(.messages // [] | last) as $m | {threadId: .thread.threadId, status: .thread.status, settled: .thread.settled,' +
+  ' latestRunId: .thread.latestRunId, activeRunId: .thread.activeRunId, updatedAt: .thread.updatedAt,' +
+  ' pendingRequestCount: (.thread.pendingRequestCount // 0),' +
   ' endedWithQuestion: (($m.role // "") == "assistant" and (($m.text // "") | test("[?？][\\\\s*_`\\"\')\\\\]]*$")))}';
 
 export function threadAttentionCommand(threadIds: string[]): string {

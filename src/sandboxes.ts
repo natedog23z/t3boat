@@ -10,6 +10,7 @@ import type { BoatClient, BoatSandbox } from "./boat.ts";
 import {
   ATTENTION_ERROR,
   MAX_ATTENTION_CHECKS,
+  PROJECTS_SCANNED,
   SCRIPT_DIR,
   THREAD_LIST_ERROR,
   T3_PORT,
@@ -175,6 +176,8 @@ export interface ManagerOptions {
 export interface ManagerHooks {
   /** Called right before the reaper claims a sandbox for deletion (to interleave another manager). */
   beforeClaim?: (s: ManagedSandbox) => void;
+  /** Called after an idle claim, right before the final pre-delete scan. */
+  beforeFinalScan?: (s: ManagedSandbox) => void;
 }
 
 const LABEL = "t3boat";
@@ -669,40 +672,54 @@ export class SandboxManager {
   }
 
   /**
-   * Reads thread statuses on the VM and records activity. `busy`: a thread is running or waits on the user
-   * (pending question, user input or approval); waiting on the user is not idle, refreshes lastBusyAt and
-   * counts for TTL extension. `known` is false when any part of the scan failed or was incomplete (a project
-   * listing failed, a row was malformed, a question check failed or was skipped): callers must then treat
-   * the sandbox as busy. Throws on transport errors and unparseable output (also "not known").
+   * Reads thread statuses on the VM without writing state. `busy`: a thread is running or waits on the user
+   * (pending question, user input or approval). `known` is false when any part of the scan failed or was
+   * incomplete: discovery failed, no project was found on a sandbox that has a checkout or ever had threads,
+   * a project listing failed, a row was malformed, or a question check failed, was skipped or found the
+   * thread changed since the list snapshot. Callers must then treat the sandbox as busy. Throws on transport
+   * errors and unparseable output (also "not known").
    */
-  async refresh(s: ManagedSandbox): Promise<ActivityScan> {
-    const r = await this.boat.exec(s.sandboxId, threadListCommand, 30);
+  async scanThreads(s: ManagedSandbox): Promise<ActivityScan & { threads: ThreadInfo[] }> {
+    const knownDirs = s.workspacePath ? [s.workspacePath] : [];
+    const r = await this.boat.exec(s.sandboxId, threadListCommand(knownDirs), 60);
     if (r.exitCode !== 0) throw new Error(`thread list failed (exit ${r.exitCode}): ${r.stderr || r.stdout}`);
     const parsed: unknown = JSON.parse(r.stdout);
     if (!Array.isArray(parsed)) throw new Error("thread list did not return a JSON array");
     let known = true;
+    let projects: number | undefined;
     const rows: Record<string, unknown>[] = [];
-    for (const t of parsed) {
-      if (!t || typeof t !== "object" || (t as any)[THREAD_LIST_ERROR] === true || typeof (t as any).threadId !== "string" || (t as any).status == null) {
+    for (const t of parsed as any[]) {
+      if (t && typeof t === "object" && typeof t[PROJECTS_SCANNED] === "number" && t.threadId === undefined) {
+        projects = t[PROJECTS_SCANNED];
+        continue;
+      }
+      if (!t || typeof t !== "object" || t[THREAD_LIST_ERROR] === true || typeof t.threadId !== "string" || t.status == null) {
         known = false;
         continue;
       }
-      rows.push(t as Record<string, unknown>);
+      rows.push(t);
     }
+    // Missing count: truncated output. Zero projects where there must be one: discovery did not work.
+    if (projects === undefined) known = false;
+    else if (projects === 0 && (s.workspacePath || s.projectId || s.sawThread || (s.threads?.length ?? 0) > 0)) known = false;
+
     const threads: ThreadInfo[] = rows.map((t) => ({
       threadId: String(t.threadId),
       ...(typeof t.title === "string" ? { title: t.title } : {}),
       status: String(t.status),
       ...(isAwaitingInput(t) ? { awaitingInput: true } : {}),
     }));
-    // A turn that ended with a plain-text question is listed as "completed": check its last message.
-    // Every candidate must be checked successfully, or the scan is incomplete.
-    const candidates = rows.filter((t) => !isBusyThread(t) && !isAwaitingInput(t) && mayEndWithQuestion(t)).map((t) => String(t.threadId));
+    let changed = false;
+    // A turn that ended with a plain-text question is listed as "completed": check its last message, and
+    // re-read its status at the same time. Every candidate must be checked successfully and still be the
+    // same idle thread, or the scan is not proof of idleness.
+    const candidates = rows.filter((t) => !isBusyThread(t) && !isAwaitingInput(t) && mayEndWithQuestion(t));
     if (candidates.length > MAX_ATTENTION_CHECKS) {
       known = false;
     } else if (candidates.length) {
-      const timeout = Math.min(600, 30 + 3 * candidates.length);
-      const a = await this.boat.exec(s.sandboxId, threadAttentionCommand(candidates), timeout).catch(() => undefined);
+      const ids = candidates.map((t) => String(t.threadId));
+      const timeout = Math.min(600, 30 + 3 * ids.length);
+      const a = await this.boat.exec(s.sandboxId, threadAttentionCommand(ids), timeout).catch(() => undefined);
       if (!a || a.exitCode !== 0) {
         known = false;
       } else {
@@ -717,21 +734,63 @@ export class SandboxManager {
             continue;
           }
           if (typeof row?.threadId !== "string" || row[ATTENTION_ERROR] === true) continue;
-          checked.add(row.threadId);
-          if (row.endedWithQuestion !== true && !(Number(row.pendingRequestCount) > 0)) continue;
+          const listed = candidates.find((t) => t.threadId === row.threadId);
           const t = threads.find((x) => x.threadId === row.threadId);
-          if (t) t.awaitingInput = true;
+          if (!listed || !t) continue;
+          checked.add(row.threadId);
+          // The thread moved on since the list snapshot (resumed, new run, updated): not proof of idleness.
+          const same =
+            row.status === listed.status &&
+            (listed.latestRunId === undefined || row.latestRunId === undefined || row.latestRunId === listed.latestRunId) &&
+            (listed.updatedAt === undefined || row.updatedAt === undefined || row.updatedAt === listed.updatedAt) &&
+            (row.activeRunId === undefined || row.activeRunId === null);
+          if (!same) {
+            changed = true;
+            if (typeof row.status === "string") t.status = row.status;
+          }
+          if (isBusyThread(row)) changed = true;
+          if (isAwaitingInput(row) || row.endedWithQuestion === true || Number(row.pendingRequestCount) > 0) t.awaitingInput = true;
         }
-        if (candidates.some((c) => !checked.has(c))) known = false;
+        if (ids.some((c) => !checked.has(c))) known = false;
       }
     }
-    const busy = threads.some((t) => isBusyThread(t) || t.awaitingInput === true);
+    const busy = changed || threads.some((t) => isBusyThread(t) || t.awaitingInput === true);
+    return { busy, known, threads };
+  }
+
+  /** `scanThreads`, then records the threads and (when busy) the activity time. */
+  async refresh(s: ManagedSandbox): Promise<ActivityScan> {
+    const { busy, known, threads } = await this.scanThreads(s);
     const sawThread = s.sawThread || threads.length > 0;
     // Skip no-op writes: every write bumps the version, which makes other managers re-check.
     if (busy || sawThread !== s.sawThread || JSON.stringify(threads) !== JSON.stringify(s.threads ?? [])) {
       this.update(s, { threads, sawThread, ...(busy ? { lastBusyAt: new Date().toISOString() } : {}) });
     }
     return { busy, known };
+  }
+
+  /**
+   * Pulls boat's deadline back when it is past the ceiling (e.g. a PATCH that boat applied late, whose
+   * correction failed). Runs every tick for every live sandbox, busy or not, until boat reports a deadline
+   * within bounds. Failures are logged (redacted) and retried on the next tick; this never throws.
+   */
+  async enforceCeiling(s: ManagedSandbox, boatInfo: BoatSandbox | undefined, log: (msg: string) => void): Promise<void> {
+    if (!boatInfo || boatInfo.archiveAfter === null || boatInfo.archiveAfter === undefined) return;
+    const deadline = Date.parse(String(boatInfo.archiveAfter));
+    const ceilingAt = Date.parse(s.createdAt) + this.ceilingMinutes(s) * 60_000;
+    if (!Number.isFinite(deadline) || !Number.isFinite(ceilingAt) || deadline <= ceilingAt) return;
+    // Aim a little early: boat applies the relative TTL after it receives it. At or past the ceiling: 1 s.
+    const ttlSeconds = Math.max(1, Math.floor((ceilingAt - Date.now()) / 1000) - 5);
+    try {
+      const res = await this.boat.updateSandbox(s.sandboxId, { ttlSeconds });
+      const d = Date.parse(String(res?.archiveAfter ?? ""));
+      const expiresAt = new Date(Number.isFinite(d) ? d : Date.now() + ttlSeconds * 1000).toISOString();
+      this.tryUpdate(s, { expiresAt });
+      log(`pulled ${s.name}'s deadline back to its ceiling (${expiresAt})`);
+      if (boatInfo) boatInfo.archiveAfter = expiresAt;
+    } catch (e) {
+      log(`${s.name}'s deadline is past its ceiling and pulling it back failed (retrying next tick): ${errorMessage(e)}`);
+    }
   }
 
   /**
@@ -804,11 +863,55 @@ export class SandboxManager {
    * Destroys `s` if the record is still at `expectedVersion` (the version the decision was made on) and
    * no other manager is on it. Returns whether it ran.
    */
-  private async reapOne(s: ManagedSandbox, expectedVersion: number | undefined): Promise<boolean> {
+  private async reapOne(
+    s: ManagedSandbox,
+    expectedVersion: number | undefined,
+    opts: { rescan?: boolean; log?: (msg: string) => void } = {},
+  ): Promise<boolean> {
     this.hooks.beforeClaim?.(s);
     if (!this.claim(s, expectedVersion)) return false;
+    if (opts.rescan) {
+      // Idle deletes only: one last fresh scan under the claim. Anything but proof of idleness releases it.
+      this.hooks.beforeFinalScan?.(s);
+      let scan: (ActivityScan & { threads: ThreadInfo[] }) | undefined;
+      try {
+        scan = await this.scanThreads(s);
+      } catch (e) {
+        opts.log?.(`final check on ${s.name} failed, keeping it: ${errorMessage(e)}`);
+      }
+      if (!scan || scan.busy || !scan.known) {
+        if (scan?.busy) opts.log?.(`${s.name} became busy before deletion, keeping it`);
+        else if (scan) opts.log?.(`final check on ${s.name} was incomplete, keeping it`);
+        this.releaseClaim(s, scan);
+        return false;
+      }
+    }
     await this.finishDestroy(s);
     return true;
+  }
+
+  /** Undoes our claim (phase back to ready), recording what the final scan saw. Never throws. */
+  private releaseClaim(s: ManagedSandbox, scan: { busy: boolean; threads: ThreadInfo[] } | undefined) {
+    try {
+      const r = this.store.mutate(s.sandboxId, (cur) => {
+        if (!cur || cur.reapClaim?.by !== this.instanceId) return undefined;
+        const { reapClaim: _c, ...rest } = cur;
+        return {
+          ...rest,
+          phase: "ready",
+          ...(scan ? { threads: scan.threads } : {}),
+          ...(scan?.busy ? { lastBusyAt: new Date().toISOString() } : {}),
+        } as ManagedSandbox;
+      });
+      if (r.written) {
+        delete s.reapClaim;
+        Object.assign(s, r.record);
+      }
+    } catch (e) {
+      // The claim expires after CLAIM_MINUTES; phase "destroying" would make the next tick delete it, so
+      // say so loudly. (Only reachable when the state dir is unwritable.)
+      warn(`could not release the deletion claim on ${s.sandboxId}: ${errorMessage(e)}`);
+    }
   }
 
   /**
@@ -840,7 +943,13 @@ export class SandboxManager {
             continue;
           }
           if (s.phase !== "ready") {
-            if (minutesSince(s.createdAt) > 30 && (await this.reapOne(s, s.version))) say(`reaped ${s.name} (stuck in ${s.phase})`);
+            if (minutesSince(s.createdAt) > 30) {
+              if (await this.reapOne(s, s.version)) say(`reaped ${s.name} (stuck in ${s.phase})`);
+            } else {
+              // Still being set up (maybe by another server): only keep its deadline within the ceiling.
+              const info = await this.boat.getSandbox(s.sandboxId).catch(() => undefined);
+              await this.enforceCeiling(s, info, say);
+            }
             continue;
           }
           const seen = s.version;
@@ -856,6 +965,8 @@ export class SandboxManager {
             if (await this.reapOne(s, seen)) say(`reaped ${s.name} (boat state ${boatState}, probably TTL)`);
             continue;
           }
+          // Every tick, busy or idle: a deadline past the ceiling is pulled back until boat reports it fixed.
+          await this.enforceCeiling(s, info, say);
           let scan: ActivityScan;
           try {
             scan = await this.refresh(s);
@@ -872,7 +983,9 @@ export class SandboxManager {
           if (s.keepAlive) continue;
           const idleFor = minutesSince(s.lastBusyAt ?? s.createdAt);
           const limit = s.sawThread ? s.idleMinutes : s.idleMinutes * 3;
-          if (idleFor >= limit && (await this.reapOne(s, s.version))) say(`reaped ${s.name}: idle ${idleFor.toFixed(1)} min`);
+          if (idleFor >= limit && (await this.reapOne(s, s.version, { rescan: true, log: say }))) {
+            say(`reaped ${s.name}: idle ${idleFor.toFixed(1)} min`);
+          }
         } catch (e) {
           say(`reap check failed for ${s.name}: ${errorMessage(e)}`);
         }

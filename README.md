@@ -94,12 +94,18 @@ npx @tanstack/intent@latest install
 - **Idle reaper**: once a thread has run on the VM and no thread is busy or waiting on the user for `idleMinutes`
   (default 10), the environment is unlinked and the sandbox deleted. A sandbox where no thread ever started is
   reaped after `3 × idleMinutes`. `keepAlive` skips idle cleanup (the TTL and its ceiling still apply).
-- **Deleting needs proof of idleness.** If any part of the thread scan fails or is incomplete (the exec fails or
-  times out, output doesn't parse, a project's `t3 thread list` fails for a reason other than "not a T3
-  project", a question check fails or returns no row for a thread, or more than 100 completed threads need a
-  question check), the sandbox is treated as busy: never deleted on that tick, and its TTL is extended. Right
-  before deleting, the reaper re-checks under the record's lock that the record is still the version it decided
-  on; if another server recorded activity or changed it meanwhile, the delete waits for the next tick.
+- **Deleting needs proof of idleness.** The scan lists the checkout t3boat made (from the record) plus every
+  checkout under `$HOME` found with `find -print0` (paths with spaces stay whole). If any part of the scan fails
+  or is incomplete, the sandbox is treated as busy: never deleted on that tick, and its TTL is extended. That
+  covers: the exec fails or times out; output doesn't parse or lacks the final project count; `find` fails; a
+  project's `t3 thread list` fails for a reason other than "not a T3 project"; no project is found on a sandbox
+  that has a checkout or ever had threads; a question check fails, returns no row for a thread, or finds the
+  thread changed since the list (status, latest or active run, `updatedAt`); or more than 100 completed threads
+  need a question check. A thread that changed counts as busy.
+- **Deleting re-checks twice.** The delete is claimed under the record's lock only if the record is still the
+  version the decision was made on (another server may have recorded activity). Then, for idle deletes, one
+  final fresh scan runs under the claim; unless it still proves the sandbox idle, the claim is released
+  (phase back to `ready`) and the sandbox is kept.
 - **Busy** means a run status of `preparing/queued/starting/running/waiting` (T3's run statuses; T3 reports
   `waiting` while a run has a pending user-input request or approval, or holds for awaited subagents).
 - **A question is not idle**: a thread that waits on the user keeps the sandbox alive and counts as busy for TTL
@@ -120,7 +126,9 @@ npx @tanstack/intent@latest install
   moves later (several servers extending one sandbox can't shorten it). n is computed right before the PATCH:
   `T3BOAT_TTL_EXTEND_STEP_MINUTES`, or the time left to the ceiling minus 60 s (boat applies the relative TTL a
   little after we send it), whichever is less. If boat still reports a deadline past the ceiling, a second PATCH
-  (without `extendOnly`) pulls it back. At the ceiling the reaper stops extending and logs it once; boat then stops
+  (without `extendOnly`) pulls it back. Independently, on every tick and for every live sandbox, busy or not, a
+  deadline boat reports past the ceiling is pulled back the same way until boat reports it within bounds
+  (failures are logged, redacted, and retried next tick). At the ceiling the reaper stops extending and logs it once; boat then stops
   the sandbox even mid-task. A failed PATCH is logged (redacted) and retried on the next tick. The deadline is read
   from boat's `archiveAfter` each tick and kept in the record as `expiresAt`. Idle sandboxes are never extended.
 - **Input checks**: `ttlMinutes` (5–1440), `maxTtlMinutes` (5–1440) and `idleMinutes` (1–240) are validated
