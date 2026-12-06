@@ -8,9 +8,17 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BoatClient } from "../src/boat.ts";
-import { ATTENTION_JQ, isAwaitingInput, threadAttentionCommand, threadListCommand } from "../src/bootstrap.ts";
-import { type ManagedSandbox, SandboxManager, writeStateFile } from "../src/sandboxes.ts";
+import { BoatClient, EXEC_ATTEMPTS } from "../src/boat.ts";
+import {
+  ATTENTION_JQ,
+  FINAL_SCAN,
+  FINAL_SCAN_TIMEOUT_SECONDS,
+  finalScanCommand,
+  isAwaitingInput,
+  threadAttentionCommand,
+  threadListCommand,
+} from "../src/bootstrap.ts";
+import { IDLE_CLAIM_MS, type ManagedSandbox, SandboxManager, writeStateFile } from "../src/sandboxes.ts";
 import { StaleWriteError, StateStore } from "../src/state.ts";
 import { FakeBoat, FakeT3, type ThreadRow, tempStateDir } from "./helpers/fake-boat.ts";
 
@@ -987,7 +995,7 @@ describe("round 2 / 2: the idle decision uses one consistent snapshot", () => {
       t3: new FakeT3(),
       stateDir: state.dir,
       env: { T3BOAT_T3_VERSION: "0.0.0-test" },
-      hooks: { beforeFinalScan: () => (boat.listResult[s.sandboxId] = { exitCode: 1, stdout: "", stderr: "boom" }) },
+      hooks: { beforeFinalScan: () => (boat.finalScanResult[s.sandboxId] = { exitCode: 1, stdout: "", stderr: "boom" }) },
     });
     s = await ready(m, old());
     boat.threads[s.sandboxId] = listed;
@@ -1047,5 +1055,231 @@ describe("round 2 / 3: a deadline past the ceiling is pulled back on every tick"
     await m.reap(log);
     assert.equal(boat.updates.length, 1);
     assert.equal(boat.updates[0]!.input.extendOnly, undefined);
+  });
+});
+
+describe("round 3 / 1: an idle claim is intent only; only its holder deletes, while it lasts", () => {
+  const old = () => ({ sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+  const idle: ThreadRow[] = [{ threadId: "t1", status: "completed", settled: false, latestRunId: "r1", updatedAt: "2026-01-01T00:00:00.000Z" }];
+  const recordFile = (id: string) => join(state.dir, "sandboxes", `${id}.json`);
+  /** Moves the claim's expiry into the past without touching anything else (simulates the clock). */
+  const expireClaim = (id: string) => {
+    const rec = JSON.parse(readFileSync(recordFile(id), "utf8"));
+    rec.reapClaim.until = iso(Date.now() - 1000);
+    writeFileSync(recordFile(id), JSON.stringify(rec));
+  };
+  /** Stalls the first final scan after its first listing until `release()`. */
+  function stallFirstFinalScan(boat: FakeBoat) {
+    let release!: () => void;
+    let reached!: () => void;
+    const stalled = new Promise<void>((r) => (reached = r));
+    let first = true;
+    boat.duringFinalScan = () => {
+      if (!first) return;
+      first = false;
+      reached();
+      return new Promise<void>((r) => (release = r));
+    };
+    return { stalled, release: () => release() };
+  }
+
+  it("the idle claim outlasts the worst-case final scan (every exec retry)", () => {
+    assert.ok(IDLE_CLAIM_MS >= EXEC_ATTEMPTS * (FINAL_SCAN_TIMEOUT_SECONDS + 90) * 1000, String(IDLE_CLAIM_MS));
+  });
+
+  it("A claims and stalls; its claim expires; B only releases it; A resumes and does not delete", async () => {
+    const boat = new FakeBoat();
+    const gate = stallFirstFinalScan(boat);
+    const a = manager(boat);
+    const s = await ready(a, old());
+    boat.threads[s.sandboxId] = idle;
+    const aTick = a.reap();
+    await gate.stalled;
+    let rec = records()[0]!;
+    assert.equal(rec.phase, "claimed");
+    assert.ok(Math.abs(Date.parse(rec.reapClaim!.until!) - (Date.now() + IDLE_CLAIM_MS)) < 5000);
+    expireClaim(s.sandboxId);
+
+    const b = manager(boat);
+    const { logs, log } = collect();
+    await b.reap(log);
+    assert.deepEqual(boat.deleted, []);
+    rec = records()[0]!;
+    assert.equal(rec.phase, "ready");
+    assert.equal(rec.reapClaim, undefined);
+    assert.ok(logs.some((l) => /released an abandoned idle claim/.test(l)), logs.join("\n"));
+    // B sent nothing that deletes and ran no final scan of its own on that tick.
+    assert.equal(boat.commands.filter((c) => c.includes(FINAL_SCAN.first)).length, 1);
+
+    gate.release();
+    await aTick;
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.phase, "ready");
+
+    // Liveness: B decides from scratch on its next tick, with its own proof.
+    await b.reap();
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+  });
+
+  it("A's claim ran out while it scanned and nobody took over: A still does not delete", async () => {
+    const boat = new FakeBoat();
+    const gate = stallFirstFinalScan(boat);
+    const a = manager(boat);
+    const s = await ready(a, old());
+    boat.threads[s.sandboxId] = idle;
+    const { logs, log } = collect();
+    const aTick = a.reap(log);
+    await gate.stalled;
+    expireClaim(s.sandboxId);
+    gate.release();
+    await aTick;
+    assert.deepEqual(boat.deleted, []);
+    const rec = records()[0]!;
+    assert.equal(rec.phase, "ready");
+    assert.equal(rec.reapClaim, undefined);
+    assert.ok(logs.some((l) => /lost the deletion claim/.test(l)), logs.join("\n"));
+  });
+
+  it("B leaves a fresh claim alone, and activity B sees makes A's commit fail", async () => {
+    const boat = new FakeBoat();
+    const gate = stallFirstFinalScan(boat);
+    const a = manager(boat);
+    const s = await ready(a, old());
+    boat.threads[s.sandboxId] = idle;
+    boat.info[s.sandboxId] = { archiveAfter: iso(Date.now() + 2 * MIN) };
+    const aTick = a.reap();
+    await gate.stalled;
+
+    // A thread runs briefly while A is stalled; B (claim still fresh) sees it.
+    boat.threads[s.sandboxId] = running;
+    const b = manager(boat);
+    await b.reap();
+    assert.deepEqual(boat.deleted, []);
+    let rec = records()[0]!;
+    assert.equal(rec.phase, "claimed"); // not released: the claim is fresh
+    assert.ok(Date.now() - Date.parse(rec.lastBusyAt!) < 5000);
+    assert.equal(boat.updates.length, 1); // busy: TTL extended
+    // ...and finishes before A's second listing, so A's own scan looks idle.
+    boat.threads[s.sandboxId] = idle;
+    gate.release();
+    await aTick;
+    assert.deepEqual(boat.deleted, []);
+    rec = records()[0]!;
+    assert.equal(rec.phase, "ready");
+    assert.equal(rec.reapClaim, undefined);
+  });
+
+  it("an abandoned delete claim (phase destroying) is taken over and the delete retried", async () => {
+    const boat = new FakeBoat();
+    const a = manager(boat);
+    const s = await ready(a);
+    a.update(s, { phase: "destroying", reapClaim: { by: "dead-manager", at: iso(Date.now() - 10 * MIN) } });
+    await manager(boat).reap();
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+  });
+
+  it("the DELETE is the very next call after the final scan, before the unlink", async () => {
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m = manager(boat, {}, t3);
+    const s = await ready(m, old());
+    boat.threads[s.sandboxId] = idle;
+    const from = boat.calls.length;
+    await m.reap();
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+    const calls = boat.calls.slice(from).map((c) => (c.method === "exec" && String(c.args[1]).includes(FINAL_SCAN.first) ? "finalScan" : c.method));
+    assert.equal(calls.at(-1), "deleteSandbox");
+    assert.equal(calls.at(-2), "finalScan");
+    assert.deepEqual(t3.unlinks, [s.environmentId]);
+  });
+});
+
+describe("round 3 / 2: the final scan brackets itself", () => {
+  const old = () => ({ sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+  const idle: ThreadRow[] = [{ threadId: "t1", status: "completed", settled: false, latestRunId: "r1", updatedAt: "2026-01-01T00:00:00.000Z" }];
+
+  for (const [what, change] of [
+    ["a thread added after the first listing", (rows: ThreadRow[]) => [...rows, { threadId: "t2", status: "completed", settled: false }]],
+    ["a new run started on a listed thread", (rows: ThreadRow[]) => rows.map((r) => ({ ...r, status: "starting" }))],
+    ["a listed thread's updatedAt changed", (rows: ThreadRow[]) => rows.map((r) => ({ ...r, updatedAt: "2026-01-01T00:00:09.000Z" }))],
+    ["a new project appeared", null],
+  ] as const) {
+    it(`${what} during the final scan: no DELETE`, async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m, old());
+      boat.threads[s.sandboxId] = idle;
+      boat.duringFinalScan = (id) => {
+        if (change) boat.threads[id] = change(boat.threads[id]!);
+        else boat.projects[id] = 2;
+      };
+      const { logs, log } = collect();
+      await m.reap(log);
+      assert.deepEqual(boat.deleted, []);
+      const rec = records()[0]!;
+      assert.equal(rec.phase, "ready");
+      assert.equal(rec.reapClaim, undefined);
+      assert.ok(logs.some((l) => /became busy before deletion/.test(l)), logs.join("\n"));
+    });
+  }
+
+  it("output missing its second listing is not proof: no DELETE", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, old());
+    boat.threads[s.sandboxId] = idle;
+    boat.finalScanResult[s.sandboxId] = {
+      exitCode: 0,
+      stdout: `${FINAL_SCAN.first}${JSON.stringify([...idle, { t3boatProjectsScanned: 1 }])}\n`,
+      stderr: "",
+    };
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.phase, "ready");
+  });
+
+  it("the same listing in a different row/key order is still idle", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, old());
+    const rows = [
+      { threadId: "t1", status: "completed", settled: true, updatedAt: "u1" },
+      { threadId: "t2", status: "completed", settled: true, updatedAt: "u2" },
+    ];
+    boat.threads[s.sandboxId] = rows;
+    const first = JSON.stringify([...rows, { t3boatProjectsScanned: 1 }]);
+    const second = JSON.stringify([{ t3boatProjectsScanned: 1 }, { updatedAt: "u2", settled: true, status: "completed", threadId: "t2" }, rows[0]]);
+    boat.finalScanResult[s.sandboxId] = { exitCode: 0, stdout: `${FINAL_SCAN.first}${first}\n${FINAL_SCAN.second}${second}\n`, stderr: "" };
+    await m.reap();
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+  });
+
+  it("the real command lists, checks, then lists again in one shell run", { skip: !hasJq() && "jq missing" }, () => {
+    const home = join(state.dir, "home");
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    mkdirSync(join(home, "repo", ".git"), { recursive: true });
+    const t3 = join(home, ".local", "bin", "t3");
+    writeFileSync(
+      t3,
+      [
+        "#!/usr/bin/env bash",
+        'if [ "$2" = list ]; then',
+        '  n=$(cat "$HOME/calls" 2>/dev/null || echo 0); echo $((n+1)) > "$HOME/calls"',
+        `  if [ "$n" = 0 ]; then echo '[{"threadId":"t1","status":"Completed","settled":false,"updatedAt":"u1"}]';`,
+        `  else echo '[{"threadId":"t1","status":"Completed","settled":false,"updatedAt":"u1"},{"threadId":"t9","status":"starting"}]'; fi; exit 0; fi`,
+        `if [ "$2" = show ]; then echo '{"thread":{"threadId":"'"$3"'","status":"Completed","settled":false,"updatedAt":"u1"},"messages":[{"role":"assistant","text":"done?"}]}'; exit 0; fi`,
+        "exit 1",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const out = execFileSync("bash", ["-c", finalScanCommand([])], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" });
+    const lines = out.trim().split("\n");
+    assert.equal(lines.length, 3, out);
+    assert.ok(lines[0]!.startsWith(FINAL_SCAN.first));
+    assert.ok(lines[1]!.startsWith(FINAL_SCAN.attention));
+    assert.equal(JSON.parse(lines[1]!.slice(FINAL_SCAN.attention.length)).endedWithQuestion, true);
+    assert.ok(lines[2]!.startsWith(FINAL_SCAN.second));
+    assert.equal(JSON.parse(lines[0]!.slice(FINAL_SCAN.first.length)).length, 2);
+    assert.equal(JSON.parse(lines[2]!.slice(FINAL_SCAN.second.length)).length, 3);
   });
 });

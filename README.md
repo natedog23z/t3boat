@@ -102,10 +102,24 @@ npx @tanstack/intent@latest install
   that has a checkout or ever had threads; a question check fails, returns no row for a thread, or finds the
   thread changed since the list (status, latest or active run, `updatedAt`); or more than 100 completed threads
   need a question check. A thread that changed counts as busy.
-- **Deleting re-checks twice.** The delete is claimed under the record's lock only if the record is still the
-  version the decision was made on (another server may have recorded activity). Then, for idle deletes, one
-  final fresh scan runs under the claim; unless it still proves the sandbox idle, the claim is released
-  (phase back to `ready`) and the sandbox is kept.
+- **Idle deletes are claimed, re-checked, then committed.**
+  1. *Claim* (`phase: "claimed"`): under the record's lock, only if the record is still the version the
+     decision was made on (another server may have recorded activity) and nobody else holds a fresh claim.
+     A claim is intent only: nothing has been sent to boat.
+  2. *Final scan*, one exec that brackets itself: list threads and projects, run the question check on that
+     listing, then list again. It proves idleness only if the first listing does (as above) **and** the second
+     listing is identical (no new thread, no status, run or `updatedAt` change, same projects). Otherwise the
+     claim is released (back to `ready`) and the sandbox is kept.
+  3. *Commit* (`phase: "destroying"`): synchronously, only if the record is still exactly as our claim left
+     it and the claim has not run out; then the DELETE goes out at once, with no other await between the end
+     of the final scan and the request. The unlink follows the DELETE.
+- **Claims run out; only their holder deletes.** An idle claim lasts longer than the worst case of the final
+  scan's exec with every retry boat's client may make (8 attempts × (600 s command timeout + 90 s transport
+  + 30 s retry pause) + 10 min, about 106 min). Another server that finds a `claimed` record whose claim ran
+  out only puts it back to `ready` and decides from scratch on a later tick; it never deletes on someone
+  else's claim. The holder, if it comes back after its claim ran out (or after the record changed), does not
+  delete either. While a claim is fresh, other servers keep scanning the sandbox: activity they see is
+  recorded (which makes the holder's commit fail) and a busy sandbox still gets its TTL extended.
 - **Busy** means a run status of `preparing/queued/starting/running/waiting` (T3's run statuses; T3 reports
   `waiting` while a run has a pending user-input request or approval, or holds for awaited subagents).
 - **A question is not idle**: a thread that waits on the user keeps the sandbox alive and counts as busy for TTL
@@ -157,9 +171,12 @@ reap each other's sandboxes without overwriting each other's records:
   (critical sections are synchronous and take microseconds; only a stopped process holds a lock that long, and
   compare-and-swap stops its late write). A takeover moves the lock aside atomically and checks it moved the
   lock it judged; a process only removes a lock that still holds its own token.
-- **Reap claims.** The delete is claimed in the same compare-and-swap that re-checks the record (`reapClaim`,
-  `phase: "destroying"`); another server skips it while the claim is fresh (5 min). Deletes are idempotent:
-  boat's 404 counts as already gone, and an unknown link counts as already unlinked.
+- **Reap claims.** `reapClaim: {by, at, until}` is written in the same compare-and-swap that re-checks the
+  record. `phase: "claimed"` is an idle check in progress (see *Cleanup policy*; an expired one goes back to `ready`).
+  `phase: "destroying"` means the delete was decided or already sent (failed, stuck, archived or gone
+  sandboxes, or a committed idle delete); another server skips it while the claim is fresh (5 min) and then
+  takes over and retries. That is safe because deletes are idempotent: boat's 404 counts as already gone, and
+  an unknown link counts as already unlinked.
 - **Legacy migration.** A `state.json` from an older version is migrated once: one process claims it with an
   atomic rename, writes each record (sanitized, see *Redaction*) unless the id already has a record or a
   tombstone, and removes the legacy file. If a write fails, only the rows not yet written are put back for a
@@ -248,6 +265,13 @@ This is a proof of concept.
   optional offer ("Want me to also …?") keeps the sandbox up until the thread is settled, the sandbox is destroyed,
   or the ceiling.
 - The idle check lists each project's threads, not their child threads.
+- Windows the reaper cannot close, each bounded and leaving the sandbox safe or merely deleted late:
+  - A thread that starts after the final scan's second listing and before boat processes the DELETE is lost
+    with the sandbox. Any external reaper has this window; t3boat keeps it to the time between the end of
+    one exec on the VM and boat handling the next request (no other await in between).
+  - A server that dies holding an idle claim blocks idle cleanup of that sandbox until the claim runs out
+    (about 106 min); the TTL and its ceiling still apply, and other servers keep extending a busy one.
+  - A server that dies holding a delete claim delays the retried delete by up to 5 min.
 - `delegate_task` to a remote environment does not support `isolation: "worktree"`; pass `target.model` if the VM
   lacks the provider instance you use locally.
 - The T3 server is reachable on a public boat URL. It still needs OAuth (pairing code, 10 min, one-time) for access.

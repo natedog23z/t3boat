@@ -300,6 +300,40 @@ export function threadAttentionCommand(threadIds: string[]): string {
   ].join(" ");
 }
 
+/** Line prefixes of `finalScanCommand` output. */
+export const FINAL_SCAN = { first: "T3BOAT_L1 ", attention: "T3BOAT_A ", second: "T3BOAT_L2 " } as const;
+
+/** Thread ids the final scan checks for a trailing question (as `mayEndWithQuestion`: completed, unsettled). */
+const FINAL_SCAN_CANDIDATES_JQ =
+  '.[] | select(.threadId != null and ((.status // "") | tostring | ascii_downcase | gsub("^\\\\s+|\\\\s+$"; "") | gsub("_"; "-")) == "completed" and .settled != true) | .threadId';
+
+/** Upper bound (seconds) for the final scan's single exec; boat's maximum command timeout. */
+export const FINAL_SCAN_TIMEOUT_SECONDS = 600;
+
+/**
+ * The last check before an idle delete, as ONE command so it brackets itself: list threads (as
+ * `threadListCommand`), run the question check on every completed unsettled thread of that listing, then
+ * list again. Prints `T3BOAT_L1 <list json>`, one `T3BOAT_A <row>` per checked thread (as
+ * `threadAttentionCommand`), and `T3BOAT_L2 <list json>`. The caller deletes only if the first listing
+ * proves idleness and the second listing is identical. Exits non-zero if a listing fails outright.
+ */
+export function finalScanCommand(knownDirs: string[] = []): string {
+  const list = threadListCommand(knownDirs);
+  return [
+    `export PATH="$HOME/.local/bin:$PATH";`,
+    `t3b_l1=$(${list}) && t3b_c1=$(printf '%s' "$t3b_l1" | jq -c .) || exit 1;`,
+    `printf '${FINAL_SCAN.first}%s\\n' "$t3b_c1";`,
+    `t3b_ids=$(printf '%s' "$t3b_c1" | jq -r ${sh(FINAL_SCAN_CANDIDATES_JQ)}`,
+    `| head -n ${MAX_ATTENTION_CHECKS + 1}) || exit 1;`,
+    `for t in $t3b_ids; do case "$t" in *[!A-Za-z0-9:%._-]*) continue ;; esac;`,
+    `if t3b_o=$(t3 thread show "$t" --json --messages 1 --base-dir "$HOME/.t3" 2>/dev/null)`,
+    `&& t3b_r=$(printf '%s' "$t3b_o" | jq -c ${sh(ATTENTION_JQ)} 2>/dev/null) && [ -n "$t3b_r" ];`,
+    `then printf '${FINAL_SCAN.attention}%s\\n' "$t3b_r"; else printf '${FINAL_SCAN.attention}{"threadId":"%s","${ATTENTION_ERROR}":true}\\n' "$t"; fi; done;`,
+    `t3b_l2=$(${list}) && t3b_c2=$(printf '%s' "$t3b_l2" | jq -c .) || exit 1;`,
+    `printf '${FINAL_SCAN.second}%s\\n' "$t3b_c2"`,
+  ].join(" ");
+}
+
 export function envFile(env: Record<string, string>): string {
   return Object.entries(env)
     .map(([k, v]) => `${k}=${sh(v)}`)
