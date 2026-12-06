@@ -1,3 +1,5 @@
+import { redact } from "./redact.ts";
+
 // Input guards for sandbox creation. Everything here runs before a VM is created,
 // so a rejected request costs nothing and leaks nothing.
 
@@ -54,30 +56,25 @@ export function repoLabel(repo: string): string {
   return p ? `${p.owner}/${p.name}` : "<repo>";
 }
 
-/** Removes `userinfo@` from every `scheme://userinfo@host` URL in `text`. */
-export function stripUrlCredentials(text: string): string {
-  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"]+@/gi, "$1");
-}
-
 /**
  * Display form for a stored repo: `owner/name` for GitHub URLs (credentials dropped), an existing `owner/name`
- * unchanged, any other URL with its credentials stripped.
+ * unchanged, any other value passed through `redact`.
  */
 export function displayRepo(repo: string): string {
   if (/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repo)) return repo;
   const direct = parseGitHubRepo(repo);
   if (direct) return `${direct.owner}/${direct.name}`;
-  const stripped = stripUrlCredentials(repo);
+  const stripped = redact(repo);
   // Re-add the ssh user the GitHub parser expects, so a stripped ssh URL still maps to owner/name.
   const parsed = parseGitHubRepo(
-    stripped.replace(/^[^\s/@:]+@(github\.com:)/i, "git@$1").replace(/^ssh:\/\/(github\.com[:/])/i, "ssh://git@$1"),
+    stripped.replace(/^[^\s/@]+@(github\.com:)/i, "git@$1").replace(/^ssh:\/\/(github\.com[:/])/i, "ssh://git@$1"),
   );
   return parsed ? `${parsed.owner}/${parsed.name}` : stripped;
 }
 
-/** Replaces every occurrence of the raw repo URL in `text` with its owner/name label. */
+/** Replaces the raw repo URL in `text` with its owner/name label, then applies the general `redact`. */
 export function redactRepo(text: string, repo: string | undefined): string {
-  return repo ? text.split(repo).join(repoLabel(repo)) : text;
+  return redact(repo ? text.split(repo).join(repoLabel(repo)) : text);
 }
 
 /** A failed commit/checkout integrity check. The sandbox is always deleted, even with T3BOAT_KEEP_FAILED=1. */

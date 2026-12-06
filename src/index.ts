@@ -6,9 +6,10 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { BoatClient } from "./boat.ts";
 import { REF_RE, SHA_RE, SIZES } from "./guards.ts";
+import { errorMessage, redact, redactDeep } from "./redact.ts";
 import { type ManagedSandbox, SandboxManager } from "./sandboxes.ts";
 
-const log = (msg: string) => process.stderr.write(`[t3boat] ${msg}\n`);
+const log = (msg: string) => process.stderr.write(`[t3boat] ${redact(msg)}\n`);
 
 const apiKey = process.env.BOAT_API_KEY;
 if (!apiKey) {
@@ -47,10 +48,11 @@ const summary = (s: ManagedSandbox) => ({
   error: s.error,
 });
 
+// Everything returned to the MCP client goes through the redactor.
 const text = (value: unknown) => ({
-  content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
+  content: [{ type: "text" as const, text: redact(typeof value === "string" ? value : JSON.stringify(redactDeep(value), null, 2)) }],
 });
-const fail = (e: any) => ({ ...text(`Error: ${e?.message ?? e}`), isError: true });
+const fail = (e: unknown) => ({ ...text(`Error: ${errorMessage(e)}`), isError: true });
 
 const server = new McpServer(
   { name: "t3boat", version: "0.1.0" },

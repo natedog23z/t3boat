@@ -157,6 +157,93 @@ describe("repo URL is never echoed", () => {
   });
 });
 
+describe("cleanup ordering", () => {
+  it("a state write failure never skips the delete (pinned checkout failure)", async () => {
+    const boat = new FakeBoat({ cloneExitCode: 128, cloneStdout: "fatal: couldn't find remote ref\n" });
+    let writes = 0;
+    let failing = false;
+    const manager = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_KEEP_FAILED: "1" },
+      writeState: () => {
+        writes++;
+        // Start failing once the clone step ran: every write in the failure path throws.
+        if (boat.commands.some((c) => c.includes("git clone"))) failing = true;
+        if (failing) throw new Error("EROFS: read-only file system");
+      },
+    });
+    await assert.rejects(create(manager, { repo: REPO, ref: "main", expectedSha: SHA }), /commit guard: clone\/checkout failed/);
+    assert.ok(failing && writes > 0);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+
+  it("a state write failure right after the VM exists still deletes it", async () => {
+    const boat = new FakeBoat();
+    const manager = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test" },
+      writeState: () => {
+        throw new Error("ENOSPC");
+      },
+    });
+    await assert.rejects(create(manager, { repo: REPO }), /ENOSPC/);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+
+  it("a delete error does not hide the original error", async () => {
+    const boat = new FakeBoat({ headSha: OTHER });
+    boat.deleteSandbox = async () => {
+      throw new Error("boat 500: delete failed");
+    };
+    const { manager } = { manager: new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: "0.0.0-test" } }) };
+    await assert.rejects(
+      create(manager, { repo: REPO, expectedSha: SHA }),
+      (e: Error) => e instanceof CommitGuardError && /HEAD is fedcba/.test(e.message) && /deleting sandbox sbx_1 failed/.test(e.message),
+    );
+    // record kept for the reaper
+    assert.equal(manager.list()[0]?.sandboxId, "sbx_1");
+  });
+});
+
+describe("general redaction of outputs", () => {
+  it("strips a different credentialed URL from git output (error, progress, state)", async () => {
+    const msgs: string[] = [];
+    const { manager } = setup({
+      cloneExitCode: 128,
+      cloneStdout: "fatal: unable to access 'https://bot:p4ss'w0rd@github.com/acme/submodule.git/': 403\n",
+    }, { T3BOAT_KEEP_FAILED: "1" });
+    let message = "";
+    await assert.rejects(create(manager, { repo: REPO }, (m) => msgs.push(m)), (e: Error) => ((message = e.message), true));
+    for (const out of [message, ...msgs, readFileSync(join(state.dir, "state.json"), "utf8")]) {
+      assert.ok(!out.includes("p4ss"), out);
+      assert.ok(!out.includes("bot:"), out);
+    }
+    assert.match(message, /https:\/\/github.com\/acme\/submodule.git/);
+  });
+
+  it("masks a token in a boat error message", async () => {
+    const token = `ghp_${"Zz9".repeat(10)}`;
+    const boat = new FakeBoat();
+    boat.waitUntilReady = async () => {
+      throw new Error(`boat 401 unauthorized: token ${token} expired`);
+    };
+    const msgs: string[] = [];
+    const manager = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_KEEP_FAILED: "1" },
+    });
+    let message = "";
+    await assert.rejects(create(manager, { repo: REPO }, (m) => msgs.push(m)), (e: Error) => ((message = e.message), true));
+    assert.match(message, /token \*\*\* expired/);
+    for (const out of [message, ...msgs, readFileSync(join(state.dir, "state.json"), "utf8"), JSON.stringify(manager.list())]) {
+      assert.ok(!out.includes(token), out);
+    }
+  });
+});
+
 describe("pre-upgrade state", () => {
   it("strips credentials from loaded records and rewrites the state file", () => {
     const raw = "https://user:tok@github.com/natedog23z/x.git";

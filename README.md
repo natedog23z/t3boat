@@ -123,9 +123,15 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   `git@github.com:<owner>/<repo>.git` or `ssh://git@github.com/...`) whose owner is in `T3BOAT_ALLOWED_OWNERS`
   can be cloned. Other hosts, local paths, unparseable URLs and URLs carrying credentials (`user:pass@`,
   `token@`, any ssh user other than `git`) are rejected. This also applies to the default (the current project's
-  origin). The URL is never echoed in errors, progress, state or tool output; those show `owner/repo`.
-  Records in a `state.json` written by an older version are cleaned on load (credentials stripped, GitHub repos
-  shown as `owner/repo`) and the file is rewritten.
+  origin). Stored and displayed repos are `owner/repo`.
+- **Redaction**: one redactor (`src/redact.ts`) runs on every string that leaves the process or is saved:
+  progress and log lines, errors, MCP tool and CLI output, `boat_sandbox_exec` output and `state.json`. It strips
+  userinfo from any `scheme://user[:pass]@host` in the text (whatever characters the password has) and masks
+  `user:secret@host` scp forms and GitHub token shapes (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`,
+  `x-access-token:`). Records in a `state.json` written by an older version are cleaned on load and the file is
+  rewritten.
+- **Cleanup**: when setup fails, the boat delete runs first; a failing state write can't skip it, and a failing
+  delete is appended to the original error instead of replacing it (the record is kept so the reaper retries).
 - **Ref rules**: `ref` must be a 40-hex SHA or a name of `[A-Za-z0-9._/-]`, 1-200 chars, not starting with `-` or
   `/`, without `..`, `//` or `@{`, and not ending with `/`, `.` or `.lock` (`REF_RE` in `src/guards.ts`).
   Values are still shell-quoted on the VM, and the ref is resolved to a commit
@@ -174,7 +180,7 @@ git clone https://github.com/trevize-dev/t3boat && cd t3boat && npm install
 echo 'BOAT_API_KEY=boat_…' > .env   # loaded automatically from a checkout
 node bin/t3boat.mjs doctor           # a checkout runs src/ directly (Node ≥ 23.6)
 npm run typecheck && npm run build
-npm test                             # node:test (Node ≥ 22.18) against an in-process fake boat API; no network, temp state dir
+npm test                             # builds, then node:test (Node ≥ 22.18): fake boat API, local git and 127.0.0.1 only; temp state dirs
 npm exec -- intent maintainer check  # validates the agent skill
 ```
 

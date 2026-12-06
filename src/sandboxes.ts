@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { BoatClient } from "./boat.ts";
 import {
   BUSY_STATUSES,
@@ -29,9 +29,9 @@ import {
   displayRepo,
   redactRepo,
   repoLabel,
-  stripUrlCredentials,
   validateCreateInput,
 } from "./guards.ts";
+import { errorMessage, redact, redactDeep } from "./redact.ts";
 import { type LinkAccess, LocalT3 } from "./t3local.ts";
 
 export type Phase = "creating" | "installing" | "starting" | "linking" | "ready" | "destroying" | "failed";
@@ -98,18 +98,26 @@ export interface ManagerOptions {
   skipLink?: boolean;
   /** Env used for guards and forwarding. Default process.env. */
   env?: NodeJS.ProcessEnv;
+  /** Persists the (already redacted) state JSON. Default: atomic write to <stateDir>/state.json. */
+  writeState?: (file: string, json: string) => void;
+}
+
+function writeStateFile(file: string, json: string) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, json);
+  renameSync(tmp, file);
 }
 
 const LABEL = "t3boat";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const minutesSince = (iso: string) => (Date.now() - Date.parse(iso)) / 60_000;
 
-/** A copy of `s` with no URL credentials in `repo` or `error`; `s` itself when already clean. */
+/** A record with every string redacted and `repo` in display form (owner/name for GitHub). */
 function sanitizeRecord(s: ManagedSandbox): ManagedSandbox {
-  const repo = s.repo === undefined ? undefined : displayRepo(s.repo);
-  const error = s.error === undefined ? undefined : stripUrlCredentials(s.error);
-  if (repo === s.repo && error === s.error) return s;
-  return { ...s, ...(repo !== undefined ? { repo } : {}), ...(error !== undefined ? { error } : {}) };
+  const clean = redactDeep(s);
+  if (clean.repo !== undefined) clean.repo = displayRepo(clean.repo);
+  return clean;
 }
 
 /** Repo URL → directory name, e.g. git@github.com:a/b.git → b */
@@ -124,6 +132,7 @@ export class SandboxManager {
   /** Test switch: provision the VM and create a pairing code, but don't link it locally. */
   private readonly skipLink: boolean;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly writeState: (file: string, json: string) => void;
   private sandboxes = new Map<string, ManagedSandbox>();
   private reaping = false;
 
@@ -134,31 +143,48 @@ export class SandboxManager {
     this.stateDir = opts.stateDir ?? this.env.T3BOAT_STATE_DIR ?? join(homedir(), ".t3boat");
     this.stateFile = join(this.stateDir, "state.json");
     this.skipLink = opts.skipLink ?? this.env.T3BOAT_SKIP_LINK === "1";
+    this.writeState = opts.writeState ?? writeStateFile;
     try {
       const saved: ManagedSandbox[] = JSON.parse(readFileSync(this.stateFile, "utf8"));
       let dirty = false;
       for (const s of saved) {
         // Records written before the credential guard may hold raw (credential-bearing) URLs.
         const clean = sanitizeRecord(s);
-        dirty ||= clean !== s;
+        dirty ||= JSON.stringify(clean) !== JSON.stringify(s);
         this.sandboxes.set(clean.sandboxId, clean);
       }
-      if (dirty) this.save();
+      if (dirty) this.trySave();
     } catch {
       // first run
     }
   }
 
+  /** Writes state; every string is redacted on the way out. Throws on write errors. */
   private save() {
-    mkdirSync(this.stateDir, { recursive: true });
-    const tmp = `${this.stateFile}.tmp`;
-    writeFileSync(tmp, JSON.stringify([...this.sandboxes.values()], null, 2));
-    renameSync(tmp, this.stateFile);
+    this.writeState(this.stateFile, JSON.stringify(redactDeep([...this.sandboxes.values()]), null, 2));
   }
 
+  /** `save` for cleanup paths: a state write error must never stop a VM delete. Returns the error, if any. */
+  private trySave(): unknown {
+    try {
+      this.save();
+      return undefined;
+    } catch (e) {
+      process.stderr.write(`[t3boat] could not write state: ${errorMessage(e)}\n`);
+      return e;
+    }
+  }
+
+  /** Applies `patch` (redacted) and saves. Throws on state write errors. */
   update(s: ManagedSandbox, patch: Partial<ManagedSandbox>) {
-    Object.assign(s, patch);
+    Object.assign(s, redactDeep(patch));
     this.save();
+  }
+
+  /** `update` that never throws (cleanup paths). */
+  private tryUpdate(s: ManagedSandbox, patch: Partial<ManagedSandbox>) {
+    Object.assign(s, redactDeep(patch));
+    this.trySave();
   }
 
   list(): ManagedSandbox[] {
@@ -181,7 +207,8 @@ export class SandboxManager {
     }
   }
 
-  async create(opts: CreateOptions, progress: Progress = () => {}): Promise<ManagedSandbox> {
+  async create(opts: CreateOptions, report: Progress = () => {}): Promise<ManagedSandbox> {
+    const progress: Progress = (m) => report(redact(m));
     // Owner allowlist, ref/sha syntax and size cap: all checked before any VM exists.
     validateCreateInput(opts, this.env);
     if (opts.expectedSha) opts = { ...opts, expectedSha: opts.expectedSha.toLowerCase() };
@@ -225,24 +252,32 @@ export class SandboxManager {
       keepAlive: opts.keepAlive ?? false,
       sawThread: false,
     };
+    // From here on a VM exists: every failure (including state writes) goes through cleanup below.
     this.sandboxes.set(s.sandboxId, s);
-    this.save();
-
     try {
+      this.save();
       await this.provision(s, { ...opts, env }, t3Version, progress);
       return s;
-    } catch (e: any) {
-      // Output from the VM can echo the clone URL; only owner/name may leave this function.
-      if (e instanceof Error) e.message = redactRepo(e.message, opts.repo);
-      this.update(s, { phase: "failed", error: e.message });
+    } catch (caught) {
+      const err = caught instanceof Error ? caught : new Error(String(caught));
+      // Output from the VM or boat can echo URLs or tokens; redact before anything else sees it.
+      err.message = redactRepo(err.message, opts.repo);
       // A commit-guard failure always deletes the VM: it must never be used at the wrong commit.
-      if (this.env.T3BOAT_KEEP_FAILED === "1" && !(e instanceof CommitGuardError)) {
+      const keep = this.env.T3BOAT_KEEP_FAILED === "1" && !(err instanceof CommitGuardError);
+      if (keep) {
         progress(`setup failed, keeping sandbox ${s.sandboxId} for debugging (reaper deletes it later)`);
+        this.tryUpdate(s, { phase: "failed", error: err.message });
       } else {
-        progress(`setup failed, deleting sandbox: ${e.message}`);
-        await this.destroy(s.sandboxId).catch(() => {});
+        progress(`setup failed, deleting sandbox: ${err.message}`);
+        // Delete first; state persistence can't skip it, and a delete error can't hide `err`.
+        try {
+          await this.destroy(s.sandboxId);
+        } catch (d) {
+          err.message += `\n(also: deleting sandbox ${s.sandboxId} failed: ${errorMessage(d)}; the reaper retries)`;
+          this.tryUpdate(s, { phase: "failed", error: err.message });
+        }
       }
-      throw e;
+      throw err;
     }
   }
 
@@ -357,18 +392,31 @@ export class SandboxManager {
   async destroy(idOrEnv: string): Promise<ManagedSandbox> {
     const s = this.find(idOrEnv);
     if (!s) throw new Error(`no managed sandbox ${idOrEnv}`);
-    this.update(s, { phase: "destroying" });
-    if (s.environmentId) await this.t3.unlink(s.environmentId);
+    // State writes are best effort here: nothing may stand between us and the delete call.
+    this.tryUpdate(s, { phase: "destroying" });
+    let unlinkError: unknown;
+    if (s.environmentId) {
+      try {
+        await this.t3.unlink(s.environmentId);
+      } catch (e) {
+        unlinkError = e;
+      }
+    }
     await this.boat.deleteSandbox(s.sandboxId);
+    if (unlinkError !== undefined) {
+      // VM is gone; keep the record (phase destroying) so the reaper retries the unlink.
+      throw new Error(`deleted sandbox ${s.sandboxId}, but unlinking ${s.environmentId} failed: ${errorMessage(unlinkError)}`);
+    }
     this.sandboxes.delete(s.sandboxId);
-    this.save();
+    this.trySave();
     return s;
   }
 
   async exec(idOrEnv: string, command: string, timeoutSeconds = 60) {
     const s = this.find(idOrEnv);
     if (!s) throw new Error(`no managed sandbox ${idOrEnv}`);
-    return this.boat.exec(s.sandboxId, command, timeoutSeconds);
+    // Command output leaves the process (tool/CLI output): redact it.
+    return redactDeep(await this.boat.exec(s.sandboxId, command, timeoutSeconds));
   }
 
   /** Reads thread statuses on the VM and records activity. */

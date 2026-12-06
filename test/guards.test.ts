@@ -13,7 +13,7 @@ import {
   displayRepo,
   redactRepo,
   repoLabel,
-  stripUrlCredentials,
+
   validateCreateInput,
 } from "../src/guards.ts";
 
@@ -134,9 +134,6 @@ describe("stored repo sanitising", () => {
     assert.equal(displayRepo("git@github.com:natedog23z/x.git"), "natedog23z/x");
     assert.equal(displayRepo("natedog23z/x"), "natedog23z/x");
     assert.equal(displayRepo("https://a:b@example.com/p/q"), "https://example.com/p/q");
-  });
-  it("stripUrlCredentials", () => {
-    assert.equal(stripUrlCredentials("fatal: 'https://u:t@github.com/a/b' x https://t@h/y"), "fatal: 'https://github.com/a/b' x https://h/y");
   });
 });
 
