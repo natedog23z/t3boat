@@ -1731,3 +1731,310 @@ describe("QA round 5 on d24d7ad: park identity pinned to boat's exact stoppedAt"
     assert.equal(records()[0]!.phase, "parked");
   });
 });
+
+describe("issue #7: stale GC owner re-checks lock token before each delete", () => {
+  afterEach(() => mock.timers.reset());
+
+  async function oldParked(m: SandboxManager, boat: FakeBoat, name?: string) {
+    const s = await ready(m, name ? { name } : {});
+    boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - 30 * HOUR) };
+    await m.reap();
+    parkedFor(m, s, 30 * HOUR);
+    return s;
+  }
+
+  it("stale owner stalled > 6h before DELETE aborts without deleting or counting; replacement deletes once", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const m2 = manager(boat, {}, t3);
+    const s = await oldParked(m1, boat, "stale-final");
+
+    const get = boat.getSandbox.bind(boat);
+    let reads = 0;
+    let releaseRead2!: () => void;
+    const stallRead2 = new Promise<void>((r) => (releaseRead2 = r));
+    let enteredRead2!: () => void;
+    const atRead2 = new Promise<void>((r) => (enteredRead2 = r));
+    boat.getSandbox = async (id) => {
+      reads++;
+      if (reads === 2) {
+        // m1 stalls on its final GET before DELETE past the 6h stale window.
+        enteredRead2();
+        await stallRead2;
+      }
+      return get(id);
+    };
+
+    // If m1 mistakenly enters deleteSandbox with a stale lock, m2 steals the lock concurrently and also DELETEs.
+    const del = boat.deleteSandbox.bind(boat);
+    const log2 = collect();
+    let m2Run: Promise<number | undefined> | undefined;
+    boat.deleteSandbox = async (id) => {
+      if (!m2Run) {
+        m2Run = m2.gc(log2.log, { force: true });
+        await m2Run;
+      }
+      return del(id);
+    };
+
+    const log1 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atRead2;
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    releaseRead2();
+    const c1 = await p1;
+    const c2 = m2Run ? await m2Run : await m2.gc(log2.log, { force: true });
+
+    assert.equal(c1, 0, `stale owner must not count a delete (logs: ${log1.logs.join("; ")})`);
+    assert.equal(c2, 1, `replacement owner must delete and count once (logs: ${log2.logs.join("; ")})`);
+    assert.equal(boat.calls.filter((c) => c.method === "deleteSandbox").length, 1);
+    assert.equal(t3.unlinks.length, 1);
+    assert.ok(!log1.logs.some((l) => /^deleted /.test(l)), log1.logs.join("\n"));
+    assert.ok(log1.logs.some((l) => /GC lock was lost/.test(l)), log1.logs.join("\n"));
+    assert.ok(log2.logs.some((l) => /^deleted stale-final:/.test(l)), log2.logs.join("\n"));
+  });
+
+  it("stale owner stalled > 6h in first GET aborts without mutating state or breaking replacement's CAS", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const m2 = manager(boat, {}, t3);
+    const s = await oldParked(m1, boat, "stale-first");
+
+    const get = boat.getSandbox.bind(boat);
+    let calls = 0;
+    let releaseM1!: () => void;
+    const stallM1 = new Promise<void>((r) => (releaseM1 = r));
+    let m1AtGet!: () => void;
+    const atM1 = new Promise<void>((r) => (m1AtGet = r));
+    let releaseM2!: () => void;
+    const stallM2 = new Promise<void>((r) => (releaseM2 = r));
+    let m2AtGet!: () => void;
+    const atM2 = new Promise<void>((r) => (m2AtGet = r));
+
+    boat.getSandbox = async (id) => {
+      const n = ++calls;
+      if (n === 1) {
+        m1AtGet();
+        await stallM1;
+      } else if (n === 2) {
+        m2AtGet();
+        await stallM2;
+      }
+      return get(id);
+    };
+
+    const log1 = collect();
+    const log2 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atM1;
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    // Replacement steals the lock and pauses in its first GET.
+    const p2 = m2.gc(log2.log, { force: true });
+    await atM2;
+    // Stale owner resumes first: must notice lost lock and NOT bump the record version or issue another GET/DELETE.
+    releaseM1();
+    const c1 = await p1;
+    releaseM2();
+    const c2 = await p2;
+
+    assert.equal(c1, 0);
+    assert.equal(c2, 1);
+    assert.equal(calls, 3, "m1 must not issue a second GET after losing the lock");
+    assert.equal(boat.calls.filter((c) => c.method === "deleteSandbox").length, 1);
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+    assert.ok(!log1.logs.some((l) => /^deleted /.test(l)), log1.logs.join("\n"));
+    assert.ok(log2.logs.some((l) => /^deleted stale-first:/.test(l)), log2.logs.join("\n"));
+  });
+
+  it("stale owner resuming after replacement deleted the sandbox (404) does not unlink or log a duplicate", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const m2 = manager(boat, {}, t3);
+    const s = await oldParked(m1, boat, "stale-gone");
+
+    const get = boat.getSandbox.bind(boat);
+    let reads = 0;
+    let releaseRead2!: () => void;
+    const stallRead2 = new Promise<void>((r) => (releaseRead2 = r));
+    let enteredRead2!: () => void;
+    const atRead2 = new Promise<void>((r) => (enteredRead2 = r));
+    boat.getSandbox = async (id) => {
+      reads++;
+      if (reads === 2) {
+        enteredRead2();
+        await stallRead2;
+      }
+      return get(id);
+    };
+    const del = boat.deleteSandbox.bind(boat);
+    boat.deleteSandbox = async (id) => {
+      await del(id);
+      boat.gone.add(id); // boat answers 404 after replacement deletes it
+    };
+
+    const log1 = collect();
+    const log2 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atRead2;
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    // Replacement takes over, deletes s, and releases gc.lock.
+    assert.equal(await m2.gc(log2.log, { force: true }), 1);
+    releaseRead2();
+    assert.equal(await p1, 0);
+
+    assert.equal(boat.calls.filter((c) => c.method === "deleteSandbox").length, 1);
+    assert.deepEqual(t3.unlinks, [s.environmentId], "stale owner must not unlink again after losing the lock");
+    assert.ok(!log1.logs.some((l) => /^deleted |gone on boat/.test(l)), log1.logs.join("\n"));
+  });
+
+  it("stale owner that loses the lock during DELETE does not double-count or double-log", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const m2 = manager(boat, {}, t3);
+    const s = await oldParked(m1, boat, "stale-inflight");
+
+    const del = boat.deleteSandbox.bind(boat);
+    let firstDel = true;
+    let releaseDel!: () => void;
+    const stallDel = new Promise<void>((r) => (releaseDel = r));
+    let enteredDel!: () => void;
+    const atDel = new Promise<void>((r) => (enteredDel = r));
+    boat.deleteSandbox = async (id) => {
+      if (firstDel) {
+        firstDel = false;
+        enteredDel();
+        await stallDel;
+        return; // 404 = already gone after replacement deleted it
+      }
+      return del(id);
+    };
+
+    const log1 = collect();
+    const log2 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atDel;
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    const c2 = await m2.gc(log2.log, { force: true });
+    releaseDel();
+    const c1 = await p1;
+
+    assert.equal(c2, 1);
+    assert.equal(c1, 0, "stale owner must not count a delete once its lock was lost");
+    assert.equal(t3.unlinks.length, 1);
+    assert.ok(!log1.logs.some((l) => /^deleted /.test(l)), log1.logs.join("\n"));
+    assert.ok(log2.logs.some((l) => /^deleted stale-inflight:/.test(l)), log2.logs.join("\n"));
+  });
+
+  it("two sandboxes: stale owner counts only the sandbox deleted under its held lock", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const m2 = manager(boat, {}, t3);
+    const s1 = await oldParked(m1, boat, "box-one");
+    const s2 = await oldParked(m1, boat, "box-two");
+
+    const get = boat.getSandbox.bind(boat);
+    let s2Reads = 0;
+    let releaseS2!: () => void;
+    const stallS2 = new Promise<void>((r) => (releaseS2 = r));
+    let enteredS2!: () => void;
+    const atS2 = new Promise<void>((r) => (enteredS2 = r));
+    boat.getSandbox = async (id) => {
+      if (id === s2.sandboxId && ++s2Reads === 2) {
+        enteredS2();
+        await stallS2;
+      }
+      return get(id);
+    };
+
+    const log1 = collect();
+    const log2 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atS2; // s1 was deleted under held lock; now m1 stalls on s2's final GET
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    const c2 = await m2.gc(log2.log, { force: true });
+    releaseS2();
+    const c1 = await p1;
+
+    assert.equal(c1, 1, "m1 counts only box-one");
+    assert.equal(c2, 1, "m2 counts only box-two");
+    assert.equal(boat.calls.filter((c) => c.method === "deleteSandbox").length, 2);
+    assert.deepEqual(boat.deleted.sort(), [s1.sandboxId, s2.sandboxId].sort());
+    assert.ok(log1.logs.some((l) => /^deleted box-one:/.test(l)), log1.logs.join("\n"));
+    assert.ok(!log1.logs.some((l) => /^deleted box-two:/.test(l)), log1.logs.join("\n"));
+    assert.ok(log2.logs.some((l) => /^deleted box-two:/.test(l)), log2.logs.join("\n"));
+  });
+
+  it("stale owner that loses the lock during unlink does not forget, count, or log a deletion", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const s = await oldParked(m1, boat, "stale-unlink");
+
+    let releaseUnlink!: () => void;
+    const stallUnlink = new Promise<void>((r) => (releaseUnlink = r));
+    let enteredUnlink!: () => void;
+    const atUnlink = new Promise<void>((r) => (enteredUnlink = r));
+    t3.unlink = async () => {
+      enteredUnlink();
+      await stallUnlink;
+    };
+
+    const log1 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atUnlink;
+    // Lock ages past 6h and another owner takes over gc.lock while m1 is stalled in unlink.
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    writeFileSync(join(state.dir, "gc.lock"), JSON.stringify({ pid: process.pid, token: "replacement", at: Date.now() }));
+    releaseUnlink();
+    const c1 = await p1;
+
+    assert.equal(c1, 0, "stale owner must not count a deletion after losing the lock during unlink");
+    assert.equal(records().length, 1, "stale owner must not call forget() after losing the lock during unlink");
+    assert.equal(records()[0]!.sandboxId, s.sandboxId);
+    assert.ok(!log1.logs.some((l) => /^deleted /.test(l)), log1.logs.join("\n"));
+    assert.ok(log1.logs.some((l) => /GC lock was lost while unlinking/.test(l)), log1.logs.join("\n"));
+  });
+
+  it("stale owner whose unlink fails after losing the lock does not count or log a deletion", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const s = await oldParked(m1, boat, "stale-unlink-err");
+
+    let releaseUnlink!: () => void;
+    const stallUnlink = new Promise<void>((r) => (releaseUnlink = r));
+    let enteredUnlink!: () => void;
+    const atUnlink = new Promise<void>((r) => (enteredUnlink = r));
+    t3.unlink = async () => {
+      enteredUnlink();
+      await stallUnlink;
+      throw new Error("t3 busy");
+    };
+
+    const log1 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atUnlink;
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    writeFileSync(join(state.dir, "gc.lock"), JSON.stringify({ pid: process.pid, token: "replacement", at: Date.now() }));
+    releaseUnlink();
+    const c1 = await p1;
+
+    assert.equal(c1, 0, "stale owner must not count after losing the lock during a failed unlink");
+    assert.equal(records().length, 1);
+    assert.equal(records()[0]!.sandboxId, s.sandboxId);
+    assert.ok(!log1.logs.some((l) => /^deleted /.test(l)), log1.logs.join("\n"));
+    assert.ok(log1.logs.some((l) => /GC lock was lost while unlinking/.test(l)), log1.logs.join("\n"));
+  });
+});

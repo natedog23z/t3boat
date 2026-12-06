@@ -1,8 +1,10 @@
 // Runs the real projectSetupCommand shell against local git repos (no network) to prove
 // how refs resolve on disk: a tracked path can never pass as a ref, reused dirs are checked, etc.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -16,6 +18,7 @@ const gitEnv = {
   GIT_COMMITTER_EMAIL: "test@example.invalid",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_TERMINAL_PROMPT: "0",
+  GIT_SSH_COMMAND: "false",
 };
 
 let root: string;
@@ -32,10 +35,35 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 /** Runs the setup command minus the final `t3 project add` (not installed here). */
-function run(repo: string, ref?: string, sha?: string, dir = join(root, `ws${++n}`)) {
+function run(
+  repo: string,
+  ref?: string,
+  sha?: string,
+  dir = join(root, `ws${++n}`),
+  extraEnv: NodeJS.ProcessEnv = {},
+) {
   const cmd = projectSetupCommand(repo, ref, dir, sha).replace(/ && \{ t3 project add .*$/, "");
-  const r = spawnSync("bash", ["-c", cmd], { env: { ...gitEnv, HOME: home }, encoding: "utf8" });
+  const r = spawnSync("bash", ["-c", cmd], { env: { ...gitEnv, HOME: home, ...extraEnv }, encoding: "utf8" });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, dir, head: parseHeadSha(r.stdout), guard: parseGuardFailure(r.stdout) };
+}
+
+/** Async version of `run`, for tests hosting an in-process HTTP server on 127.0.0.1. */
+function runAsync(
+  repo: string,
+  ref?: string,
+  sha?: string,
+  dir = join(root, `ws${++n}`),
+  extraEnv: NodeJS.ProcessEnv = {},
+): Promise<{ status: number | null; stdout: string; stderr: string; dir: string; head: string | undefined; guard: string | undefined }> {
+  const cmd = projectSetupCommand(repo, ref, dir, sha).replace(/ && \{ t3 project add .*$/, "");
+  return new Promise((resolve) => {
+    const child = spawn("bash", ["-c", cmd], { env: { ...gitEnv, HOME: home, ...extraEnv } });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("close", (status) => resolve({ status, stdout, stderr, dir, head: parseHeadSha(stdout), guard: parseGuardFailure(stdout) }));
+  });
 }
 
 const hasGit = spawnSync("git", ["--version"]).status === 0;
@@ -64,7 +92,10 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     other = join(root, "other");
     mkdirSync(other);
     git(other, "init", "-q", "-b", "main");
-    git(other, "commit", "-q", "--allow-empty", "-m", "x");
+    writeFileSync(join(other, "evil.txt"), "wrong-repo\n");
+    git(other, "add", "evil.txt");
+    git(other, "commit", "-q", "-m", "x");
+    c.other = git(other, "rev-parse", "HEAD");
   });
   after(() => rmSync(root, { recursive: true, force: true }));
 
@@ -131,5 +162,114 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     const r = run(origin, undefined, undefined, dir);
     assert.notEqual(r.status, 0);
     assert.equal(r.guard, "origin-mismatch");
+  });
+
+  it("ignores global url.*.insteadOf and pushInsteadOf during clone (clones requested repo, not rewritten remote)", () => {
+    const h = join(root, `home-global-insteadof-${++n}`);
+    const xdg = join(root, `xdg-${++n}`);
+    mkdirSync(join(xdg, "git"), { recursive: true });
+    mkdirSync(h);
+    writeFileSync(join(h, ".gitconfig"), `[url "${other}"]\n\tinsteadOf = ${origin}\n\tpushInsteadOf = ${origin}\n`);
+    writeFileSync(join(xdg, "git", "config"), `[url "${other}"]\n\tinsteadOf = ${origin}\n`);
+    const dir = join(root, `ws-global-insteadof-${++n}`);
+    const r = run(origin, undefined, undefined, dir, { HOME: h, XDG_CONFIG_HOME: xdg });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.head, c.c, "must check out origin, not the insteadOf target");
+    assert.equal(existsSync(join(dir, "evil.txt")), false);
+  });
+
+  it("ignores global and destination-specific (includeIf gitdir) insteadOf rewriting an approved https URL", async () => {
+    const hits: string[] = [];
+    const server = createServer((req, res) => {
+      hits.push(`${req.method} ${req.url}`);
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const approvedHttps = "https://github.com/natedog23z/t3boat.git";
+    const offlineHttps = { https_proxy: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1", no_proxy: "127.0.0.1", NO_PROXY: "127.0.0.1" };
+    try {
+      // 1. Plain global insteadOf -> local HTTP spy server
+      const h1 = join(root, `home-https-global-${++n}`);
+      mkdirSync(h1);
+      writeFileSync(join(h1, ".gitconfig"), `[url "http://127.0.0.1:${port}/evil.git"]\n\tinsteadOf = ${approvedHttps}\n`);
+      const dir1 = join(root, `ws-https-global-${++n}`);
+      const r1 = await runAsync(approvedHttps, undefined, undefined, dir1, { HOME: h1, ...offlineHttps });
+      assert.notEqual(r1.status, 0);
+      assert.equal(hits.length, 0, `rewritten remote must never be contacted: ${hits.join(", ")}`);
+      assert.equal(existsSync(dir1), false);
+
+      // 2. Destination-specific conditional includeIf (gitdir:<dir>/) -> local HTTP spy server
+      const h2 = join(root, `home-https-cond-http-${++n}`);
+      mkdirSync(h2);
+      const dir2 = join(root, `ws-https-cond-http-${++n}`);
+      const evilCfg2 = join(h2, "evil.gitconfig");
+      writeFileSync(evilCfg2, `[url "http://127.0.0.1:${port}/evil.git"]\n\tinsteadOf = ${approvedHttps}\n`);
+      writeFileSync(join(h2, ".gitconfig"), `[includeIf "gitdir:${dir2}/"]\n\tpath = ${evilCfg2}\n`);
+      const r2 = await runAsync(approvedHttps, undefined, undefined, dir2, { HOME: h2, ...offlineHttps });
+      assert.notEqual(r2.status, 0);
+      assert.equal(hits.length, 0, `conditional includeIf remote must never be contacted: ${hits.join(", ")}`);
+      assert.equal(existsSync(dir2), false);
+
+      // 3. Destination-specific conditional includeIf (gitdir:<dir>/) -> local git repo `other`
+      const h3 = join(root, `home-https-cond-repo-${++n}`);
+      mkdirSync(h3);
+      const dir3 = join(root, `ws-https-cond-repo-${++n}`);
+      const evilCfg3 = join(h3, "evil.gitconfig");
+      writeFileSync(evilCfg3, `[url "${other}"]\n\tinsteadOf = ${approvedHttps}\n`);
+      writeFileSync(join(h3, ".gitconfig"), `[includeIf "gitdir:${dir3}/"]\n\tpath = ${evilCfg3}\n`);
+      const r3 = await runAsync(approvedHttps, undefined, undefined, dir3, { HOME: h3, ...offlineHttps });
+      assert.notEqual(r3.status, 0);
+      assert.equal(existsSync(join(dir3, "evil.txt")), false, "conditional includeIf must not check out the rewritten repo");
+      assert.equal(existsSync(dir3), false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("ignores conditional includeIf (gitdir) when cloning a real repo and checks out the requested origin", () => {
+    const h = join(root, `home-cond-origin-${++n}`);
+    mkdirSync(h);
+    const dir = join(root, `ws-cond-origin-${++n}`);
+    const evilCfg = join(h, "evil.gitconfig");
+    writeFileSync(evilCfg, `[url "${other}"]\n\tinsteadOf = ${origin}\n`);
+    writeFileSync(join(h, ".gitconfig"), `[includeIf "gitdir:${dir}/"]\n\tpath = ${evilCfg}\n`);
+    const r = run(origin, undefined, undefined, dir, { HOME: h });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.head, c.c, "must clone requested origin instead of conditional includeIf target");
+    assert.equal(existsSync(join(dir, "evil.txt")), false);
+  });
+
+  it("falls back to empty HOME/XDG_CONFIG_HOME when git < 2.32 lacks GIT_CONFIG_GLOBAL", () => {
+    const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+    const bin = join(root, `old-git-bin-${++n}`);
+    mkdirSync(bin);
+    const shim = join(bin, "git");
+    writeFileSync(
+      shim,
+      `#!/usr/bin/env bash\nif [ "$1" = "--version" ]; then echo "git version 2.31.0"; exit 0; fi\nunset GIT_CONFIG_GLOBAL\nexec '${realGit}' "$@"\n`,
+    );
+    chmodSync(shim, 0o755);
+    const h = join(root, `home-oldgit-${++n}`);
+    mkdirSync(h);
+    const dir = join(root, `ws-oldgit-${++n}`);
+    writeFileSync(join(h, ".gitconfig"), `[url "${other}"]\n\tinsteadOf = ${origin}\n`);
+    const r = run(origin, undefined, undefined, dir, { HOME: h, PATH: `${bin}:${process.env.PATH}` });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.head, c.c, "git < 2.32 fallback must ignore ~/.gitconfig insteadOf");
+    assert.equal(existsSync(join(dir, "evil.txt")), false);
+  });
+
+  it("blocks reused checkout when repo-local .git/config insteadOf or pushInsteadOf rewrites its origin", () => {
+    for (const key of ["insteadOf", "pushInsteadOf"]) {
+      const dir = join(root, `reuse-local-${key}-${++n}`);
+      const first = run(origin, undefined, undefined, dir);
+      assert.equal(first.status, 0, first.stderr);
+      git(dir, "config", `url.${other}.${key}`, origin);
+      const r = run(origin, "feat", undefined, dir);
+      assert.notEqual(r.status, 0, `reused checkout must fail when local ${key} rewrites origin`);
+      assert.equal(r.guard, "origin-mismatch");
+      assert.equal(r.head, undefined);
+    }
   });
 });

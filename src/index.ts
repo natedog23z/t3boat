@@ -137,7 +137,9 @@ server.registerTool(
       repo: z
         .string()
         .optional()
-        .describe('GitHub URL to clone (owner must be in T3BOAT_ALLOWED_OWNERS). Defaults to the current project\'s origin. "none" skips cloning.'),
+        .describe(
+          'GitHub https URL to clone (owner must be in T3BOAT_ALLOWED_OWNERS; ssh URLs are rejected by default unless T3BOAT_ALLOW_SSH_REPOS=1). Defaults to the current project\'s origin. "none" skips cloning.',
+        ),
       ref: z
         .string()
         .regex(REF_RE, "ref must be a 40-hex SHA or a branch/tag name of [A-Za-z0-9._/-]")
@@ -214,7 +216,9 @@ server.registerTool(
       repo: z
         .string()
         .optional()
-        .describe('GitHub URL whose dependencies to bake (owner in T3BOAT_ALLOWED_OWNERS). Omit or "none" for a base snapshot (T3 and provider CLIs only).'),
+        .describe(
+          'GitHub https URL whose dependencies to bake (owner in T3BOAT_ALLOWED_OWNERS; ssh URLs are rejected by default unless T3BOAT_ALLOW_SSH_REPOS=1). Omit or "none" for a base snapshot (T3 and provider CLIs only).',
+        ),
       ref: z.string().regex(REF_RE, "ref must be a 40-hex SHA or a branch/tag name of [A-Za-z0-9._/-]").optional().describe("Branch, tag or commit to bake at."),
       expectedSha: z.string().regex(SHA_RE, "expectedSha must be a full 40-hex commit id").optional().describe("Exact commit to bake at."),
       size: z.enum(SIZES).optional().describe("boat machine size, capped by T3BOAT_MAX_SIZE (default small)."),

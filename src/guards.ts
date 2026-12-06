@@ -29,9 +29,8 @@ export function allowedOwners(env: NodeJS.ProcessEnv = process.env): string[] {
 
 const OWNER = "([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))";
 const NAME = "([A-Za-z0-9._-]+?)";
-const GITHUB_URL_RES = [
-  // https://github.com/owner/repo(.git)(/) — no userinfo (user:pass@ / token@) allowed.
-  new RegExp(`^https://github\\.com/${OWNER}/${NAME}(?:\\.git)?/?$`, "i"),
+const HTTPS_GITHUB_URL_RE = new RegExp(`^https://github\\.com/${OWNER}/${NAME}(?:\\.git)?/?$`, "i");
+const SSH_GITHUB_URL_RES = [
   // git@github.com:owner/repo(.git)
   new RegExp(`^git@github\\.com:${OWNER}/${NAME}(?:\\.git)?$`, "i"),
   // ssh://git@github.com/owner/repo(.git)
@@ -39,15 +38,39 @@ const GITHUB_URL_RES = [
 ];
 
 /**
+ * Whether ssh GitHub URLs are allowed (`T3BOAT_ALLOW_SSH_REPOS=1`). Off by default because GitHub follows
+ * repository renames and ownership transfers server-side over ssh, past the owner allowlist; https clones
+ * and fetches run with `-c http.followRedirects=false` and fail on transfers.
+ */
+export function sshReposAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.T3BOAT_ALLOW_SSH_REPOS === "1";
+}
+
+function parseGitHubUrl(url: string): { owner: string; name: string; transport: "https" | "ssh" } | undefined {
+  const trimmed = url.trim();
+  const https = trimmed.match(HTTPS_GITHUB_URL_RE);
+  if (https && https[2] !== "." && https[2] !== "..") {
+    return { owner: https[1]!, name: https[2]!, transport: "https" };
+  }
+  for (const re of SSH_GITHUB_URL_RES) {
+    const m = trimmed.match(re);
+    if (m && m[2] !== "." && m[2] !== "..") return { owner: m[1]!, name: m[2]!, transport: "ssh" };
+  }
+  return undefined;
+}
+
+/** True when `url` is a credential-free GitHub ssh URL (`git@github.com:...` or `ssh://git@github.com/...`). */
+export function isGitHubSshUrl(url: string): boolean {
+  return parseGitHubUrl(url)?.transport === "ssh";
+}
+
+/**
  * GitHub owner and repo name from an https or ssh clone URL; undefined for anything else,
  * including URLs carrying credentials (only the literal `git@` ssh user is accepted).
  */
 export function parseGitHubRepo(url: string): { owner: string; name: string } | undefined {
-  for (const re of GITHUB_URL_RES) {
-    const m = url.trim().match(re);
-    if (m && m[2] !== "." && m[2] !== "..") return { owner: m[1]!, name: m[2]! };
-  }
-  return undefined;
+  const p = parseGitHubUrl(url);
+  return p ? { owner: p.owner, name: p.name } : undefined;
 }
 
 /** `owner/name` for display and state; never the raw URL. */
@@ -85,19 +108,32 @@ export class CommitGuardError extends Error {
   }
 }
 
-/** Throws unless `repo` is a GitHub URL whose owner is allowlisted. */
+/**
+ * Throws unless `repo` is a credential-free GitHub URL whose owner is allowlisted, using https
+ * (or ssh only when `T3BOAT_ALLOW_SSH_REPOS=1` is set).
+ */
 export function assertRepoAllowed(repo: string, env: NodeJS.ProcessEnv = process.env): void {
-  const parsed = parseGitHubRepo(repo);
+  const parsed = parseGitHubUrl(repo);
   const allowed = allowedOwners(env);
+  const allowSsh = sshReposAllowed(env);
   if (!parsed) {
     // Never echo the URL itself: it may carry credentials.
+    const forms = allowSsh
+      ? "https or ssh URL (https://github.com/<owner>/<repo>, git@github.com:<owner>/<repo>.git)"
+      : "https URL (https://github.com/<owner>/<repo>.git)";
     throw new Error(
-      `repo is not a credential-free GitHub https or ssh URL (https://github.com/<owner>/<repo>, git@github.com:<owner>/<repo>.git); only GitHub repos owned by ${allowed.join(", ")} may be cloned`,
+      `repo is not a credential-free GitHub ${forms}; only GitHub repos owned by ${allowed.join(", ")} may be cloned`,
     );
   }
   if (!allowed.includes(parsed.owner.toLowerCase())) {
     throw new Error(
       `repo owner ${parsed.owner} is not allowed; allowed owners: ${allowed.join(", ")} (set T3BOAT_ALLOWED_OWNERS to change)`,
+    );
+  }
+  if (parsed.transport === "ssh" && !allowSsh) {
+    throw new Error(
+      `ssh GitHub URLs are rejected by default because GitHub follows repository transfers server-side past the owner allowlist; ` +
+        `use https://github.com/${parsed.owner}/${parsed.name}.git instead (or set T3BOAT_ALLOW_SSH_REPOS=1 to opt in; weaker: transfers are not blocked over ssh)`,
     );
   }
 }
