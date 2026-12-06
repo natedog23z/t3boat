@@ -32,6 +32,8 @@ describe("runDoctor", () => {
     assert.equal(status(r, "forwardEnvUnset"), "ok");
     assert.equal(status(r, "linkedEnvironments"), "ok");
     assert.deepEqual(r.settings.allowedOwners, ["acme", "other"]);
+    assert.equal(r.settings.allowSshRepos, false);
+    assert.match(formatDoctor(r), /allowed owners acme, other \(https only\)/);
     assert.equal(r.settings.maxSize, "medium");
     assert.equal(r.settings.ttlCeilingMinutes, 480);
     assert.equal(r.settings.ttlDefaultMinutes, 30);
@@ -82,6 +84,13 @@ describe("runDoctor", () => {
       assert.equal(status(r, "aiProxy"), "fail");
     });
   }
+
+  it("reports T3BOAT_ALLOW_SSH_REPOS=1 in settings as weaker", async () => {
+    const r = await runDoctor({ boat: boat(), t3: new FakeT3(), env: { T3BOAT_ALLOW_SSH_REPOS: "1" } });
+    assert.equal(r.ok, true);
+    assert.equal(r.settings.allowSshRepos, true);
+    assert.match(formatDoctor(r), /https \+ ssh \(T3BOAT_ALLOW_SSH_REPOS=1, weaker: ssh follows transfers\)/);
+  });
 
   it("reports the park-gc settings as values", async () => {
     const r = await runDoctor({

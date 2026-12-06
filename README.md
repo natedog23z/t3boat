@@ -107,8 +107,8 @@ Without it the VM holds your real keys and sign-ins. `t3boat doctor` checks the 
 | `t3Cli` / `linkedEnvironments` | the local `t3` CLI is missing or linked environments are off (informational with `T3BOAT_SKIP_LINK=1`) |
 
 It also prints the number of linked environments and the effective settings, as values rather than checks: allowed
-owners, max size, TTL default and ceiling, UNKNOWN ceiling, parked GC grace and GC interval, and the start-pacing
-limits. The proxy check reads the switch of the account in scope (your active wallet, the same one sandbox creates
+owners (and whether ssh repo URLs are allowed), max size, TTL default and ceiling, UNKNOWN ceiling, parked GC grace
+and GC interval, and the start-pacing limits. The proxy check reads the switch of the account in scope (your active wallet, the same one sandbox creates
 bill to). boat also proxies a sandbox when the *other* relevant switch is on (the owner of its credential profile or
 the paying organization), so an "off" here can be a false alarm for an organization setup; turning on the switch
 `doctor` reads is always enough.
@@ -174,9 +174,11 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
 - **GC (the only automatic delete).** A slow pass, at most once per `T3BOAT_GC_INTERVAL_MINUTES` (default 15)
   across every server on the state dir, and only by the one process holding `<stateDir>/gc.lock` (a pass that
   finds it held skips). The lock has live-owner semantics: it is taken over only when its holder's pid is dead
-  (same host) or it has not been refreshed for 6 hours; the holder refreshes it before every sandbox. It decides
-  from boat's state and the record's age only (no thread scan), and **only ever DELETEs a sandbox boat reports
-  `archived` at that moment**:
+  (same host) or it has not been refreshed for 6 hours; the holder refreshes it before every sandbox and again
+  immediately before each DELETE (checking both its token on disk and that the 6-hour stale window has not elapsed).
+  A stalled holder that loses or expires its lock aborts without mutating state, sending DELETE, logging a deletion,
+  or counting it. It decides from boat's state and the record's age only (no thread scan), and **only ever DELETEs a
+  sandbox boat reports `archived` at that moment**:
   - `parked` for longer than `T3BOAT_PARKED_GC_HOURS` (default 24): DELETE only when boat's `stoppedAt` on
     **both** GC reads equals the pinned one, at least the grace has passed since `parkedAt` (this manager's first
     sight of the park) **and** since `stoppedAt`. A pass that has to record anything (a new park, a pin) never
@@ -541,8 +543,9 @@ manage each other's sandboxes without overwriting each other's records:
   load: `claimed` goes back to `ready` (a claim never sent anything to boat) and claim fields are dropped;
   `destroying` stays decided.
 - **GC lock and stamps.** `<stateDir>/gc.lock` (one GC pass at a time; taken without waiting; refreshed by its
-  holder, taken over only from a dead pid or after 6 h without a refresh), `gc.json` (when the last pass ran),
-  `starts.json` + `starts.lock` (the shared start-pacing log).
+  holder before every sandbox and immediately before each DELETE, taken over only from a dead pid or after 6 h
+  without a refresh; a holder whose token was replaced or aged past 6 h aborts without deleting or counting),
+  `gc.json` (when the last pass ran), `starts.json` + `starts.lock` (the shared start-pacing log).
 - **Legacy migration.** A `state.json` from an older version is migrated once: one process claims it with an
   atomic rename, writes each record (sanitized, see *Redaction*) unless the id already has a record or a
   tombstone, and removes the legacy file. If a write fails, only the rows not yet written are put back for a
@@ -571,6 +574,7 @@ manage each other's sandboxes without overwriting each other's records:
 | `T3BOAT_SKIP_LINK` | `1` = provision + pair the VM but don't link it locally (testing) |
 | `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (never renewed: it parks, then the GC deletes it; a failed bake loses its protection first) |
 | `T3BOAT_ALLOWED_OWNERS` | `natedog23z`; comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
+| `T3BOAT_ALLOW_SSH_REPOS` | unset (https only); `1` = opt in to GitHub ssh URLs (`git@github.com:...`, `ssh://git@github.com/...`) — **weaker**: GitHub follows repository transfers server-side over ssh past the owner allowlist |
 | `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request |
 | `T3BOAT_DOCTOR_STRICT` | `1` = `doctor` / `boat_doctor` treat an unverifiable AI proxy state as a failure |
 | `T3BOAT_SNAPSHOT_MAX_AGE_DAYS` | `7`; a snapshot older than this is stale (see *Golden boot*) |
@@ -583,15 +587,18 @@ manage each other's sandboxes without overwriting each other's records:
 The allowlist, ref rules and size cap run before any VM is created, so a rejected request creates nothing.
 The commit guard runs on the VM after the clone and checkout; when it fails the sandbox is always deleted.
 
-- **Repo owner allowlist**: only GitHub repos (`https://github.com/<owner>/<repo>[.git]`,
-  `git@github.com:<owner>/<repo>.git` or `ssh://git@github.com/...`) whose owner is in `T3BOAT_ALLOWED_OWNERS`
-  can be cloned. Other hosts, local paths, unparseable URLs and URLs carrying credentials (`user:pass@`,
-  `token@`, any ssh user other than `git`) are rejected. This also applies to the default (the current project's
-  origin). Stored and displayed repos are `owner/repo`.
+- **Repo owner allowlist (https only by default)**: only credential-free GitHub https repos
+  (`https://github.com/<owner>/<repo>[.git]`) whose owner is in `T3BOAT_ALLOWED_OWNERS` can be cloned by default.
+  Other hosts, local paths, unparseable URLs and URLs carrying credentials (`user:pass@`, `token@`, any ssh user
+  other than `git`) are rejected. GitHub ssh URLs (`git@github.com:<owner>/<repo>.git`,
+  `ssh://git@github.com/...`) are **rejected by default** because GitHub follows repository renames and ownership
+  transfers server-side over ssh, which would bypass the owner allowlist. Set `T3BOAT_ALLOW_SSH_REPOS=1` only if
+  you explicitly accept that weaker guarantee. This also applies to the default (the current project's origin).
+  Stored and displayed repos are `owner/repo`.
 - **No redirects**: clone and every fetch in the setup step run with `-c http.followRedirects=false` (clone also
   stores it in the checkout's config). GitHub redirects transferred or renamed repos, so over https such a redirect
   fails the setup (a guard failure: the sandbox is deleted) instead of cloning a repo now owned by someone else.
-  ssh can't be controlled client-side: an ssh URL follows GitHub renames/transfers. **https is recommended.**
+  Because ssh cannot be controlled client-side, ssh URLs are disabled unless `T3BOAT_ALLOW_SSH_REPOS=1` is set.
 - **Redaction**: one redactor (`src/redact.ts`) runs on every string that leaves the process or is saved:
   stderr log lines, progress messages (also MCP progress notifications), errors, every MCP tool result (one
   `redactedText` chokepoint, including `boat_sandbox_exec`, `boat_sandbox_list` and `boat_doctor`), the error results

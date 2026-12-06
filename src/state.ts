@@ -84,9 +84,9 @@ function readLock(path: string): LockInfo | undefined {
 /** A held named lock (see `StateStore.tryLock`). */
 export interface LockHandle {
   release(): void;
-  /** Re-stamps the lock's age, while it is still ours. Long holders call this so a live owner is never robbed. */
+  /** Re-stamps the lock's age, while it is still ours and not yet stale. Long holders call this so a live owner is never robbed. */
   refresh(): boolean;
-  /** Whether the lock on disk is still ours. */
+  /** Whether the lock on disk is still ours and within its stale window. */
   held(): boolean;
 }
 
@@ -261,11 +261,15 @@ export class StateStore<T extends RecordLike> {
     const token = randomUUID();
     const release = this.acquire(path, steal, token);
     if (!release) return undefined;
+    const isHeld = () => {
+      const info = readLock(path);
+      return !!info && info.token === token && Date.now() - info.at < steal;
+    };
     return {
       release,
       refresh: () => {
-        // Rewrite `at` only while the lock is still ours (atomic rename over it).
-        if (readLock(path)?.token !== token) return false;
+        // Rewrite `at` only while the lock is still ours and not yet past the stale takeover window.
+        if (!isHeld()) return false;
         try {
           writeStateFile(path, JSON.stringify({ pid: process.pid, token, at: Date.now() }));
           return true;
@@ -273,7 +277,7 @@ export class StateStore<T extends RecordLike> {
           return false;
         }
       },
-      held: () => readLock(path)?.token === token,
+      held: isHeld,
     };
   }
 

@@ -1777,6 +1777,10 @@ export class SandboxManager {
         .map((r) => r.boot!.snapshot!);
       return new Set<string>([...records, ...live.map((l) => l.name)]);
     };
+    if (!lock.held()) {
+      progress("the GC lock was lost; stopping this prune (the next owner finishes it)");
+      return [];
+    }
     const { names, todo } = this.catalog.update((d) => {
       const now = Date.now();
       for (const x of d.saving) {
@@ -1822,11 +1826,19 @@ export class SandboxManager {
         break;
       }
       if (go === "skip") continue;
+      if (!lock.refresh()) {
+        progress("the GC lock was lost; stopping this prune (the next owner finishes it)");
+        break;
+      }
       try {
         await this.boat.deleteSavedSnapshot(n);
       } catch (e) {
         progress(`deleting snapshot ${n} failed (retried by the next prune): ${errorMessage(e)}`);
         continue;
+      }
+      if (!lock.held()) {
+        progress("the GC lock was lost; stopping this prune (the next owner finishes it)");
+        break;
       }
       deleted.push(n);
       this.catalog.update((d) => {
@@ -2414,6 +2426,10 @@ export class SandboxManager {
         } catch (e) {
           say(`GC of ${s.name} failed (retrying next pass): ${errorMessage(e)}`);
         }
+        if (!lock.held()) {
+          say("GC lock was lost; stopping this pass");
+          break;
+        }
       }
       // Snapshot housekeeping under the same lock: stale save intents and pending deletes (no new selection).
       if (lock.refresh()) {
@@ -2457,6 +2473,10 @@ export class SandboxManager {
       if (Number.isFinite(parkedAt) && Date.now() - parkedAt < mode.graceMs) return false;
     }
     const view = await this.boatView(s.sandboxId);
+    if (!lock.held()) {
+      say(`not deleting ${s.name}: GC lock was lost`);
+      return false;
+    }
     // Anything to record (a new park, a pin) ends this pass for this record: no delete on a changed record.
     if (!(await this.gcObserve(s, seen, view, say))) return false;
     const why = mayDelete(seen, view, Date.now(), { ...mode, bakeLapsed: this.bakeLapsed(seen, view) });
@@ -2486,6 +2506,10 @@ export class SandboxManager {
     const decided: ManagedSandbox = { ...s };
     // Last look, immediately before the DELETE (no other await in between): the same predicate again.
     const last = await this.boatView(s.sandboxId);
+    if (!lock.held()) {
+      say(`not deleting ${s.name}: GC lock was lost`);
+      return false;
+    }
     if (!(await this.gcObserve(s, decided, last, say))) return false;
     const now = Date.now();
     const whyNot = mayDelete(decided, last, now, { ...mode, bakeLapsed: this.bakeLapsed(decided, last) });
@@ -2493,8 +2517,17 @@ export class SandboxManager {
       say(`not deleting ${s.name} after all (final check): ${whyNot}`);
       return false;
     }
-    if (!lock.held() || this.store.read(s.sandboxId)?.version !== decided.version) return false;
+    if (this.store.read(s.sandboxId)?.version !== decided.version) return false;
+    // Fresh token + stale-window check and stamp refresh immediately before the DELETE.
+    if (!lock.refresh()) {
+      say(`not deleting ${s.name}: GC lock was lost`);
+      return false;
+    }
     await this.boat.deleteSandbox(s.sandboxId);
+    if (!lock.held()) {
+      say(`GC lock was lost while deleting ${s.name}; not counting`);
+      return false;
+    }
     if (s.environmentId) {
       try {
         await this.t3.unlink(s.environmentId);

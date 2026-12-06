@@ -6,6 +6,7 @@ import {
   allowedOwners,
   assertRepoAllowed,
   assertSizeAllowed,
+  isGitHubSshUrl,
   isValidRef,
   isValidSha,
   maxSize,
@@ -13,7 +14,7 @@ import {
   displayRepo,
   redactRepo,
   repoLabel,
-
+  sshReposAllowed,
   validateCreateInput,
 } from "../src/guards.ts";
 
@@ -89,22 +90,73 @@ describe("GitHub URL parsing", () => {
 });
 
 describe("owner allowlist", () => {
-  it("defaults to natedog23z", () => {
+  it("defaults to natedog23z (https only by default)", () => {
     assert.deepEqual(allowedOwners({}), ["natedog23z"]);
     assert.doesNotThrow(() => assertRepoAllowed("https://github.com/natedog23z/t3boat.git", {}));
-    assert.doesNotThrow(() => assertRepoAllowed("git@github.com:NATEDOG23Z/t3boat.git", {}));
+    assert.doesNotThrow(() => assertRepoAllowed("https://github.com/NATEDOG23Z/t3boat.git", {}));
     assert.throws(() => assertRepoAllowed("https://github.com/trevize-dev/t3boat.git", {}), /not allowed/);
   });
   it("is configurable via T3BOAT_ALLOWED_OWNERS, case-insensitive", () => {
     const env = { T3BOAT_ALLOWED_OWNERS: " Trevize-Dev , acme ,," };
     assert.deepEqual(allowedOwners(env), ["trevize-dev", "acme"]);
-    assert.doesNotThrow(() => assertRepoAllowed("git@github.com:trevize-dev/t3boat.git", env));
+    assert.doesNotThrow(() => assertRepoAllowed("https://github.com/trevize-dev/t3boat.git", env));
     assert.doesNotThrow(() => assertRepoAllowed("https://github.com/ACME/x", env));
     assert.throws(() => assertRepoAllowed("https://github.com/natedog23z/t3boat", env), /not allowed/);
   });
   it("rejects non-GitHub and unparseable URLs", () => {
     assert.throws(() => assertRepoAllowed("https://gitlab.com/natedog23z/t3boat.git", {}), /not a credential-free GitHub/);
     assert.throws(() => assertRepoAllowed("/tmp/natedog23z/repo", {}), /not a credential-free GitHub/);
+  });
+});
+
+describe("ssh GitHub URL policy (issue #3)", () => {
+  const sshUrls = [
+    "git@github.com:natedog23z/t3boat.git",
+    "git@github.com:NATEDOG23Z/t3boat",
+    "GIT@GITHUB.COM:natedog23z/t3boat.git",
+    "ssh://git@github.com/natedog23z/t3boat.git",
+    "ssh://git@github.com:22/natedog23z/t3boat.git",
+    "  git@github.com:natedog23z/t3boat.git  ",
+  ];
+
+  it("identifies ssh vs https URLs", () => {
+    for (const u of sshUrls) assert.equal(isGitHubSshUrl(u), true, u);
+    assert.equal(isGitHubSshUrl("https://github.com/natedog23z/t3boat.git"), false);
+    assert.equal(isGitHubSshUrl("https://gitlab.com/natedog23z/t3boat.git"), false);
+  });
+
+  it("rejects allowlisted ssh URLs by default and suggests https", () => {
+    assert.equal(sshReposAllowed({}), false);
+    for (const url of sshUrls) {
+      assert.throws(
+        () => assertRepoAllowed(url, {}),
+        (e: Error) =>
+          /ssh GitHub URLs are rejected by default/.test(e.message) &&
+          /transfers/.test(e.message) &&
+          /https:\/\/github\.com\/natedog23z\/t3boat\.git/i.test(e.message) &&
+          /T3BOAT_ALLOW_SSH_REPOS=1/.test(e.message),
+      );
+    }
+  });
+
+  it("fails closed on non-'1' T3BOAT_ALLOW_SSH_REPOS values", () => {
+    for (const v of ["", "0", "false", "true", "yes", " 1 "]) {
+      assert.equal(sshReposAllowed({ T3BOAT_ALLOW_SSH_REPOS: v }), false);
+      assert.throws(() => assertRepoAllowed("git@github.com:natedog23z/t3boat.git", { T3BOAT_ALLOW_SSH_REPOS: v }), /ssh GitHub URLs are rejected/);
+    }
+  });
+
+  it("allows allowlisted ssh URLs only when T3BOAT_ALLOW_SSH_REPOS=1, still enforcing owner allowlist and no credentials", () => {
+    const env = { T3BOAT_ALLOW_SSH_REPOS: "1", T3BOAT_ALLOWED_OWNERS: "Trevize-Dev, natedog23z" };
+    assert.equal(sshReposAllowed(env), true);
+    for (const url of [...sshUrls, "git@github.com:trevize-dev/t3boat.git"]) {
+      assert.doesNotThrow(() => assertRepoAllowed(url, env), url);
+    }
+    assert.throws(() => assertRepoAllowed("git@github.com:other/t3boat.git", env), /not allowed/);
+    assert.throws(
+      () => assertRepoAllowed("ssh://git:s3cr3t@github.com/natedog23z/t3boat.git", env),
+      (e: Error) => /credential-free/.test(e.message) && !e.message.includes("s3cr3t"),
+    );
   });
 });
 

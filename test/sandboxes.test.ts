@@ -161,9 +161,10 @@ describe("T3BOAT_KEEP_FAILED", () => {
 
 describe("repo URL is never echoed", () => {
   const URL_ = "git@github.com:natedog23z/t3boat.git";
+  const allowSsh = { T3BOAT_ALLOW_SSH_REPOS: "1" };
   it("stores and reports owner/name only", async () => {
     const msgs: string[] = [];
-    const { boat, manager } = setup();
+    const { boat, manager } = setup({}, allowSsh);
     const s = await create(manager, { repo: URL_ }, (m) => msgs.push(m));
     assert.equal(s.repo, "natedog23z/t3boat");
     assert.ok(msgs.some((m) => m.includes("cloning natedog23z/t3boat")));
@@ -174,7 +175,7 @@ describe("repo URL is never echoed", () => {
     assert.ok(boat.commands.some((c) => c.includes(`clone --quiet -c http.followRedirects=false -- '${URL_}'`)));
   });
   it("redacts the URL from clone failure output", async () => {
-    const { manager } = setup({ cloneExitCode: 128, cloneStdout: `fatal: repository '${URL_}' not found\n` });
+    const { manager } = setup({ cloneExitCode: 128, cloneStdout: `fatal: repository '${URL_}' not found\n` }, allowSsh);
     await assert.rejects(
       create(manager, { repo: URL_ }),
       (e: Error) => e.message.includes("natedog23z/t3boat") && !e.message.includes(URL_),
@@ -393,8 +394,17 @@ describe("pre-VM rejection", () => {
   it("rejects a non-GitHub host", () => rejectsWithoutVm({ repo: "https://gitlab.com/natedog23z/t3boat.git" }, /not a credential-free GitHub/));
   it("rejects credentials in an https URL", () =>
     rejectsWithoutVm({ repo: "https://natedog23z:tok@github.com/natedog23z/t3boat.git" }, /^(?!.*tok@).*credential-free/s));
-  it("allows an ssh repo in an env allowlist", async () => {
-    const { boat, manager } = setup({}, { T3BOAT_ALLOWED_OWNERS: "Acme,natedog23z" });
+  it("rejects an allowlisted ssh repo by default without creating a VM (issue #3)", async () => {
+    await rejectsWithoutVm({ repo: "git@github.com:natedog23z/t3boat.git" }, /ssh GitHub URLs are rejected by default/);
+    await rejectsWithoutVm({ repo: "ssh://git@github.com/natedog23z/t3boat.git" }, /ssh GitHub URLs are rejected by default/);
+    // bake enforces the same guard before any boat call
+    const { boat, manager } = setup();
+    await assert.rejects(manager.bake({ repo: "git@github.com:natedog23z/t3boat.git" }), /ssh GitHub URLs are rejected by default/);
+    assert.equal(boat.created.length, 0);
+    assert.equal(boat.calls.length, 0);
+  });
+  it("allows an ssh repo in an env allowlist only when T3BOAT_ALLOW_SSH_REPOS=1", async () => {
+    const { boat, manager } = setup({}, { T3BOAT_ALLOWED_OWNERS: "Acme,natedog23z", T3BOAT_ALLOW_SSH_REPOS: "1" });
     const s = await create(manager, { repo: "git@github.com:acme/widget.git" });
     assert.equal(s.phase, "ready");
     assert.equal(boat.created.length, 1);

@@ -2,7 +2,7 @@
 // is a yes/no, a status, a setting or a count; the report also goes through the redactor on output.
 
 import { type AiProxySettings, BoatError } from "./boat.ts";
-import { allowedOwners, maxSize } from "./guards.ts";
+import { allowedOwners, maxSize, sshReposAllowed } from "./guards.ts";
 import { type SnapshotSettings, snapshotSettings } from "./golden.ts";
 import { type StartLimits, startLimitsFromEnv } from "./pacing.ts";
 import { redact } from "./redact.ts";
@@ -36,6 +36,7 @@ export interface DoctorReport {
   /** Effective settings, reported as values (not checks). */
   settings: {
     allowedOwners: string[];
+    allowSshRepos: boolean;
     maxSize: string;
     ttlCeilingMinutes: number;
     ttlDefaultMinutes: number;
@@ -191,6 +192,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   }
   const settings = {
     allowedOwners: allowedOwners(env),
+    allowSshRepos: sshReposAllowed(env),
     maxSize: size,
     ttlCeilingMinutes: envNumber(env.T3BOAT_TTL_HARD_CEILING_MINUTES, DEFAULT_TTL_CEILING_MINUTES),
     ttlDefaultMinutes: envNumber(env.T3BOAT_TTL_MINUTES, DEFAULT_TTL_MINUTES),
@@ -212,8 +214,9 @@ export function formatDoctor(r: DoctorReport): string {
   const label = (c: DoctorCheck) => (c.status === "unknown" ? (r.strict ? "UNKNOWN (strict: failure)" : "UNKNOWN (warning)") : c.status.toUpperCase());
   const lines = r.checks.map((c) => `${label(c).padEnd(7)} ${c.name}: ${c.detail}${c.fix && c.status !== "ok" && c.status !== "info" ? `\n        fix: ${c.fix}` : ""}`);
   const st = r.settings;
+  const sshMode = st.allowSshRepos ? "https + ssh (T3BOAT_ALLOW_SSH_REPOS=1, weaker: ssh follows transfers)" : "https only";
   lines.push(
-    `settings: allowed owners ${st.allowedOwners.join(", ")}; max size ${st.maxSize}; TTL default ${st.ttlDefaultMinutes} min; ` +
+    `settings: allowed owners ${st.allowedOwners.join(", ")} (${sshMode}); max size ${st.maxSize}; TTL default ${st.ttlDefaultMinutes} min; ` +
       `TTL ceiling ${st.ttlCeilingMinutes} min; UNKNOWN ceiling ${st.unknownCeilingMinutes} min; parked GC grace ${st.parkedGcHours} h ` +
       `(GC every ${st.gcIntervalMinutes} min); start pacing ${st.startLimits.perMinute}/min, ${st.startLimits.perHour}/h, ${st.startLimits.perDay}/day; ` +
       `snapshots stale after ${st.snapshots.maxAgeDays} days (${st.snapshots.staleMode}), ${st.snapshots.keep} kept per key`,
