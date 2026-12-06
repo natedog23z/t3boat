@@ -3,6 +3,7 @@
 
 import { type AiProxySettings, BoatError } from "./boat.ts";
 import { allowedOwners, maxSize } from "./guards.ts";
+import { type SnapshotSettings, snapshotSettings } from "./golden.ts";
 import { type StartLimits, startLimitsFromEnv } from "./pacing.ts";
 import { redact } from "./redact.ts";
 import {
@@ -42,6 +43,8 @@ export interface DoctorReport {
     parkedGcHours: number;
     gcIntervalMinutes: number;
     startLimits: StartLimits;
+    /** Golden boot: snapshot max age, stale handling and how many are kept per key. */
+    snapshots: SnapshotSettings;
   };
 }
 
@@ -195,6 +198,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
     parkedGcHours: envNumber(env.T3BOAT_PARKED_GC_HOURS, DEFAULT_PARKED_GC_HOURS),
     gcIntervalMinutes: envNumber(env.T3BOAT_GC_INTERVAL_MINUTES, DEFAULT_GC_INTERVAL_MINUTES),
     startLimits: startLimitsFromEnv(env),
+    snapshots: snapshotSettings(env),
   };
 
   const strict = deps.strict ?? env.T3BOAT_DOCTOR_STRICT === "1";
@@ -211,7 +215,8 @@ export function formatDoctor(r: DoctorReport): string {
   lines.push(
     `settings: allowed owners ${st.allowedOwners.join(", ")}; max size ${st.maxSize}; TTL default ${st.ttlDefaultMinutes} min; ` +
       `TTL ceiling ${st.ttlCeilingMinutes} min; UNKNOWN ceiling ${st.unknownCeilingMinutes} min; parked GC grace ${st.parkedGcHours} h ` +
-      `(GC every ${st.gcIntervalMinutes} min); start pacing ${st.startLimits.perMinute}/min, ${st.startLimits.perHour}/h, ${st.startLimits.perDay}/day`,
+      `(GC every ${st.gcIntervalMinutes} min); start pacing ${st.startLimits.perMinute}/min, ${st.startLimits.perHour}/h, ${st.startLimits.perDay}/day; ` +
+      `snapshots stale after ${st.snapshots.maxAgeDays} days (${st.snapshots.staleMode}), ${st.snapshots.keep} kept per key`,
   );
   lines.push(
     !r.ok

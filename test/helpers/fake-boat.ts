@@ -4,7 +4,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BoatSandbox, CommandResult } from "../../src/boat.ts";
+import type { BoatSandbox, CommandResult, SavedSnapshot } from "../../src/boat.ts";
 import { HEAD_MARKER } from "../../src/bootstrap.ts";
 import type { BoatApi, LocalT3Api } from "../../src/sandboxes.ts";
 
@@ -18,6 +18,10 @@ export interface FakeBoatOptions {
   /** Exit code of install.sh (non-zero = a non-guard setup failure). */
   installExitCode?: number;
 }
+
+/** sha256-shaped lockfile hashes for tests. */
+export const LOCK_A = "a".repeat(64);
+export const LOCK_B = "b".repeat(64);
 
 /** A thread row as `t3 thread list --json` prints it (only the fields t3boat reads, plus extras). */
 export type ThreadRow = Record<string, unknown> & { threadId: string; status: string };
@@ -50,6 +54,31 @@ export class FakeBoat implements BoatApi {
   listResult: Record<string, CommandResult> = {};
   /** Sandbox ids getSandbox answers with 404 (boat no longer knows them). */
   readonly gone = new Set<string>();
+  /** Saved snapshots boat holds, by name. */
+  readonly saved = new Map<string, SavedSnapshot>();
+  /** Saved-snapshot names deleted, in order. */
+  readonly deletedSnapshots: string[] = [];
+  /** POST /saved-snapshots calls. */
+  readonly saves: { sandboxId: string; name: string }[] = [];
+  /** POST /sandboxes/{id}/resume calls. */
+  readonly resumes: { id: string; input: { ttlSeconds?: number } }[] = [];
+  /** Statuses the next saves report: first the POST answer, then one per GET (default: ready at once). */
+  saveStatuses: string[] = [];
+  /** The checkout's lockfile as `lockfileCommand` reports it (null: none). Per sandbox overrides in `locks`. */
+  lock: { lockfile: string; hash: string } | null = { lockfile: "package-lock.json", hash: LOCK_A };
+  locks: Record<string, { lockfile: string; hash: string } | null> = {};
+  /** Exit code of the dependency install. */
+  depsExitCode = 0;
+  /** Output of the dependency install. */
+  depsStdout = "added 1 package\n";
+  /** When set, getSavedSnapshot throws it. */
+  getSavedError: Error | undefined;
+  /** Exit code of the bake's tool check (t3, claude, codex present). */
+  toolsExitCode = 0;
+  /** PATCH /sandboxes/{id} label replacements, in order. */
+  readonly labelSets: { id: string; labels: Record<string, string> }[] = [];
+  /** When set, setLabels throws it. */
+  setLabelsError: Error | undefined;
   private next = 1;
 
   private readonly opts: FakeBoatOptions;
@@ -65,6 +94,9 @@ export class FakeBoat implements BoatApi {
   async createSandbox(input: Parameters<BoatApi["createSandbox"]>[0]): Promise<BoatSandbox> {
     this.record("createSandbox", input);
     this.created.push(input);
+    if (input.from !== undefined && this.saved.get(input.from)?.status !== "ready") {
+      throw Object.assign(new Error(`boat 404 snapshot_not_found: ${input.from}`), { status: 404 });
+    }
     return { id: `sbx_${this.next++}`, state: "starting", name: input.name };
   }
 
@@ -100,6 +132,19 @@ export class FakeBoat implements BoatApi {
       };
     }
     if (command.includes("auth pairing create")) return { exitCode: 0, stdout: '{"credential":"PAIRCODE"}', stderr: "" };
+    if (command.includes("T3BOAT_TOOLS=ok")) {
+      return this.toolsExitCode
+        ? { exitCode: this.toolsExitCode, stdout: "", stderr: "t3boat: codex is not installed or does not run\n" }
+        : { exitCode: 0, stdout: "T3BOAT_TOOLS=ok\n", stderr: "" };
+    }
+    if (command.includes("T3BOAT_LOCK=")) {
+      const lock = id in this.locks ? this.locks[id] : this.lock;
+      return { exitCode: 0, stdout: lock ? `T3BOAT_LOCK=${lock.lockfile}:${lock.hash}\n` : "T3BOAT_LOCK=none\n", stderr: "" };
+    }
+    if (command.includes("npm ci") || command.includes("--frozen-lockfile")) {
+      return { exitCode: this.depsExitCode, stdout: this.depsStdout, stderr: "" };
+    }
+    if (command.includes("scrubbed")) return { exitCode: 0, stdout: "[t3boat] scrubbed\n", stderr: "" };
     if (command.includes("thread list") && this.listResult[id]) return this.listResult[id]!;
     if (command.includes("thread list")) {
       // Like the real command: thread rows, then how many projects were listed (one checkout).
@@ -152,6 +197,59 @@ export class FakeBoat implements BoatApi {
   async listSandboxes(label: string): Promise<BoatSandbox[]> {
     this.record("listSandboxes", label);
     return [];
+  }
+
+  async setLabels(id: string, labels: Record<string, string>): Promise<BoatSandbox> {
+    this.record("setLabels", id, labels);
+    if (this.setLabelsError) throw this.setLabelsError;
+    this.labelSets.push({ id, labels });
+    this.info[id] = { ...this.info[id], labels: { ...labels } };
+    return { id, state: "ready", labels };
+  }
+
+  async resumeSandbox(id: string, input: { ttlSeconds?: number } = {}): Promise<BoatSandbox> {
+    this.record("resumeSandbox", id, input);
+    this.resumes.push({ id, input });
+    // boat starts it again: later reads report it live (no stoppedAt).
+    const { stoppedAt: _s, ...rest } = this.info[id] ?? {};
+    this.info[id] = { ...rest, state: "ready" };
+    return { id, state: "provisioning" };
+  }
+
+  async saveSnapshot(sandboxId: string, name: string): Promise<SavedSnapshot> {
+    this.record("saveSnapshot", sandboxId, name);
+    this.saves.push({ sandboxId, name });
+    const status = this.saveStatuses.shift() ?? "ready";
+    const snap: SavedSnapshot = {
+      name,
+      status,
+      sourceSandboxId: sandboxId,
+      createdAt: new Date().toISOString(),
+      ...(status === "ready" ? { snapshotId: `snap_${name}` } : {}),
+      ...(status === "failed" ? { error: "disk full" } : {}),
+    };
+    this.saved.set(name, snap);
+    return { ...snap };
+  }
+
+  async getSavedSnapshot(name: string): Promise<SavedSnapshot> {
+    this.record("getSavedSnapshot", name);
+    if (this.getSavedError) throw this.getSavedError;
+    const snap = this.saved.get(name);
+    if (!snap) throw Object.assign(new Error(`boat 404 snapshot_not_found: ${name}`), { status: 404 });
+    if (snap.status === "saving") {
+      const next = this.saveStatuses.shift() ?? "ready";
+      snap.status = next;
+      if (next === "ready") snap.snapshotId = `snap_${name}`;
+      if (next === "failed") snap.error = "disk full";
+    }
+    return { ...snap };
+  }
+
+  async deleteSavedSnapshot(name: string): Promise<void> {
+    this.record("deleteSavedSnapshot", name);
+    this.deletedSnapshots.push(name);
+    this.saved.delete(name);
   }
 
   async deleteSandbox(id: string): Promise<void> {
