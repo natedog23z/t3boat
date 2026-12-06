@@ -297,3 +297,40 @@ describe("redact: QA round 4", async () => {
     }
   });
 });
+
+describe("redact: QA round 5", () => {
+  const PW5 = "Zq9Xw8hunter2";
+  for (const [input, want] of [
+    [`password://${PW5}`, `password:${MASK}`],
+    [`db_password: //${PW5} rest`, `db_password: ${MASK}`],
+    [`[app] Secret://${PW5}\nnext`, `[app] Secret:${MASK}\nnext`],
+  ] as const) {
+    it(`masks a credential value starting with // (${JSON.stringify(input.slice(0, 14))})`, () => assert.equal(redact(input), want));
+  }
+
+  it("ordinary URLs are unchanged", () => {
+    for (const u of ["https://github.com/natedog23z/t3boat.git", "git@github.com:natedog23z/t3boat.git", "ssh://github.com/a/b.git", "see https://example.com/a?x=1"]) {
+      assert.equal(redact(u), u);
+    }
+    // URL userinfo (including x-access-token) is stripped as before; the bare form keeps its masked shape.
+    assert.equal(redact(`https://x-access-token:${PW5}@github.com/a/b.git`), "https://github.com/a/b.git");
+    assert.equal(redact(`x-access-token:${PW5}@github.com`), `x-access-token:${MASK}@github.com`);
+  });
+
+  it("an empty Authorization header never touches the next line", () => {
+    assert.equal(redact("Authorization:\nHTTP/1.1 200 OK"), "Authorization:\nHTTP/1.1 200 OK");
+    assert.equal(redact("Authorization: \r\nstatus: ok"), "Authorization: \r\nstatus: ok");
+    // A bare scheme is the value on its own line; the next line is untouched.
+    assert.equal(redact("Authorization: Bearer\nabcdefgh12345678"), `Authorization: ${MASK}\nabcdefgh12345678`);
+    assert.equal(redact(`Authorization: Bearer ${PW5}\nnext`), `Authorization: ${MASK}\nnext`);
+    assert.equal(redact("Bearer\nabcdefgh12345678"), "Bearer\nabcdefgh12345678");
+  });
+
+  it("redactedText of the exec fixture still parses with every kept line intact", async () => {
+    const { ROUND4_KEPT, ROUND4_SECRETS, ROUND4_STDOUT } = await import("./helpers/round4.ts");
+    const out = redactedText({ ok: true, exitCode: 0, stdout: ROUND4_STDOUT });
+    const lines = JSON.parse(out).stdout.split("\n");
+    for (const k of ROUND4_KEPT) assert.ok(lines.includes(k), `lost ${k}`);
+    for (const s of ROUND4_SECRETS) assert.ok(!out.includes(s), `leaked ${s}`);
+  });
+});

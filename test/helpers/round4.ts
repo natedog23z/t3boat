@@ -14,9 +14,24 @@ export const ROUND4_STDOUT = [
   "-----END RSA PRIVATE KEY-----",
   `API_PASSWORD=***tail-${PW}`,
   "health: ok after the key",
+  // QA round 5: a credential value starting with `//`, an empty Authorization header, ordinary URLs.
+  `password://${PW}-slash`,
+  `db_password: //${PW}-slash2`,
+  "Authorization:",
+  "HTTP/1.1 200 OK",
+  "clone https://github.com/natedog23z/t3boat.git",
+  `push https://x-access-token:${PW}@github.com/natedog23z/t3boat.git`,
 ].join("\n");
 
 /** Must never appear in redacted output. */
 export const ROUND4_SECRETS = [PW, ...PEM_BODY];
 /** Lines that must survive intact. */
-export const ROUND4_KEPT = ["DB_PASSWORD=", "server healthy", "health: ok after the key"];
+export const ROUND4_KEPT = [
+  "DB_PASSWORD=",
+  "server healthy",
+  "health: ok after the key",
+  "Authorization:",
+  "HTTP/1.1 200 OK",
+  "clone https://github.com/natedog23z/t3boat.git",
+  "push https://github.com/natedog23z/t3boat.git",
+];

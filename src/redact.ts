@@ -33,15 +33,15 @@ const TOKENS: RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{16,}/g,
 ];
 
-/** `Authorization: <scheme> <credential>` header lines. */
-const AUTH_HEADER = /\b(Authorization\s{0,8}:\s{0,8})(?:([A-Za-z]{1,32})(\s{1,8})(?=[^\s'",\\]))?([^\s'",\\]+)/gi;
+/** `Authorization: <scheme> <credential>` header lines. Only spaces/tabs between parts: never crosses a line break. */
+const AUTH_HEADER = /\b(Authorization[ \t]{0,8}:[ \t]{0,8})(?:([A-Za-z]{1,32})([ \t]{1,8})(?=[^\s'",\\]))?([^\s'",\\]+)/gi;
 /**
  * HTTP auth schemes followed by a credential: `Basic dXNlcjpwYXNz`, `Bearer …`, `Token …`, `Negotiate …`. In free
  * text the credential must look like one (a digit, a token68 symbol, or mixed case), so prose such as "token
  * expired" or "Basic authentication" stays readable. `Digest k=v, …` parameters are masked to the end of the line.
  */
-const AUTH_SCHEME = /\b(Basic|Bearer|Token|Negotiate)(\s{1,8})(?!\*\*\*)([A-Za-z0-9._~+/=-]{8,})/gi;
-const DIGEST = /\b(Digest\s{1,8})(?=[A-Za-z]{1,32}=)(?!\*\*\*)[^\n]*/gi;
+const AUTH_SCHEME = /\b(Basic|Bearer|Token|Negotiate)([ \t]{1,8})(?!\*\*\*)([A-Za-z0-9._~+/=-]{8,})/gi;
+const DIGEST = /\b(Digest[ \t]{1,8})(?=[A-Za-z]{1,32}=)(?!\*\*\*)[^\n]*/gi;
 const credentialLike = (t: string) => /[0-9._~+/=-]/.test(t) || (/[a-z]/.test(t) && /[A-Z]/.test(t));
 /** A value that starts with an HTTP auth scheme and a credential (env guard: always a secret). */
 const AUTH_SCHEME_VALUE = /^\s*(?:Basic|Bearer|Digest|Token|Negotiate)\s+\S/i;
@@ -101,7 +101,7 @@ function maskAssignments(text: string): string {
   let last = 0;
   ASSIGNMENT.lastIndex = 0;
   for (let m = ASSIGNMENT.exec(text); m; m = ASSIGNMENT.exec(text)) {
-    const [whole, quote, name, , sep] = m;
+    const [whole, quote, name] = m;
     const end = m.index + whole.length;
     const skip = () => {
       // Continue right after the name, so a later name on the same line is still seen.
@@ -113,11 +113,8 @@ function maskAssignments(text: string): string {
       skip();
       continue;
     }
-    // `scheme://` is a URL, not an assignment.
-    if (sep === ":" && text.startsWith("//", end)) {
-      skip();
-      continue;
-    }
+    // A credential label always masks, even when the value starts with `//`: no credential name is a URL scheme,
+    // and URL userinfo / `x-access-token:` forms are handled by their own patterns before this pass.
     // The value runs to the end of the line and never past it (\n or \r).
     let eol = end;
     while (eol < text.length && text[eol] !== "\n" && text[eol] !== "\r") eol++;

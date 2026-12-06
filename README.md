@@ -379,13 +379,14 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   and every state record. It strips userinfo from any `scheme://user[:pass]@host`
   in the text (whatever characters the password has) and masks:
   - `user:secret@host` scp forms and GitHub tokens (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`, `x-access-token:`);
-  - boat API keys (`boat_…`, older `box_…`) and `Authorization: <scheme> …` values;
+  - boat API keys (`boat_…`, older `box_…`) and `Authorization: <scheme> …` values (spaces/tabs only, never
+    across a line break, so an empty `Authorization:` line leaves the next line alone);
   - Anthropic keys and Claude OAuth tokens (`sk-ant-…`, the shape of `CLAUDE_CODE_OAUTH_TOKEN`) and OpenAI keys
     (`sk-…`, `sk-proj-…`);
   - credential assignments: for any name the env guard treats as a credential (same rule, any case), everything
     after a label with `=` or `:` (`NAME=`, `"name": `, `password: `, `Secret = `; any case, anywhere in the line,
     e.g. after a log prefix such as `2026-12-06 INFO`) is masked **to the end of the line**, never past a line
-    break. The value is not parsed, so quotes, apostrophes, spaces, backslashes and comments can't leave a suffix
+    break. A credential label always masks, even when its value starts with `//`. The value is not parsed, so quotes, apostrophes, spaces, backslashes and comments can't leave a suffix
     visible; the rest of that line is over-masked on purpose. An empty value (`DB_PASSWORD=`) is left as is, and
     only a value that is exactly `***` counts as already masked;
   - PEM private keys: from `-----BEGIN … PRIVATE KEY-----` through the matching `END` line, body included (an
