@@ -75,10 +75,20 @@ export const healthCommand = `curl -fsS -m 5 http://127.0.0.1:${T3_PORT}/.well-k
 
 /** Marker line `projectSetupCommand` prints with the resolved commit. */
 export const HEAD_MARKER = "T3BOAT_HEAD=";
+/** Marker line printed when an integrity check in the clone step fails (e.g. a reused dir with another origin). */
+export const GUARD_MARKER = "T3BOAT_GUARD=";
+
+const SHA40 = /^[0-9a-fA-F]{40}$/;
 
 /**
  * Clones the repo (with the same origin URL as locally, so T3 matches the project by repository identity),
  * checks out `ref` and/or `expectedSha`, prints `T3BOAT_HEAD=<sha>` with the real HEAD, and registers the project.
+ *
+ * - An existing checkout at `dir` is reused only if its `origin` URL equals `repo`; otherwise the step fails
+ *   with `T3BOAT_GUARD=origin-mismatch`.
+ * - `ref` is resolved to a commit with `rev-parse --verify --end-of-options <ref>^{commit}` (remote branch first,
+ *   then any local ref/tag/sha, then a fetch), and only that resolved commit is checked out, so a ref can never
+ *   be read as a pathspec.
  * Callers validate ref/sha first (see guards.ts); quoting here is defence in depth.
  */
 export function projectSetupCommand(
@@ -88,14 +98,25 @@ export function projectSetupCommand(
   expectedSha?: string,
 ): string {
   const git = `git -C ${sh(dir)}`;
+  const verify = (rev: string) => `${git} rev-parse --verify --quiet --end-of-options ${sh(`${rev}^{commit}`)}`;
   const steps = [
     `export PATH="$HOME/.local/bin:$PATH"`,
-    `{ [ -d ${sh(dir)}/.git ] || git clone --quiet -- ${sh(repo)} ${sh(dir)}; }`,
+    `{ if [ -e ${sh(dir)} ]; then` +
+      ` [ -d ${sh(dir)}/.git ] && [ "$(${git} remote get-url origin 2>/dev/null)" = ${sh(repo)} ] ||` +
+      ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: checkout dir exists and its origin is not the requested repo" >&2; false; };` +
+      ` else git clone --quiet -- ${sh(repo)} ${sh(dir)}; fi; }`,
   ];
   if (ref) {
-    // Branch/tag/sha known to the clone, else fetch it (e.g. a SHA not reachable from the default refs).
+    // A branch name gets a local branch at the remote tip; anything else is checked out detached.
+    const branchy = !SHA40.test(ref) && ref !== "HEAD";
     steps.push(
-      `{ ${git} checkout --quiet ${sh(ref)} || { ${git} fetch --quiet origin ${sh(ref)} && ${git} checkout --quiet --detach FETCH_HEAD; }; }`,
+      `{ t3b_branch=; if ${branchy ? `t3b_c=$(${verify(`refs/remotes/origin/${ref}`)}); then t3b_branch=1; elif ` : ""}` +
+        `t3b_c=$(${verify(ref)}); then :;` +
+        ` elif ${git} fetch --quiet origin ${sh(ref)} && t3b_c=$(${verify("FETCH_HEAD")}); then :;` +
+        ` else echo "t3boat: ref not found: "${sh(ref)} >&2; false; fi; }`,
+      `{ if [ -n "$t3b_branch" ]; then ${git} checkout --quiet -B ${sh(ref)} "$t3b_c" &&` +
+        ` { ${git} branch --quiet --set-upstream-to=${sh(`origin/${ref}`)} ${sh(ref)} 2>/dev/null || true; };` +
+        ` else ${git} checkout --quiet --detach "$t3b_c"; fi; }`,
     );
   }
   if (expectedSha) {
@@ -115,6 +136,11 @@ export function projectSetupCommand(
 /** The commit `projectSetupCommand` reported, or undefined. */
 export function parseHeadSha(stdout: string): string | undefined {
   return stdout.match(/^T3BOAT_HEAD=([0-9a-f]{40})\s*$/m)?.[1];
+}
+
+/** The integrity failure `projectSetupCommand` reported, or undefined. */
+export function parseGuardFailure(stdout: string): string | undefined {
+  return stdout.match(/^T3BOAT_GUARD=([a-z-]+)\s*$/m)?.[1];
 }
 
 export function pairingCommand(label: string): string {

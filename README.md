@@ -116,21 +116,26 @@ npx @tanstack/intent@latest install
 
 ## Safety guards
 
-All of these run before any VM is created, so a rejected request creates nothing.
+The allowlist, ref rules and size cap run before any VM is created, so a rejected request creates nothing.
+The commit guard runs on the VM after the clone and checkout; when it fails the sandbox is always deleted.
 
 - **Repo owner allowlist**: only GitHub repos (`https://github.com/<owner>/<repo>[.git]`,
   `git@github.com:<owner>/<repo>.git` or `ssh://git@github.com/...`) whose owner is in `T3BOAT_ALLOWED_OWNERS`
-  can be cloned. Other hosts, local paths and unparseable URLs are rejected. This also applies to the default
-  (the current project's origin).
+  can be cloned. Other hosts, local paths, unparseable URLs and URLs carrying credentials (`user:pass@`,
+  `token@`, any ssh user other than `git`) are rejected. This also applies to the default (the current project's
+  origin). The URL is never echoed in errors, progress, state or tool output; those show `owner/repo`.
 - **Ref rules**: `ref` must be a 40-hex SHA or a name of `[A-Za-z0-9._/-]`, 1-200 chars, not starting with `-` or
   `/`, without `..`, `//` or `@{`, and not ending with `/`, `.` or `.lock` (`REF_RE` in `src/guards.ts`).
-  Values are still shell-quoted on the VM.
-- **Size cap**: `size` maps to boat's sandbox `type`. Requests above `T3BOAT_MAX_SIZE` are rejected. Omitting
-  `size` uses boat's default machine, assumed to be the smallest tier. There is no concurrency cap.
-- **Commit guard**: after the clone the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
+  Values are still shell-quoted on the VM, and the ref is resolved to a commit
+  (`git rev-parse --verify --end-of-options <ref>^{commit}`, remote branch first, then tag/SHA, then a fetch)
+  before checkout, so a file path can never be taken for a ref.
+- **Size cap**: `size` maps to boat's sandbox `type`, which is always sent (`small` when `size` is omitted).
+  Requests above `T3BOAT_MAX_SIZE` are rejected. There is no concurrency cap.
+- **Commit guard** (after checkout, on the VM): an existing checkout dir is reused only if its `origin` equals
+  the requested repo. After the checkout the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
   `boat_sandbox_create` / `boat_sandbox_list` (and the CLI). Pass `expectedSha` (full 40-hex SHA,
   `--expected-sha` on the CLI) to pin the checkout: that commit is checked out (after `ref`, if given), and if HEAD
-  differs the create fails and the sandbox is deleted. Without `expectedSha`, `ref` (branch, tag or SHA) is checked
+  differs (or cannot be read) the create fails and the sandbox is deleted, even with `T3BOAT_KEEP_FAILED=1`. Without `expectedSha`, `ref` (branch, tag or SHA) is checked
   out and `headSha` tells you what it resolved to, so QA can record it and a merge can be pinned to it.
 
 ## CLI

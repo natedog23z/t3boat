@@ -30,6 +30,7 @@
     "bin",
     "dist",
     "README.md",
+    "NOTICE",
     "skills/orchestrate-boat-sandboxes"
   ],
   "engines": {

@@ -28,15 +28,18 @@ export function allowedOwners(env: NodeJS.ProcessEnv = process.env): string[] {
 const OWNER = "([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))";
 const NAME = "([A-Za-z0-9._-]+?)";
 const GITHUB_URL_RES = [
-  // https://github.com/owner/repo(.git)(/)
-  new RegExp(`^https://(?:[^@/\\s]+@)?github\\.com/${OWNER}/${NAME}(?:\\.git)?/?$`, "i"),
+  // https://github.com/owner/repo(.git)(/) — no userinfo (user:pass@ / token@) allowed.
+  new RegExp(`^https://github\\.com/${OWNER}/${NAME}(?:\\.git)?/?$`, "i"),
   // git@github.com:owner/repo(.git)
   new RegExp(`^git@github\\.com:${OWNER}/${NAME}(?:\\.git)?$`, "i"),
   // ssh://git@github.com/owner/repo(.git)
   new RegExp(`^ssh://git@github\\.com(?::22)?/${OWNER}/${NAME}(?:\\.git)?/?$`, "i"),
 ];
 
-/** GitHub owner and repo name from an https or ssh clone URL; undefined for anything else. */
+/**
+ * GitHub owner and repo name from an https or ssh clone URL; undefined for anything else,
+ * including URLs carrying credentials (only the literal `git@` ssh user is accepted).
+ */
 export function parseGitHubRepo(url: string): { owner: string; name: string } | undefined {
   for (const re of GITHUB_URL_RES) {
     const m = url.trim().match(re);
@@ -45,13 +48,33 @@ export function parseGitHubRepo(url: string): { owner: string; name: string } | 
   return undefined;
 }
 
+/** `owner/name` for display and state; never the raw URL. */
+export function repoLabel(repo: string): string {
+  const p = parseGitHubRepo(repo);
+  return p ? `${p.owner}/${p.name}` : "<repo>";
+}
+
+/** Replaces every occurrence of the raw repo URL in `text` with its owner/name label. */
+export function redactRepo(text: string, repo: string | undefined): string {
+  return repo ? text.split(repo).join(repoLabel(repo)) : text;
+}
+
+/** A failed commit/checkout integrity check. The sandbox is always deleted, even with T3BOAT_KEEP_FAILED=1. */
+export class CommitGuardError extends Error {
+  constructor(message: string) {
+    super(`commit guard: ${message}`);
+    this.name = "CommitGuardError";
+  }
+}
+
 /** Throws unless `repo` is a GitHub URL whose owner is allowlisted. */
 export function assertRepoAllowed(repo: string, env: NodeJS.ProcessEnv = process.env): void {
   const parsed = parseGitHubRepo(repo);
   const allowed = allowedOwners(env);
   if (!parsed) {
+    // Never echo the URL itself: it may carry credentials.
     throw new Error(
-      `repo ${JSON.stringify(repo)} is not a GitHub https or ssh URL (https://github.com/<owner>/<repo>, git@github.com:<owner>/<repo>.git); only GitHub repos owned by ${allowed.join(", ")} may be cloned`,
+      `repo is not a credential-free GitHub https or ssh URL (https://github.com/<owner>/<repo>, git@github.com:<owner>/<repo>.git); only GitHub repos owned by ${allowed.join(", ")} may be cloned`,
     );
   }
   if (!allowed.includes(parsed.owner.toLowerCase())) {
@@ -65,6 +88,8 @@ export function assertRepoAllowed(repo: string, env: NodeJS.ProcessEnv = process
 export const SIZES = ["small", "medium", "large"] as const;
 export type Size = (typeof SIZES)[number];
 export const DEFAULT_MAX_SIZE: Size = "small";
+/** Sent when the caller names no size, so the cap never depends on boat's own default. */
+export const DEFAULT_SIZE: Size = SIZES[0];
 
 /** `T3BOAT_MAX_SIZE` (small | medium | large), else small. */
 export function maxSize(env: NodeJS.ProcessEnv = process.env): Size {
@@ -76,10 +101,10 @@ export function maxSize(env: NodeJS.ProcessEnv = process.env): Size {
   return raw as Size;
 }
 
-/** Throws when `size` is unknown or above the cap. No size means boat's default, assumed to be the smallest tier. */
+/** Throws when `size` is unknown or above the cap. No size means DEFAULT_SIZE (also checked). */
 export function assertSizeAllowed(size: string | undefined, env: NodeJS.ProcessEnv = process.env): void {
   const cap = maxSize(env);
-  if (size === undefined) return;
+  size ??= DEFAULT_SIZE;
   const i = (SIZES as readonly string[]).indexOf(size);
   if (i < 0) throw new Error(`size must be one of ${SIZES.join(", ")}, got ${JSON.stringify(size)}`);
   if (i > SIZES.indexOf(cap)) {

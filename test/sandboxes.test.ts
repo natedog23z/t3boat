@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { parseHeadSha, projectSetupCommand } from "../src/bootstrap.ts";
+import { CommitGuardError } from "../src/guards.ts";
+import { parseGuardFailure, parseHeadSha, projectSetupCommand } from "../src/bootstrap.ts";
 import { type CreateOptions, SandboxManager } from "../src/sandboxes.ts";
 import { DEFAULT_HEAD, FakeBoat, type FakeBoatOptions, FakeT3, tempStateDir } from "./helpers/fake-boat.ts";
 
@@ -27,7 +28,8 @@ function setup(boatOpts: FakeBoatOptions = {}, env: NodeJS.ProcessEnv = {}) {
   return { boat, t3, manager };
 }
 
-const create = (m: SandboxManager, opts: CreateOptions) => m.create({ name: "t", ...opts });
+const create = (m: SandboxManager, opts: CreateOptions, progress?: (msg: string) => void) =>
+  m.create({ name: "t", ...opts }, progress);
 
 describe("commit guard", () => {
   it("passes when HEAD equals expectedSha and records headSha", async () => {
@@ -56,7 +58,7 @@ describe("commit guard", () => {
 
   it("fails and destroys when HEAD cannot be read", async () => {
     const { boat, manager } = setup({ headSha: "not-a-sha" });
-    await assert.rejects(create(manager, { repo: REPO }), /could not read HEAD/);
+    await assert.rejects(create(manager, { repo: REPO }), CommitGuardError);
     assert.deepEqual(boat.deleted, ["sbx_1"]);
   });
 
@@ -73,8 +75,56 @@ describe("commit guard", () => {
     assert.equal(s.expectedSha, undefined);
     assert.equal(s.ref, "feature/x");
     const clone = boat.commands.find((c) => c.includes("git clone"))!;
-    assert.match(clone, /checkout --quiet 'feature\/x'/);
+    assert.match(clone, /rev-parse --verify --quiet --end-of-options 'feature\/x\^\{commit\}'/);
     assert.doesNotMatch(clone, /--detach '[0-9a-f]{40}'/);
+  });
+});
+
+describe("T3BOAT_KEEP_FAILED", () => {
+  const keep = { T3BOAT_KEEP_FAILED: "1" };
+  it("still destroys on a HEAD mismatch", async () => {
+    const { boat, manager } = setup({ headSha: OTHER }, keep);
+    await assert.rejects(create(manager, { repo: REPO, expectedSha: SHA }), CommitGuardError);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+    assert.equal(manager.list().length, 0);
+  });
+  it("still destroys when HEAD cannot be read", async () => {
+    const { boat, manager } = setup({ cloneStdout: "no marker here\n" }, keep);
+    await assert.rejects(create(manager, { repo: REPO }), /could not read HEAD/);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+  it("still destroys when a reused checkout has another origin", async () => {
+    const { boat, manager } = setup({ cloneStdout: "T3BOAT_GUARD=origin-mismatch\n", cloneExitCode: 1 }, keep);
+    await assert.rejects(create(manager, { repo: REPO }), /commit guard: origin-mismatch/);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+  it("keeps the sandbox for other failures", async () => {
+    const { boat, manager } = setup({ installExitCode: 1 }, keep);
+    await assert.rejects(create(manager, { repo: REPO }), /install failed/);
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(manager.list()[0]!.phase, "failed");
+  });
+});
+
+describe("repo URL is never echoed", () => {
+  const URL_ = "git@github.com:natedog23z/t3boat.git";
+  it("stores and reports owner/name only", async () => {
+    const msgs: string[] = [];
+    const { boat, manager } = setup();
+    const s = await create(manager, { repo: URL_ }, (m) => msgs.push(m));
+    assert.equal(s.repo, "natedog23z/t3boat");
+    assert.ok(msgs.some((m) => m.includes("cloning natedog23z/t3boat")));
+    assert.ok(!msgs.some((m) => m.includes(URL_)));
+    assert.ok(!readFileSync(join(state.dir, "state.json"), "utf8").includes(URL_));
+    // the clone itself still gets the real URL
+    assert.ok(boat.commands.some((c) => c.includes(`git clone --quiet -- '${URL_}'`)));
+  });
+  it("redacts the URL from clone failure output", async () => {
+    const { manager } = setup({ cloneExitCode: 128, cloneStdout: `fatal: repository '${URL_}' not found\n` });
+    await assert.rejects(
+      create(manager, { repo: URL_ }),
+      (e: Error) => e.message.includes("natedog23z/t3boat") && !e.message.includes(URL_),
+    );
   });
 });
 
@@ -90,7 +140,9 @@ describe("pre-VM rejection", () => {
     rejectsWithoutVm({ repo: "https://github.com/trevize-dev/t3boat.git" }, /not allowed/));
   it("rejects an ssh repo outside an env allowlist", () =>
     rejectsWithoutVm({ repo: "git@github.com:natedog23z/t3boat.git" }, /not allowed/, { T3BOAT_ALLOWED_OWNERS: "acme" }));
-  it("rejects a non-GitHub host", () => rejectsWithoutVm({ repo: "https://gitlab.com/natedog23z/t3boat.git" }, /not a GitHub/));
+  it("rejects a non-GitHub host", () => rejectsWithoutVm({ repo: "https://gitlab.com/natedog23z/t3boat.git" }, /not a credential-free GitHub/));
+  it("rejects credentials in an https URL", () =>
+    rejectsWithoutVm({ repo: "https://natedog23z:tok@github.com/natedog23z/t3boat.git" }, /^(?!.*tok@).*credential-free/s));
   it("allows an ssh repo in an env allowlist", async () => {
     const { boat, manager } = setup({}, { T3BOAT_ALLOWED_OWNERS: "Acme,natedog23z" });
     const s = await create(manager, { repo: "git@github.com:acme/widget.git" });
@@ -109,13 +161,18 @@ describe("pre-VM rejection", () => {
     await create(manager, { size: "medium" });
     assert.equal(boat.created[0]!.type, "medium");
   });
+  it("always sends an explicit type (small) when no size is given", async () => {
+    const { boat, manager } = setup({}, { T3BOAT_MAX_SIZE: "large" });
+    await create(manager, {});
+    assert.equal(boat.created[0]!.type, "small");
+  });
 });
 
 describe("projectSetupCommand", () => {
   it("quotes inputs, guards the clone with --, and prints HEAD", () => {
     const cmd = projectSetupCommand(REPO, "main", "/home/user/t3boat", SHA);
     assert.match(cmd, /git clone --quiet -- 'https:\/\/github.com\/natedog23z\/t3boat.git' '\/home\/user\/t3boat'/);
-    assert.match(cmd, /checkout --quiet 'main'/);
+    assert.match(cmd, /remote get-url origin/);
     assert.match(cmd, new RegExp(`fetch --quiet origin '${SHA}'`));
     assert.match(cmd, /echo "T3BOAT_HEAD=\$\(git -C '\/home\/user\/t3boat' rev-parse HEAD\)"/);
   });
@@ -123,8 +180,10 @@ describe("projectSetupCommand", () => {
     const cmd = projectSetupCommand(REPO, "x'; rm -rf / #", "/d");
     assert.ok(cmd.includes(`'x'\\''; rm -rf / #'`));
   });
-  it("parses the HEAD marker", () => {
+  it("parses the HEAD and guard markers", () => {
     assert.equal(parseHeadSha(`noise\nT3BOAT_HEAD=${SHA}\nAdded project`), SHA);
     assert.equal(parseHeadSha("T3BOAT_HEAD=abc"), undefined);
+    assert.equal(parseGuardFailure("x\nT3BOAT_GUARD=origin-mismatch\n"), "origin-mismatch");
+    assert.equal(parseGuardFailure("ok"), undefined);
   });
 });

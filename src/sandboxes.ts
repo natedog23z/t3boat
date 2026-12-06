@@ -15,13 +15,14 @@ import {
   healthCommand,
   installScript,
   pairingCommand,
+  parseGuardFailure,
   parseHeadSha,
   projectSetupCommand,
   shellQuote,
   startServerCommand,
   threadListCommand,
 } from "./bootstrap.ts";
-import { type Size, validateCreateInput } from "./guards.ts";
+import { CommitGuardError, DEFAULT_SIZE, type Size, redactRepo, repoLabel, validateCreateInput } from "./guards.ts";
 import { type LinkAccess, LocalT3 } from "./t3local.ts";
 
 export type Phase = "creating" | "installing" | "starting" | "linking" | "ready" | "destroying" | "failed";
@@ -33,6 +34,7 @@ export interface ManagedSandbox {
   createdAt: string;
   url?: string;
   environmentId?: string;
+  /** `owner/name` of the cloned repo (never the raw URL). */
   repo?: string;
   workspacePath?: string;
   /** Requested branch/tag/commit. */
@@ -180,7 +182,8 @@ export class SandboxManager {
       labels: { [LABEL]: "1", t3boatName: name },
       idempotencyKey: randomUUID(),
       ...(Object.keys(env).length ? { env } : {}),
-      ...(opts.size ? { type: opts.size } : {}),
+      // Always explicit, so the size cap never depends on boat's default machine type.
+      type: opts.size ?? DEFAULT_SIZE,
       ...(opts.boatEnvironment ? { environment: opts.boatEnvironment } : {}),
     });
 
@@ -189,7 +192,7 @@ export class SandboxManager {
       name,
       phase: "creating",
       createdAt: new Date().toISOString(),
-      repo: opts.repo,
+      ...(opts.repo ? { repo: repoLabel(opts.repo) } : {}),
       ...(opts.ref ? { ref: opts.ref } : {}),
       ...(opts.expectedSha ? { expectedSha: opts.expectedSha } : {}),
       access: opts.access ?? "full-access",
@@ -205,8 +208,11 @@ export class SandboxManager {
       await this.provision(s, { ...opts, env }, t3Version, progress);
       return s;
     } catch (e: any) {
+      // Output from the VM can echo the clone URL; only owner/name may leave this function.
+      if (e instanceof Error) e.message = redactRepo(e.message, opts.repo);
       this.update(s, { phase: "failed", error: e.message });
-      if (this.env.T3BOAT_KEEP_FAILED === "1") {
+      // A commit-guard failure always deletes the VM: it must never be used at the wrong commit.
+      if (this.env.T3BOAT_KEEP_FAILED === "1" && !(e instanceof CommitGuardError)) {
         progress(`setup failed, keeping sandbox ${s.sandboxId} for debugging (reaper deletes it later)`);
       } else {
         progress(`setup failed, deleting sandbox: ${e.message}`);
@@ -247,13 +253,16 @@ export class SandboxManager {
 
     if (opts.repo) {
       const dir = `/home/user/${repoDirName(opts.repo)}`;
-      progress(`cloning ${opts.repo}`);
+      progress(`cloning ${repoLabel(opts.repo)}`);
       const r = await this.boat.exec(id, projectSetupCommand(opts.repo, opts.ref, dir, opts.expectedSha), 600);
-      if (r.exitCode !== 0) throw new Error(`clone failed:\n${r.stdout}${r.stderr}`);
+      const output = redactRepo(`${r.stdout}${r.stderr}`, opts.repo);
+      const guard = parseGuardFailure(r.stdout);
+      if (guard) throw new CommitGuardError(`${guard} in ${dir}:\n${output}`);
+      if (r.exitCode !== 0) throw new Error(`clone failed:\n${output}`);
       const headSha = parseHeadSha(r.stdout);
-      if (!headSha) throw new Error(`commit guard: could not read HEAD after checkout:\n${r.stdout}${r.stderr}`);
+      if (!headSha) throw new CommitGuardError(`could not read HEAD after checkout:\n${output}`);
       if (opts.expectedSha && headSha !== opts.expectedSha) {
-        throw new Error(`commit guard: sandbox HEAD is ${headSha}, expected ${opts.expectedSha}`);
+        throw new CommitGuardError(`sandbox HEAD is ${headSha}, expected ${opts.expectedSha}`);
       }
       progress(`checked out ${headSha}`);
       const projectId = r.stdout.match(/Added project ([0-9a-f-]{36})/)?.[1];

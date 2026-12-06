@@ -13,6 +13,10 @@ export interface FakeBoatOptions {
   headSha?: string | ((command: string) => string);
   /** Exit code of the clone step. */
   cloneExitCode?: number;
+  /** Replaces the clone step's whole stdout. */
+  cloneStdout?: string;
+  /** Exit code of install.sh (non-zero = a non-guard setup failure). */
+  installExitCode?: number;
 }
 
 export const DEFAULT_HEAD = "0123456789abcdef0123456789abcdef01234567";
@@ -53,7 +57,10 @@ export class FakeBoat implements BoatApi {
   async exec(id: string, command: string, timeoutSeconds?: number): Promise<CommandResult> {
     this.record("exec", id, command, timeoutSeconds);
     this.commands.push(command);
-    if (command.includes("install.sh")) return { exitCode: 0, stdout: "[t3boat] install done\n", stderr: "" };
+    if (command.includes("install.sh")) {
+      const exitCode = this.opts.installExitCode ?? 0;
+      return { exitCode, stdout: exitCode ? "boom\n" : "[t3boat] install done\n", stderr: "" };
+    }
     if (command.includes("/.well-known/t3/environment")) return { exitCode: 0, stdout: "{}", stderr: "" };
     if (command.includes("git clone")) {
       const head =
@@ -62,7 +69,7 @@ export class FakeBoat implements BoatApi {
           : (this.opts.headSha ?? command.match(/checkout --quiet --detach '([0-9a-f]{40})'/)?.[1] ?? DEFAULT_HEAD);
       return {
         exitCode: this.opts.cloneExitCode ?? 0,
-        stdout: `${HEAD_MARKER}${head}\nAdded project 11111111-2222-3333-4444-555555555555 (repo) at /home/user/repo.\n`,
+        stdout: this.opts.cloneStdout ?? `${HEAD_MARKER}${head}\nAdded project 11111111-2222-3333-4444-555555555555 (repo) at /home/user/repo.\n`,
         stderr: "",
       };
     }

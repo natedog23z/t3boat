@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  DEFAULT_SIZE,
   REF_RE,
   allowedOwners,
   assertRepoAllowed,
@@ -9,6 +10,8 @@ import {
   isValidSha,
   maxSize,
   parseGitHubRepo,
+  redactRepo,
+  repoLabel,
   validateCreateInput,
 } from "../src/guards.ts";
 
@@ -72,6 +75,12 @@ describe("GitHub URL parsing", () => {
     "file:///tmp/repo",
     "natedog23z/t3boat",
     "--upload-pack=x",
+    "https://user:pass@github.com/natedog23z/t3boat.git",
+    "https://ghp_token123@github.com/natedog23z/t3boat.git",
+    "https://x-access-token:abc@github.com/natedog23z/t3boat",
+    "ssh://deploy@github.com/natedog23z/t3boat.git",
+    "ssh://git:secret@github.com/natedog23z/t3boat.git",
+    "deploy@github.com:natedog23z/t3boat.git",
   ]) {
     it(`does not parse ${url}`, () => assert.equal(parseGitHubRepo(url), undefined));
   }
@@ -92,8 +101,25 @@ describe("owner allowlist", () => {
     assert.throws(() => assertRepoAllowed("https://github.com/natedog23z/t3boat", env), /not allowed/);
   });
   it("rejects non-GitHub and unparseable URLs", () => {
-    assert.throws(() => assertRepoAllowed("https://gitlab.com/natedog23z/t3boat.git", {}), /not a GitHub/);
-    assert.throws(() => assertRepoAllowed("/tmp/natedog23z/repo", {}), /not a GitHub/);
+    assert.throws(() => assertRepoAllowed("https://gitlab.com/natedog23z/t3boat.git", {}), /not a credential-free GitHub/);
+    assert.throws(() => assertRepoAllowed("/tmp/natedog23z/repo", {}), /not a credential-free GitHub/);
+  });
+});
+
+describe("credentials in URLs", () => {
+  it("rejects userinfo and never echoes the URL", () => {
+    for (const url of ["https://user:s3cr3t@github.com/natedog23z/t3boat.git", "https://s3cr3t@github.com/natedog23z/t3boat.git"]) {
+      assert.throws(
+        () => assertRepoAllowed(url, {}),
+        (e: Error) => /credential-free/.test(e.message) && !e.message.includes("s3cr3t") && !e.message.includes(url),
+      );
+    }
+  });
+  it("labels and redacts as owner/name", () => {
+    const url = "git@github.com:natedog23z/t3boat.git";
+    assert.equal(repoLabel(url), "natedog23z/t3boat");
+    assert.equal(repoLabel("https://u:p@evil/x"), "<repo>");
+    assert.equal(redactRepo(`fatal: '${url}' not found; ${url}`, url), "fatal: 'natedog23z/t3boat' not found; natedog23z/t3boat");
   });
 });
 
@@ -101,6 +127,7 @@ describe("size cap", () => {
   it("defaults to small", () => {
     assert.equal(maxSize({}), "small");
     assert.doesNotThrow(() => assertSizeAllowed(undefined, {}));
+    assert.equal(DEFAULT_SIZE, "small");
     assert.doesNotThrow(() => assertSizeAllowed("small", {}));
     assert.throws(() => assertSizeAllowed("medium", {}), /exceeds the cap small/);
     assert.throws(() => assertSizeAllowed("large", {}), /exceeds the cap/);
