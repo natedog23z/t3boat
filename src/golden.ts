@@ -49,6 +49,15 @@ export interface SnapshotLease {
   at: string;
 }
 
+/** A bake's save in flight: written before boat's `POST /saved-snapshots`, cleared once the outcome is recorded. */
+export interface SnapshotSaving {
+  name: string;
+  /** The bake sandbox the snapshot is saved from. */
+  sandboxId: string;
+  /** When the save intent was written (ISO). */
+  at: string;
+}
+
 export interface SnapshotCatalogData {
   entries: SnapshotEntry[];
   leases: SnapshotLease[];
@@ -57,6 +66,11 @@ export interface SnapshotCatalogData {
    * DELETE is sent and dropped (with their entry) only once it succeeded; retried on every prune.
    */
   pendingDeletes: string[];
+  /**
+   * Saves in flight. Never leased or picked (only `entries` are). A crash between boat's save and the catalogue
+   * write leaves one here; once older than the reconcile window the prune moves it to `pendingDeletes`.
+   */
+  saving: SnapshotSaving[];
 }
 
 export type StaleMode = "warn" | "rebake";
@@ -209,7 +223,7 @@ export class SnapshotCatalog {
 
   /** The catalogue. A missing file is empty; an unreadable or malformed one throws (callers fall back). */
   read(): SnapshotCatalogData {
-    if (!existsSync(this.file)) return { entries: [], leases: [], pendingDeletes: [] };
+    if (!existsSync(this.file)) return { entries: [], leases: [], pendingDeletes: [], saving: [] };
     const raw = JSON.parse(readFileSync(this.file, "utf8"));
     if (!raw || typeof raw !== "object" || !Array.isArray(raw.entries)) throw new Error("snapshot catalogue is malformed");
     const entries = (raw.entries as unknown[]).filter(
@@ -221,6 +235,9 @@ export class SnapshotCatalog {
       entries,
       leases: Array.isArray(raw.leases) ? raw.leases : [],
       pendingDeletes: Array.isArray(raw.pendingDeletes) ? raw.pendingDeletes.filter((n: unknown) => typeof n === "string") : [],
+      saving: Array.isArray(raw.saving)
+        ? raw.saving.filter((x: any) => !!x && typeof x === "object" && typeof x.name === "string" && typeof x.sandboxId === "string")
+        : [],
     };
   }
 

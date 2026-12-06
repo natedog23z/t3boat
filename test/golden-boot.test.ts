@@ -925,6 +925,127 @@ describe("interrupted pruning", () => {
   });
 });
 
+describe("QA round 3: save intents and single-owner pruning", () => {
+  it("bakes killed after boat's save, before the catalogue write, are bounded to KEEP once past the window, never inside it", async () => {
+    const boat = new FakeBoat();
+    const env = { T3BOAT_T3_VERSION: V, T3BOAT_SNAPSHOT_KEEP: "1" };
+    const save = boat.saveSnapshot.bind(boat);
+    // the process dies right after boat persisted the snapshot: the save response is never handled
+    boat.saveSnapshot = async (id: string, name: string) => {
+      await save(id, name);
+      return new Promise<never>(() => {});
+    };
+    const orphans: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const killed = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env, clock: noSleep });
+      void killed.bake({});
+      for (let j = 0; j < 500 && boat.saves.length < i + 1; j++) await new Promise((r) => setImmediate(r));
+      orphans.push(boat.saves[i]!.name);
+    }
+    const cat0 = JSON.parse(catalogText());
+    assert.deepEqual(cat0.saving.map((x: any) => x.name).sort(), [...orphans].sort(), "each save intent is durable before the POST");
+    assert.deepEqual(cat0.entries, []);
+    // a restarted manager bakes successfully: the orphans are inside the window, so nothing touches them
+    boat.saveSnapshot = save;
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env, clock: noSleep });
+    const good = await m.bake({});
+    await m.gc(() => {}, { force: true });
+    for (const o of orphans) assert.ok(boat.saved.has(o), "inside the window: not deleted");
+    assert.deepEqual(boat.deletedSnapshots, []);
+    // past the window (T3BOAT_BAKE_MAX_MINUTES + the margin), the next GC pass reconciles them
+    m.catalog.update((d) => {
+      for (const x of d.saving) x.at = iso(Date.now() - (DEFAULT_BAKE_MAX_MINUTES + 46) * MIN);
+    });
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual([...boat.saved.keys()], [good.snapshot.name], "boat holds exactly KEEP snapshots");
+    const cat = JSON.parse(catalogText());
+    assert.deepEqual(cat.saving, []);
+    assert.deepEqual(cat.pendingDeletes, []);
+    assert.deepEqual(cat.entries.map((e: SnapshotEntry) => e.name), [good.snapshot.name]);
+  });
+
+  it("a reconciled save that boat never stored (404) is just dropped; a younger intent is never leased or picked", async () => {
+    const { boat, m } = setup();
+    m.catalog.update((d) => {
+      d.saving.push({ name: "t3b-never", sandboxId: "sbx_x", at: iso(Date.now() - 3 * 60 * MIN) });
+      d.saving.push({ name: "t3b-young", sandboxId: "sbx_y", at: iso(Date.now()) });
+    });
+    assert.equal(m.catalog.lease("t3b-young"), undefined, "an in-flight save is never leased");
+    await m.gc(() => {}, { force: true });
+    const cat = JSON.parse(catalogText());
+    assert.deepEqual(cat.saving.map((x: any) => x.name), ["t3b-young"]);
+    assert.deepEqual(cat.pendingDeletes, []);
+    assert.ok((boat.deletedSnapshots as readonly string[]).includes("t3b-never"));
+    assert.ok(!(boat.deletedSnapshots as readonly string[]).includes("t3b-young"));
+  });
+
+  it("overlapping prunes: a second prune cannot run while the first holds the GC lock, and a leased snapshot is never deleted", async () => {
+    const boat = new FakeBoat();
+    const m1 = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_SNAPSHOT_KEEP: "1" }, clock: noSleep });
+    const m2 = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_SNAPSHOT_KEEP: "2" }, clock: noSleep });
+    seed(m1, boat, { name: "t3b-old", createdAt: iso(Date.now() - 2 * DAY) });
+    seed(m1, boat, { name: "t3b-new", createdAt: iso(Date.now() - DAY) });
+    m1.catalog.update((d) => {
+      d.pendingDeletes.push("t3b-unrelated");
+    });
+    // pause the first prune on its first DELETE
+    const del = boat.deleteSavedSnapshot.bind(boat);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let paused = false;
+    boat.deleteSavedSnapshot = async (name: string) => {
+      if (!paused) {
+        paused = true;
+        await gate;
+      }
+      return del(name);
+    };
+    const first = m1.pruneSnapshots("none");
+    for (let i = 0; i < 200 && !paused; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(paused);
+    // the second prune (KEEP=2, which would drop t3b-old's pending flag) is skipped: one owner at a time
+    const { logs, log } = collect();
+    assert.deepEqual(await m2.pruneSnapshots("none", log), []);
+    assert.ok(logs.some((l) => l.includes("another manager holds the GC lock")), logs.join("\n"));
+    assert.ok(JSON.parse(catalogText()).pendingDeletes.includes("t3b-old"), "still pending");
+    // so a create can't lease it (it boots from t3b-new)
+    assert.equal(m2.catalog.lease("t3b-old"), undefined);
+    const s = await m2.create({ name: "a" });
+    assert.equal(boat.created.at(-1)!.from, "t3b-new");
+    assert.equal(s.boot?.snapshot, "t3b-new");
+    // a lease written meanwhile (e.g. by an older client) is re-checked right before each DELETE
+    m1.catalog.update((d) => {
+      d.leases.push({ name: "t3b-old", leaseId: "x", pid: process.pid, at: iso(Date.now()) });
+    });
+    release();
+    await first;
+    assert.ok(!(boat.deletedSnapshots as readonly string[]).includes("t3b-old"), "a leased snapshot is never deleted");
+    assert.ok(boat.saved.has("t3b-old"));
+    assert.ok(boat.saved.has("t3b-new"));
+    assert.ok((boat.deletedSnapshots as readonly string[]).includes("t3b-unrelated"));
+    // once the lease is gone, a later prune (GC pass) finishes the decided delete
+    m1.catalog.update((d) => {
+      d.leases = [];
+    });
+    await m1.gc(() => {}, { force: true });
+    assert.ok((boat.deletedSnapshots as readonly string[]).includes("t3b-old"));
+  });
+
+  it("a bake's prune skips while the GC holds its lock", async () => {
+    const { boat, m } = setup({ T3BOAT_SNAPSHOT_KEEP: "1" });
+    seed(m, boat, { name: "t3b-old", createdAt: iso(Date.now() - 2 * DAY) });
+    const lock = (m as any).store.tryLock("gc");
+    assert.ok(lock);
+    try {
+      const r = await m.bake({});
+      assert.deepEqual(r.pruned, []);
+      assert.ok(boat.saved.has("t3b-old"));
+    } finally {
+      lock.release();
+    }
+  });
+});
+
 describe("resume", () => {
   it("resumes a parked sandbox, re-inits T3 (serve, pairing, relink) and the park/GC logic sees it live", async () => {
     const { boat, t3, m } = setup();

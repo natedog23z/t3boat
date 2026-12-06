@@ -331,8 +331,11 @@ is measured in the live pilot, not in tests.
    logs and shell history), so sandboxes started from the snapshot never share a T3 identity, pairing or project
    registry. Installed binaries, settings, `serve.sh` and the checkout stay.
 5. Saves the snapshot under a name unique to this bake (`t3b-<repo hash>-<yyyymmddhhmmss>-<12 random hex>`; a
-   name the catalogue already holds, as an entry or a pending delete, is never taken) and waits until boat reports it `ready`
-   (30 min max), then catalogues it in `<stateDir>/snapshots.json` with its T3 version, repo (`owner/name` and a
+   name the catalogue already holds, as an entry, a pending delete or a save in flight, is never taken). Before
+   asking boat to save, it durably records a **save intent** (`saving` in `snapshots.json`: the name, the bake
+   sandbox id and a timestamp), so a crash anywhere after that point leaves a record the prune reconciles
+   (below), never an untracked snapshot on boat. It waits until boat reports the snapshot `ready` (30 min max),
+   then, in one write, drops the save intent and catalogues it in `<stateDir>/snapshots.json` with its T3 version, repo (`owner/name` and a
    hash of the exact clone URL, never the URL), lockfile and its hash, commit and date. boat's saved snapshots
    carry only a name, so this catalogue is where the labels live; it is written under a lock and redacted.
 6. **Deletes the bake sandbox**, only after its snapshot is confirmed `ready` and catalogued, and forgets its
@@ -429,9 +432,22 @@ Pruning is ordered so an interruption never orphans a snapshot on boat:
 3. only when that succeeds (a 404 counts as success) is the name removed from the catalogue and from
    `pendingDeletes`.
 
-A failed or interrupted delete stays pending and is retried by the next prune (after the next successful bake).
-Pruning never goes below the retention limit: a pending name that is one of its key's `T3BOAT_SNAPSHOT_KEEP`
-newest catalogued snapshots is not deleted, and its intent is dropped.
+A failed or interrupted delete stays pending and is retried by the next prune (after the next successful bake,
+and on every GC pass). Pruning never goes below the retention limit: a pending name that is one of its key's
+`T3BOAT_SNAPSHOT_KEEP` newest catalogued snapshots is not deleted, and its intent is dropped.
+
+**One prune at a time.** All pruning (the post-bake prune, pending-delete retries and the reconcile below) runs
+under the GC lock (`<stateDir>/gc.lock`: one owner, the same takeover rules as the GC). A bake whose prune can't
+take the lock skips it; the lock's owner or the next GC pass does the work. After taking the lock the prune
+re-reads the catalogue, the leases and the sandbox records, and right before each DELETE it checks again that
+the name is still pending, not leased, not booted from by a sandbox in setup, and outside the retention limit.
+
+**Save intents (reconcile).** A save intent is never leased or picked for a create. If a bake ended without
+recording the outcome (it crashed between boat's save and the catalogue write), its intent stays. Once it is older
+than `T3BOAT_BAKE_MAX_MINUTES` + 45 min (the bake sandbox stops at the bound, and a save is awaited at most 30
+min, plus a margin), the bake can no longer be running: the prune moves the name to `pendingDeletes`, so boat's
+copy is deleted (a 404 means boat never stored it, and the name is simply dropped). Younger intents are never
+touched: their bake may still be saving.
 
 ### Timing
 

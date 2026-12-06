@@ -57,6 +57,7 @@ import {
   type SnapshotEntry,
   type SnapshotSettings,
   SnapshotCatalog,
+  type SnapshotCatalogData,
   allRecordsReadable,
   leaseActive,
   originHash,
@@ -324,6 +325,12 @@ export const DEFAULT_BAKE_MAX_MINUTES = 60;
 export const BAKE_PARK_SECONDS = 300;
 /** Longest wait for boat to finish saving a snapshot. */
 export const SNAPSHOT_SAVE_TIMEOUT_MS = 30 * 60_000;
+/**
+ * A save intent (`saving` in the catalogue) older than T3BOAT_BAKE_MAX_MINUTES plus this margin belongs to a bake
+ * that can no longer be running (its sandbox stopped at the bound, and a save is awaited at most
+ * SNAPSHOT_SAVE_TIMEOUT_MS), so the prune reconciles it. Younger ones are never touched.
+ */
+export const SAVING_RECONCILE_MARGIN_MS = SNAPSHOT_SAVE_TIMEOUT_MS + 15 * 60_000;
 /** Phases of a sandbox being set up (by a create, bake or resume). */
 const SETUP_PHASES = new Set<Phase>(["creating", "installing", "starting", "linking"]);
 /** Default initial TTL: an idle sandbox parks about this long after creation (T3BOAT_TTL_MINUTES). */
@@ -1530,6 +1537,11 @@ export class SandboxManager {
         const scrub = await this.boat.exec(id, bakeScrubCommand, 60);
         if (scrub.exitCode !== 0) throw new Error(`scrubbing the bake sandbox failed (exit ${scrub.exitCode})`);
         const name = this.freshSnapshotName(slot);
+        // The save intent is durable before boat is asked to save: a crash anywhere after this leaves a record
+        // the prune reconciles (see SAVING_RECONCILE_MARGIN_MS), never an untracked snapshot on boat.
+        this.catalog.update((d) => {
+          d.saving.push({ name, sandboxId: id, at: new Date().toISOString() });
+        });
         progress(`saving snapshot ${name}`);
         const saved = await timer.phase("snapshotSave", () => this.saveAndWait(id, name));
         snapshot = {
@@ -1544,8 +1556,10 @@ export class SandboxManager {
           sourceSandboxId: id,
         };
         const entry = snapshot;
+        // One write: the entry appears and its save intent goes.
         this.catalog.update((d) => {
           d.entries.push(entry);
+          d.saving = d.saving.filter((x) => x.name !== name);
         });
         // Publishing the snapshot also records the bake sandbox's retirement: a forced, explicit delete the GC
         // finishes once boat reports it archived, and that survives a live observation. (A crash between the two
@@ -1636,7 +1650,7 @@ export class SandboxManager {
     let taken = new Set<string>();
     try {
       const d = this.catalog.read();
-      taken = new Set([...d.entries.map((e) => e.name), ...d.pendingDeletes]);
+      taken = new Set([...d.entries.map((e) => e.name), ...d.pendingDeletes, ...d.saving.map((x) => x.name)]);
     } catch {
       // unreadable: the bake's catalogue write fails later anyway; the random suffix keeps the name unique
     }
@@ -1663,6 +1677,7 @@ export class SandboxManager {
       // delete it on the next prune.
       try {
         this.catalog.update((d) => {
+          d.saving = d.saving.filter((x) => x.name !== name);
           if (d.entries.some((e) => e.name === name)) return;
           if (!d.pendingDeletes.includes(name)) d.pendingDeletes.push(name);
         });
@@ -1675,40 +1690,102 @@ export class SandboxManager {
 
   /**
    * After a successful bake: deletes all but the T3BOAT_SNAPSHOT_KEEP newest snapshots of `slot`, never one a
-   * running create uses (a live lease, or a record mid-setup that booted from it). When that can't be told (a
-   * sandbox record is unreadable), nothing is pruned. Also retries earlier failed deletes. Returns the names
-   * deleted.
+   * running create uses (a live lease, or a record mid-setup that booted from it). Also reconciles stale save
+   * intents and retries earlier failed deletes. All pruning runs under the GC lock (one owner at a time, the same
+   * lock file and takeover rules as the GC): if another manager holds it, this prune is skipped and the owner or a
+   * later pass does the work. Returns the names of `slot` deleted.
    */
   async pruneSnapshots(slot: string, progress: Progress = () => {}): Promise<string[]> {
+    let lock: LockHandle | undefined;
+    try {
+      lock = this.store.tryLock("gc", { aliveStealMs: GC_LOCK_STALE_MS });
+    } catch (e) {
+      progress(`not pruning snapshots: could not take the GC lock: ${errorMessage(e)}`);
+      return [];
+    }
+    if (!lock) {
+      progress("not pruning snapshots now: another manager holds the GC lock (its pass or the next one prunes)");
+      return [];
+    }
+    try {
+      return await this.pruneLocked(lock, slot, progress);
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * The prune itself; the caller holds the GC lock. Everything is re-read here, after the lock was taken.
+   * 1. Under the catalogue lock: save intents older than the reconcile window move to `pendingDeletes` (a 404 on
+   *    the DELETE means it was never saved); with `slot`, all but its `keep` newest entries are marked pending;
+   *    a pending name within its slot's retention limit is never deleted (its intent is dropped).
+   * 2. For each pending name: the lock is refreshed (stop if lost), then leases and records are read again and
+   *    the name is skipped if it is in use, retained, or no longer pending; then DELETE on boat (404 = done),
+   *    and only on success the entry and the intent are dropped. Failures stay pending for the next prune.
+   */
+  private async pruneLocked(lock: LockHandle, slot: string | undefined, progress: Progress): Promise<string[]> {
+    let peek: SnapshotCatalogData;
+    try {
+      peek = this.catalog.read();
+    } catch (e) {
+      progress(`not pruning snapshots: the catalogue is unreadable: ${errorMessage(e)}`);
+      return [];
+    }
+    // Nothing to do without a slot to prune and with no pending or in-flight names (no write at all).
+    if (slot === undefined && peek.pendingDeletes.length === 0 && peek.saving.length === 0) return [];
     if (!allRecordsReadable(this.store.recordsDir)) {
       progress("not pruning snapshots: a sandbox record is unreadable, so snapshots in use can't be told");
       return [];
     }
-    const recordsInUse = this.list()
-      .filter((r) => SETUP_PHASES.has(r.phase) && r.boot?.snapshot)
-      .map((r) => r.boot!.snapshot!);
-    // 1. Durably record the delete intent first (entries stay catalogued, but a name pending deletion is never
-    //    picked or leased again), so an interrupted prune is finished by a later one.
-    const { names, todo } = this.catalog.update((d) => {
+    const windowMs = this.bakeMaxMinutes * 60_000 + SAVING_RECONCILE_MARGIN_MS;
+    const inUseNow = (d: SnapshotCatalogData) => {
       const live = d.leases.filter((l) => leaseActive(l, processAlive));
       d.leases = live;
-      const inUse = new Set<string>([...recordsInUse, ...live.map((l) => l.name)]);
-      const candidates = d.entries.filter((e) => !d.pendingDeletes.includes(e.name));
-      const names = selectPrunable(candidates, slot, this.snapshots.keep, inUse);
-      for (const n of names) d.pendingDeletes.push(n);
-      // Never below the retention limit: a pending name that is one of its slot's `keep` newest is not deleted
-      // (its intent is dropped).
+      const records = this.list()
+        .filter((r) => SETUP_PHASES.has(r.phase) && r.boot?.snapshot)
+        .map((r) => r.boot!.snapshot!);
+      return new Set<string>([...records, ...live.map((l) => l.name)]);
+    };
+    const { names, todo } = this.catalog.update((d) => {
+      const now = Date.now();
+      for (const x of d.saving) {
+        const at = Date.parse(x.at);
+        if (Number.isFinite(at) && now - at < windowMs) continue; // a bake may still be saving it
+        if (!d.entries.some((e) => e.name === x.name) && !d.pendingDeletes.includes(x.name)) d.pendingDeletes.push(x.name);
+        progress(`reconciling snapshot ${x.name}: its bake ended without recording the outcome; deleting it`);
+      }
+      d.saving = d.saving.filter((x) => {
+        const at = Date.parse(x.at);
+        return Number.isFinite(at) && now - at < windowMs;
+      });
+      const inUse = inUseNow(d);
+      let names: string[] = [];
+      if (slot !== undefined) {
+        const candidates = d.entries.filter((e) => !d.pendingDeletes.includes(e.name));
+        names = selectPrunable(candidates, slot, this.snapshots.keep, inUse);
+        for (const n of names) d.pendingDeletes.push(n);
+      }
       const retained = retainedNames(d.entries, this.snapshots.keep);
       d.pendingDeletes = d.pendingDeletes.filter((n) => !retained.has(n));
       return { names, todo: d.pendingDeletes.filter((n) => !inUse.has(n)) };
     });
-    // 2. DELETE on boat (404 counts as done), 3. then drop the entry and the intent, only on success.
     const deleted: string[] = [];
     for (const n of todo) {
+      if (!lock.refresh()) {
+        progress("the GC lock was lost; stopping this prune (the next owner finishes it)");
+        break;
+      }
+      // Re-check right before the DELETE: still pending, not leased or booting from it, not retained.
+      const go = this.catalog.update((d) => {
+        if (!d.pendingDeletes.includes(n)) return false;
+        if (inUseNow(d).has(n)) return false;
+        return !retainedNames(d.entries, this.snapshots.keep).has(n);
+      });
+      if (!go) continue;
       try {
         await this.boat.deleteSavedSnapshot(n);
       } catch (e) {
-        progress(`deleting snapshot ${n} failed (retried after the next bake): ${errorMessage(e)}`);
+        progress(`deleting snapshot ${n} failed (retried by the next prune): ${errorMessage(e)}`);
         continue;
       }
       deleted.push(n);
@@ -2279,6 +2356,14 @@ export class SandboxManager {
           if (await this.gcOne(s, lock, say)) deleted++;
         } catch (e) {
           say(`GC of ${s.name} failed (retrying next pass): ${errorMessage(e)}`);
+        }
+      }
+      // Snapshot housekeeping under the same lock: stale save intents and pending deletes (no new selection).
+      if (lock.refresh()) {
+        try {
+          await this.pruneLocked(lock, undefined, say);
+        } catch (e) {
+          say(`snapshot pruning failed (retrying next pass): ${errorMessage(e)}`);
         }
       }
       return deleted;
