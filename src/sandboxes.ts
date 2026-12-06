@@ -97,8 +97,13 @@ export interface ManagedSandbox {
   ttlCeilingReached?: boolean;
   /** Last time a complete thread scan ran (the UNKNOWN ceiling counts from here). */
   scanKnownAt?: string;
-  /** When this manager first saw boat report the sandbox stopped (phase "parked"). */
+  /**
+   * When the current park was first observed (boat reporting the sandbox stopped after any other
+   * observation); cleared when boat reports it live. See `parkObservation`.
+   */
   parkedAt?: string;
+  /** Class of boat's last well-formed answer, so a new park is told apart from the same park seen again. */
+  lastBoatState?: BoatStateClass;
   /** Never deleted by the GC; an explicit destroy needs `force` (e.g. a sandbox holding baked snapshots). */
   protected?: boolean;
   /** An explicit, forced destroy of a protected sandbox is in progress (the GC may retry it). */
@@ -228,37 +233,149 @@ const LIVE_STATES = new Set(["ready", "idle", "running"]);
  */
 export const GC_LOCK_STALE_MS = 6 * 60 * 60_000;
 
+/** Every state boat's API reports for a sandbox. Anything else is a malformed answer. */
+const BOAT_STATES = new Set([
+  "provisioning",
+  "provisioned",
+  "starting",
+  "cloning",
+  "ready",
+  "idle",
+  "running",
+  "archiving",
+  "archived",
+  "error",
+]);
+
+/** What the state dir remembers of boat's last well-formed answer (see ManagedSandbox.lastBoatState). */
+export type BoatStateClass = "live" | "archiving" | "archived" | "other";
+
+/** A well-formed boat answer for one sandbox (see `parseBoatSandbox`). */
+export interface ParsedSandbox {
+  ok: true;
+  id: string;
+  state: string;
+  labels: Record<string, unknown>;
+  /** boat's `stoppedAt` (when it last stopped) when it is a sane time: parseable and not in the future. */
+  stoppedAt?: number;
+  info: BoatSandbox;
+}
+
 /**
- * When the current park began: boat's `stoppedAt` (when the sandbox last stopped, by any cause) if it is a
- * sane time, else now.
+ * The one strict reading of a boat sandbox, used by every lifecycle decision. `ok` only for a plain object
+ * whose `id` is `expectedId`, whose `state` is one boat reports, and whose `labels` is a plain object (boat
+ * always sends one, empty when none were set). Anything else (empty body, another id, an unknown state such
+ * as "gone", labels missing, null or an array) is `{ ok: false }`: no state change, no delete, protected.
  */
-function parkStart(info: BoatSandbox | undefined): number {
-  return boatStoppedAt(info) ?? Date.now();
+export function parseBoatSandbox(raw: unknown, expectedId: string): ParsedSandbox | { ok: false } {
+  if (!isPlainObject(raw)) return { ok: false };
+  const { id, state, labels } = raw;
+  if (id !== expectedId || typeof state !== "string" || !BOAT_STATES.has(state) || !isPlainObject(labels)) {
+    return { ok: false };
+  }
+  const t = Date.parse(String(raw.stoppedAt ?? ""));
+  const stoppedAt = Number.isFinite(t) && t <= Date.now() ? t : undefined;
+  return { ok: true, id, state, labels, ...(stoppedAt !== undefined ? { stoppedAt } : {}), info: raw as BoatSandbox };
 }
 
-/** `raw` as a boat sandbox for `id`, or undefined unless it is a plain object with that id and a state. */
-function parseSandbox(id: string, raw: unknown): BoatSandbox | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  if (r.id !== id || typeof r.state !== "string" || r.state === "") return undefined;
-  return r as BoatSandbox;
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 }
 
 /**
- * The protected label on a parsed sandbox: "unknown" unless the response is a sandbox for `id` with a
- * `labels` object (boat always sends one, empty when none were set). Any value for the key protects.
+ * boat's view of a sandbox: "ok" (a well-formed answer), "gone" (an actual HTTP 404, nothing else), or
+ * "invalid" (any other error or a malformed answer: no lifecycle change, no delete, protected).
  */
-function labelProtection(id: string, info: BoatSandbox | undefined): "protected" | "unprotected" | "unknown" {
-  const parsed = parseSandbox(id, info);
-  const labels = parsed?.labels as unknown;
-  if (!labels || typeof labels !== "object" || Array.isArray(labels)) return "unknown";
-  return Object.prototype.hasOwnProperty.call(labels, PROTECTED_LABEL) ? "protected" : "unprotected";
+type BoatView = ({ kind: "ok" } & Omit<ParsedSandbox, "ok">) | { kind: "gone" } | { kind: "invalid" };
+/** A BoatView from the TTL step; `extended`: it already ran the TTL extension check this tick. */
+type TtlView = BoatView & { extended?: boolean };
+
+function boatStateClass(state: string): BoatStateClass {
+  return LIVE_STATES.has(state) ? "live" : state === "archiving" || state === "archived" ? state : "other";
 }
 
-/** boat's `stoppedAt` when it is a sane (parseable, not future) time. */
-function boatStoppedAt(info: BoatSandbox | undefined): number | undefined {
-  const t = Date.parse(String(info?.stoppedAt ?? ""));
-  return Number.isFinite(t) && t <= Date.now() ? t : undefined;
+/**
+ * Park bookkeeping for one well-formed observation, shared by the reaper and the GC: the record patch that
+ * keeps `parkedAt` on the current park. A new park begins whenever boat reports the sandbox
+ * stopped and the previous observation was not of this same park: no parkedAt yet, the last observation was
+ * live, another state or unknown (records written before this was tracked), a new stop started
+ * (`archiving` after `archived`), or boat's `stoppedAt` is later than parkedAt (a resume + repark nobody
+ * observed). parkedAt is then the later of now and boat's `stoppedAt`: never earlier than the first
+ * observation of the park, so a park first seen late still gets its full grace.
+ * Any phase, "destroying" included. Live clears parkedAt. Only fields that change are in the patch.
+ */
+function parkObservation(rec: ManagedSandbox, view: { state: string; stoppedAt?: number }, now: number): Partial<ManagedSandbox> {
+  const cls = boatStateClass(view.state);
+  const prior = rec.lastBoatState;
+  const patch: Partial<ManagedSandbox> = {};
+  if (cls !== prior) patch.lastBoatState = cls;
+  if (cls === "archiving" || cls === "archived") {
+    const parkedAt = Date.parse(rec.parkedAt ?? "");
+    const newPark =
+      !Number.isFinite(parkedAt) ||
+      (view.stoppedAt !== undefined && view.stoppedAt > parkedAt) ||
+      (prior !== "archiving" && prior !== "archived") ||
+      (prior === "archived" && cls === "archiving");
+    if (newPark) patch.parkedAt = new Date(Math.max(now, view.stoppedAt ?? 0)).toISOString();
+  } else if (cls === "live" && rec.parkedAt !== undefined) {
+    patch.parkedAt = undefined;
+  }
+  return patch;
+}
+
+/**
+ * How long the current park has lasted, or undefined without evidence that the age belongs to it. Needs
+ * both the record's parkedAt (set fresh at each observed park, see `parkObservation`) and boat's `stoppedAt`
+ * (boat's own time of the last stop, which also catches a resume + repark nobody observed); counts from the
+ * later of the two.
+ */
+export function currentParkAge(rec: Pick<ManagedSandbox, "parkedAt">, view: { stoppedAt?: number }, now: number): number | undefined {
+  const parkedAt = Date.parse(rec.parkedAt ?? "");
+  if (!Number.isFinite(parkedAt) || view.stoppedAt === undefined) return undefined;
+  return now - Math.max(parkedAt, view.stoppedAt);
+}
+
+/** Whether `s` is protected by its record marker or boat's label in a well-formed answer. */
+function isProtected(rec: Pick<ManagedSandbox, "protected">, view: { labels: Record<string, unknown> }): boolean {
+  return rec.protected === true || Object.prototype.hasOwnProperty.call(view.labels, PROTECTED_LABEL);
+}
+
+/** How a delete was decided (see `mayDelete`). */
+export interface DeleteMode {
+  /** "automatic": GC / failed-create cleanup / older versions, held to the grace. "explicit": the user's destroy. */
+  origin: "explicit" | "automatic";
+  /** Explicit only: delete even a protected sandbox. */
+  force?: boolean;
+  /** The park grace in ms (automatic only). */
+  graceMs: number;
+  /** Explicit destroy in the foreground: any boat state (the user asked to delete a running sandbox). */
+  anyState?: boolean;
+}
+
+/**
+ * The one delete predicate. The GC calls it on its decision and again on the final read right before the
+ * DELETE (both must pass); explicit destroy calls it with the grace skipped (origin "explicit"), where
+ * `force` overrides protection. Needs a well-formed answer; boat reporting `archived` (unless `anyState`);
+ * not protected (record marker or label) unless forced; and for an automatic delete, the current park at
+ * least the grace old. Returns why not, or undefined when the delete may go ahead.
+ */
+export function mayDelete(
+  rec: Pick<ManagedSandbox, "protected" | "parkedAt">,
+  view: BoatView,
+  now: number,
+  mode: DeleteMode,
+): string | undefined {
+  if (view.kind !== "ok") return view.kind === "gone" ? "boat no longer has it" : "boat's answer was missing or malformed";
+  if (!mode.anyState && view.state !== "archived") return `boat reports it ${view.state}, not archived`;
+  if (!(mode.origin === "explicit" && mode.force) && isProtected(rec, view)) return "it is protected";
+  if (mode.origin === "automatic") {
+    const age = currentParkAge(rec, view, now);
+    if (age === undefined) return "no evidence of when the current park began (boat sent no stoppedAt)";
+    if (age < mode.graceMs) return `parked ${(age / 3_600_000).toFixed(1)} h, under the grace`;
+  }
+  return undefined;
 }
 
 /** A record still mid-setup after this long has lost its creator. */
@@ -404,13 +521,6 @@ function checkAttention(listing: Listing, lines: string[] | undefined): Activity
   return { busy, known, threads };
 }
 
-/** Boat's view of a sandbox: its record, or "gone" (404) / "unknown" (any other error). */
-interface BoatView {
-  info?: BoatSandbox;
-  state: string;
-  /** The TTL step already ran the TTL extension check this tick. */
-  extended?: boolean;
-}
 
 /** Makes `target` hold exactly `src`'s fields (same object identity, stale fields removed). */
 function replaceContents<T extends object>(target: T, src: T): T {
@@ -837,13 +947,17 @@ export class SandboxManager {
     const s = this.find(idOrEnv);
     if (!s) throw new Error(`no managed sandbox ${idOrEnv}`);
     if (!opts.force) {
-      const p = await this.protection(s);
-      if (p === "protected") {
+      // The same predicate as the GC, for an explicit delete: no grace, any boat state; protection is read
+      // from a well-formed answer only. A sandbox boat no longer has (404) holds nothing to protect.
+      const view = await this.boatView(s.sandboxId);
+      const why =
+        view.kind === "gone" ? undefined : mayDelete(s, view, Date.now(), { origin: "explicit", graceMs: 0, anyState: true });
+      if (why === "it is protected") {
         throw new Error(`${s.name} (${s.sandboxId}) is protected (it may hold snapshots); pass force to destroy it anyway`);
       }
-      if (p === "unknown") {
+      if (why !== undefined) {
         throw new Error(
-          `could not verify that ${s.name} (${s.sandboxId}) is not protected (boat did not answer); ` +
+          `could not verify that ${s.name} (${s.sandboxId}) is not protected (${why}); ` +
             `retry, or pass force to destroy it anyway`,
         );
       }
@@ -851,22 +965,6 @@ export class SandboxManager {
     // State writes are best effort here: nothing may stand between us and the delete call.
     this.tryUpdate(s, { phase: "destroying", destroyOrigin: "explicit", ...(opts.force ? { forceDestroy: true } : {}) });
     return this.finishDestroy(s);
-  }
-
-  /**
-   * Whether `s` is protected: the record's marker, or boat's protected label. "unknown" when the label
-   * cannot be read (boat did not answer); every caller treats that as protected (fail closed).
-   */
-  private async protection(s: ManagedSandbox, info?: BoatSandbox): Promise<"protected" | "unprotected" | "unknown"> {
-    if (s.protected) return "protected";
-    let got = info;
-    if (!got) {
-      const view = await this.boatView(s.sandboxId);
-      // A sandbox boat no longer has holds nothing to protect.
-      if (view.state === "gone") return "unprotected";
-      got = view.info;
-    }
-    return labelProtection(s.sandboxId, got);
   }
 
   /** Unlink, then delete the VM (404 = already gone), then tombstone the record. */
@@ -1036,7 +1134,7 @@ export class SandboxManager {
     await Promise.all(
       this.list().map(async (s) => {
         const id = s.sandboxId;
-        let view: BoatView | undefined;
+        let view: TtlView | undefined;
         try {
           view = await this.maintainTtl(s, say);
         } catch (e) {
@@ -1060,41 +1158,44 @@ export class SandboxManager {
    * back to "ready"). A ready sandbox last known busy (or keepAlive) gets its TTL renewed. Returns boat's
    * view (undefined when this step is already running).
    */
-  private async maintainTtl(s: ManagedSandbox, say: (m: string) => void): Promise<BoatView | undefined> {
+  private async maintainTtl(s: ManagedSandbox, say: (m: string) => void): Promise<TtlView | undefined> {
     const id = s.sandboxId;
     if (this.ttlInFlight.has(id)) return undefined;
     this.ttlInFlight.add(id);
     try {
-      const view = await this.boatView(id);
+      const view: TtlView = await this.boatView(id);
       if (!this.sandboxes.has(id)) return view;
       const settled =
         s.phase === "ready" || s.phase === "parked" || s.phase === "failed" || s.phase === "destroying" ||
         Date.now() - Date.parse(s.createdAt) > STUCK_SETUP_MS;
-      if (view.state === "gone") {
+      if (view.kind === "gone") {
+        // Only an actual HTTP 404 means gone.
         if (settled) await this.dropGone(s, say);
         return view;
       }
-      if (PARKED_STATES.has(view.state)) {
-        if (s.phase !== "parked" && s.phase !== "destroying") {
-          // A fresh park: its own start time (never an earlier park's).
-          this.tryUpdate(s, { phase: "parked", parkedAt: new Date(parkStart(view.info)).toISOString() });
+      // A malformed answer changes nothing here (no park, no unpark); a ready sandbox still gets its renewal.
+      if (view.kind === "ok") {
+        const patch = parkObservation(s, view, Date.now());
+        const parked = PARKED_STATES.has(view.state);
+        const fresh = parked && s.phase !== "parked" && s.phase !== "destroying";
+        const resumed = LIVE_STATES.has(view.state) && (s.phase === "parked" || s.parkedAt !== undefined);
+        if (fresh) patch.phase = "parked";
+        if (resumed && s.phase === "parked") patch.phase = "ready";
+        if (Object.keys(patch).length) this.tryUpdate(s, patch);
+        if (fresh) {
           say(`${s.name} is parked (boat state ${view.state}): stopped, disk kept; the GC deletes it after ${this.parkedGcHours} h`);
-        } else if (s.phase === "destroying" && s.parkedAt === undefined) {
-          // A decided delete whose VM stopped: note the park, so an automatic decision gets its grace.
-          this.tryUpdate(s, { parkedAt: new Date(parkStart(view.info)).toISOString() });
+        } else if (parked && "parkedAt" in patch) {
+          say(`${s.name} was stopped again (boat state ${view.state}); its park grace starts over`);
         }
-        return view;
-      }
-      if (LIVE_STATES.has(view.state) && (s.phase === "parked" || s.parkedAt !== undefined)) {
         // Resumed outside t3boat (e.g. `boat resume`): live again, so never GC it as parked; the next park
         // starts its own grace period.
-        this.tryUpdate(s, { ...(s.phase === "parked" ? { phase: "ready" as Phase } : {}), parkedAt: undefined });
-        say(`${s.name} is running again (boat state ${view.state}); not parked`);
+        if (resumed) say(`${s.name} is running again (boat state ${view.state}); not parked`);
+        if (parked) return view;
       }
       if (s.phase !== "ready") return view;
       const reason = this.renewReason(s);
       if (reason) {
-        await this.extendTtl(s, view.info, say, reason);
+        await this.extendTtl(s, view.kind === "ok" ? view.info : undefined, say, reason);
         view.extended = true;
       }
       return view;
@@ -1118,18 +1219,20 @@ export class SandboxManager {
   }
 
   /**
-   * boat's view of `id`. Strict: only a well-formed sandbox object for this id (string state) counts; an
-   * empty body, another id, or anything malformed is "unknown" (no parking, no delete, protected).
+   * boat's view of `id`, read with `parseBoatSandbox`: "gone" only for an HTTP 404, "invalid" for any other
+   * error or a malformed answer, else the parsed sandbox.
    */
   private async boatView(id: string): Promise<BoatView> {
     let raw: unknown;
     try {
       raw = await this.boat.getSandbox(id);
     } catch (e: any) {
-      return { state: e?.status === 404 ? "gone" : "unknown" };
+      return { kind: e?.status === 404 ? "gone" : "invalid" };
     }
-    const info = parseSandbox(id, raw);
-    return info ? { info, state: info.state } : { state: "unknown" };
+    const p = parseBoatSandbox(raw, id);
+    if (!p.ok) return { kind: "invalid" };
+    const { ok: _ok, ...rest } = p;
+    return { kind: "ok", ...rest };
   }
 
   /**
@@ -1152,10 +1255,11 @@ export class SandboxManager {
   }
 
   /** One sandbox's scan for a tick (see `reap`). `view` is boat's view from the TTL step, if any. */
-  private async checkSandbox(s: ManagedSandbox, view: BoatView | undefined, say: (m: string) => void) {
+  private async checkSandbox(s: ManagedSandbox, given: TtlView | undefined, say: (m: string) => void) {
     if (s.phase !== "ready" || !this.sandboxes.has(s.sandboxId)) return;
-    view ??= await this.boatView(s.sandboxId);
-    if (view.state === "gone" || PARKED_STATES.has(view.state)) return; // the TTL step handles these
+    const view: TtlView = given ?? (await this.boatView(s.sandboxId));
+    if (view.kind === "gone" || (view.kind === "ok" && PARKED_STATES.has(view.state))) return; // the TTL step handles these
+    const info = view.kind === "ok" ? view.info : undefined;
     let scan: ActivityScan;
     try {
       scan = await this.refresh(s);
@@ -1167,9 +1271,9 @@ export class SandboxManager {
     this.noteScan(s, scan);
     if (!this.sandboxes.has(s.sandboxId) || view.extended) return;
     // Positive evidence of activity (even in an otherwise incomplete scan) is busy; no evidence is UNKNOWN.
-    if (scan.busy) await this.extendTtl(s, view.info, say, "busy");
-    else if (!scan.known) await this.extendTtl(s, view.info, say, "unknown");
-    else if (s.keepAlive) await this.extendTtl(s, view.info, say, "keepAlive");
+    if (scan.busy) await this.extendTtl(s, info, say, "busy");
+    else if (!scan.known) await this.extendTtl(s, info, say, "unknown");
+    else if (s.keepAlive) await this.extendTtl(s, info, say, "keepAlive");
     // Idle and known: not renewed. boat parks it at its deadline.
   }
 
@@ -1234,67 +1338,53 @@ export class SandboxManager {
   }
 
   /**
-   * One record's GC step. Deletes only a sandbox boat reports `archived` right now, read strictly.
-   *  - "parked", and "destroying" decided automatically (GC, failed-create cleanup, older versions): only
-   *    once the current park (the later of the record's parkedAt and boat's stoppedAt) is at least the grace.
-   *  - "destroying" decided by the user's explicit destroy: archived is enough (no grace).
-   * The decision is committed with a compare-and-swap on the record version and park time snapshotted before
-   * any await. Then boat is read once more, right before the DELETE (still archived, and for an automatic
-   * decision still parked for the grace); then DELETE; then unlink (a failed unlink keeps the record
-   * "destroying", and the next pass sees the 404). A live sandbox is never deleted here: its park and destroy
-   * intent are cleared and it goes back to normal management. Protection: the record marker and boat's label
-   * (unreadable = protected); only a forced explicit destroy skips it. A resume landing in the one request
-   * gap between the last GET and the DELETE cannot be excluded (boat has no state precondition on DELETE).
+   * One record's GC step. Every delete must pass `mayDelete` twice: on the decision and on a final read of
+   * boat immediately before the DELETE. Both reads use `parseBoatSandbox`; both apply the park bookkeeping
+   * (`parkObservation`), so a new park seen on either read restarts the grace instead of deleting.
+   *  - "parked", and "destroying" decided automatically (GC, failed-create cleanup, older versions):
+   *    archived, unprotected, and the current park at least the grace old (`currentParkAge`).
+   *  - "destroying" decided by the user's explicit destroy: archived and unprotected (no grace); a forced
+   *    destroy skips protection.
+   * The decision is committed with a compare-and-swap on the record version snapshotted before any await.
+   * Then DELETE, then unlink (a failed unlink keeps the record "destroying", and the next pass sees the 404).
+   * A live sandbox is never deleted here: its park and destroy intent are cleared and it goes back to normal
+   * management. A malformed answer changes nothing. A resume landing in the one request gap between the
+   * last GET and the DELETE cannot be excluded (boat has no state precondition on DELETE).
    */
   private async gcOne(s: ManagedSandbox, lock: LockHandle, say: (m: string) => void): Promise<boolean> {
     if (s.phase !== "destroying" && s.phase !== "parked") return false;
-    const seen = { version: s.version, phase: s.phase, parkedAt: s.parkedAt };
-    const explicit = seen.phase === "destroying" && s.destroyOrigin === "explicit";
-    const forced = explicit && s.forceDestroy === true;
-    const grace = this.parkedGcHours * 3_600_000;
+    const seen: ManagedSandbox = { ...s };
+    const explicit = seen.phase === "destroying" && seen.destroyOrigin === "explicit";
+    const mode: DeleteMode = {
+      origin: explicit ? "explicit" : "automatic",
+      force: explicit && seen.forceDestroy === true,
+      graceMs: this.parkedGcHours * 3_600_000,
+    };
     if (!explicit) {
       const parkedAt = Date.parse(seen.parkedAt ?? "");
-      if (Number.isFinite(parkedAt) && Date.now() - parkedAt < grace) return false;
+      if (Number.isFinite(parkedAt) && Date.now() - parkedAt < mode.graceMs) return false;
     }
     const view = await this.boatView(s.sandboxId);
-    if (view.state === "gone") {
-      await this.dropGone(s, say);
+    if (!(await this.gcObserve(s, seen, view, say, explicit))) return false;
+    if (s.version !== seen.version) Object.assign(seen, s); // an explicit decision's new park was recorded
+    // Same park as before; at most the archiving → archived step to record.
+    const obs = view.kind === "ok" ? parkObservation(seen, view, Date.now()) : {};
+    const why = mayDelete(seen, view, Date.now(), mode);
+    if (why !== undefined) {
+      if (Object.keys(obs).length) this.tryUpdate(s, obs);
+      if (why === "it is protected" || why.startsWith("no evidence")) say(`not deleting ${s.name}: ${why}`);
       return false;
-    }
-    if (LIVE_STATES.has(view.state)) {
-      this.backToNormal(s, seen.version, view.state, say);
-      return false;
-    }
-    if (view.state !== "archived") return false; // archiving, error, unknown or malformed: next pass
-    if (!explicit) {
-      const start = this.currentParkStart(seen.parkedAt, view.info);
-      if (start === undefined || Date.now() - start < grace) {
-        // Start (or restart) the grace from the current park; decide again on a later pass.
-        const at = new Date(start ?? Date.now()).toISOString();
-        if (at !== seen.parkedAt) this.tryUpdate(s, { parkedAt: at });
-        return false;
-      }
-    }
-    if (!forced) {
-      const p = await this.protection(s, view.info);
-      if (p !== "unprotected") {
-        say(`not deleting ${s.name}: ${p === "protected" ? "it is protected" : "its protection could not be verified"}`);
-        return false;
-      }
     }
     // The decision holds only for the exact record it was made on.
     let committed = false;
     try {
       const r = this.store.mutate(s.sandboxId, (cur) =>
-        cur &&
-        cur.version === seen.version &&
-        cur.phase === seen.phase &&
-        cur.parkedAt === seen.parkedAt &&
-        (forced ? cur.forceDestroy === true : !cur.protected)
+        cur && cur.version === seen.version
           ? {
               ...cur,
+              ...obs,
               phase: "destroying",
-              destroyOrigin: explicit ? "explicit" : "automatic",
+              destroyOrigin: mode.origin,
               gcDeleteAt: new Date().toISOString(),
             }
           : undefined,
@@ -1305,25 +1395,17 @@ export class SandboxManager {
       say(`could not mark ${s.name} for deletion (retrying next pass): ${errorMessage(e)}`);
     }
     if (!committed) return false;
-    const committedVersion = s.version;
-    // Last look, immediately before the DELETE (no other await in between).
+    const decided: ManagedSandbox = { ...s };
+    // Last look, immediately before the DELETE (no other await in between): the same predicate again.
     const last = await this.boatView(s.sandboxId);
-    if (last.state === "gone") {
-      await this.dropGone(s, say);
+    if (!(await this.gcObserve(s, decided, last, say, explicit))) return false;
+    const now = Date.now();
+    const whyNot = mayDelete(decided, last, now, mode);
+    if (whyNot !== undefined) {
+      say(`not deleting ${s.name} after all (final check): ${whyNot}`);
       return false;
     }
-    if (LIVE_STATES.has(last.state)) {
-      this.backToNormal(s, committedVersion, last.state, say);
-      return false;
-    }
-    if (last.state !== "archived") return false;
-    let parkedMs = NaN;
-    if (!explicit) {
-      const start = this.currentParkStart(seen.parkedAt, last.info);
-      if (start === undefined || Date.now() - start < grace) return false;
-      parkedMs = Date.now() - start;
-    }
-    if (!lock.held() || this.store.read(s.sandboxId)?.version !== committedVersion) return false;
+    if (!lock.held() || this.store.read(s.sandboxId)?.version !== decided.version) return false;
     await this.boat.deleteSandbox(s.sandboxId);
     if (s.environmentId) {
       try {
@@ -1335,20 +1417,45 @@ export class SandboxManager {
       }
     }
     this.forget(s);
+    const age = last.kind === "ok" ? currentParkAge(decided, last, now) : undefined;
     say(
       explicit
         ? `deleted ${s.name} (finished an explicit destroy; boat reports it archived)`
-        : `deleted ${s.name}: parked ${(parkedMs / 3_600_000).toFixed(1)} h`,
+        : `deleted ${s.name}: parked ${((age ?? 0) / 3_600_000).toFixed(1)} h`,
     );
     return true;
   }
 
-  /** When the current park began: the later of the record's parkedAt and boat's stoppedAt, if either is known. */
-  private currentParkStart(parkedAt: string | undefined, info: BoatSandbox | undefined): number | undefined {
-    const a = Date.parse(parkedAt ?? "");
-    const b = boatStoppedAt(info);
-    const known = [Number.isFinite(a) ? a : undefined, b].filter((t): t is number => t !== undefined);
-    return known.length ? Math.max(...known) : undefined;
+  /**
+   * The GC's handling of one boat read against the record as it was (`rec`): a 404 clears it, a live
+   * sandbox goes back to normal, a malformed answer changes nothing, and a new park is recorded; for an
+   * automatic decision it restarts the grace (the decision waits for a later pass), an explicit one needs no
+   * grace. Returns whether the GC may go on deciding.
+   */
+  private async gcObserve(
+    s: ManagedSandbox,
+    rec: ManagedSandbox,
+    view: BoatView,
+    say: (m: string) => void,
+    explicit: boolean,
+  ): Promise<boolean> {
+    if (view.kind === "gone") {
+      await this.dropGone(s, say);
+      return false;
+    }
+    if (view.kind === "invalid") return false;
+    if (LIVE_STATES.has(view.state)) {
+      this.backToNormal(s, rec.version, view.state, say);
+      return false;
+    }
+    const patch = parkObservation(rec, view, Date.now());
+    if ("parkedAt" in patch) {
+      this.tryUpdate(s, patch);
+      if (explicit) return true;
+      say(`${s.name} is in a new park (boat state ${view.state}); its grace starts over`);
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -1362,7 +1469,7 @@ export class SandboxManager {
       const r = this.store.mutate(s.sandboxId, (cur) => {
         if (!cur || cur.version !== version) return undefined;
         const { parkedAt: _p, forceDestroy: _f, gcDeleteAt: _g, destroyOrigin: _o, ...rest } = cur;
-        return { ...rest, phase: back } as ManagedSandbox;
+        return { ...rest, phase: back, lastBoatState: "live" } as ManagedSandbox;
       });
       if (r.written) replaceContents(s, r.record!);
     } catch (e) {

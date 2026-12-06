@@ -405,7 +405,12 @@ describe("several managers on one state dir", () => {
     boat.info[b.sandboxId] = { state: "archived" };
     await Promise.all([m1.reap(), m2.reap()]);
     assert.deepEqual(records().map((r) => r.phase), ["parked", "parked"]);
-    for (const r of m1.list()) m1.update(r, { parkedAt: iso(Date.now() - 25 * 60 * MIN) });
+    // the same parks 25 h later (record and boat's stoppedAt agree)
+    const at = iso(Date.now() - 25 * 60 * MIN);
+    for (const r of m1.list()) {
+      m1.update(r, { parkedAt: at });
+      boat.info[r.sandboxId] = { state: "archived", stoppedAt: at };
+    }
     await Promise.all([m1.gc(), m2.gc()]);
     assert.deepEqual(boat.deleted.sort(), [a.sandboxId, b.sandboxId].sort());
     assert.deepEqual(t3.unlinks.sort(), [a.environmentId, b.environmentId].sort());
