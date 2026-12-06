@@ -13,6 +13,7 @@ import {
   parseHeadSha,
   parseLockfile,
   projectSetupCommand,
+  toolCheckCommand,
 } from "../src/bootstrap.ts";
 import {
   DEFAULT_SNAPSHOT_KEEP,
@@ -102,7 +103,7 @@ async function park(m: SandboxManager, boat: FakeBoat, s: ManagedSandbox) {
 }
 
 describe("bake", () => {
-  it("base bake: protected sandbox (marker + label), local T3 version, scrub, snapshot saved and catalogued", async () => {
+  it("base bake: protected sandbox (marker + label), local T3 version, tools verified, scrub, snapshot saved and catalogued", async () => {
     const { boat, m } = setup();
     const { logs, log } = collect();
     const r = await m.bake({}, log);
@@ -114,6 +115,7 @@ describe("bake", () => {
     assert.equal(r.sandbox.bake, true);
     assert.equal(r.sandbox.phase, "ready");
     assert.ok(boat.commands.some((c) => c.includes("install.sh") && c.includes(`'${V}'`)), "installs the local T3 version");
+    assert.ok(boat.commands.some((c) => c.includes("T3BOAT_TOOLS=ok") && c.includes(`'${V}'`)), "verifies t3, claude and codex");
     assert.ok(boat.commands.some((c) => c === bakeScrubCommand), "scrubs per-machine T3 state");
     assert.ok(!boat.calls.some((c) => c.method === "execDetached"), "no t3 serve on a bake");
     assert.equal(boat.saves.length, 1);
@@ -124,14 +126,19 @@ describe("bake", () => {
     assert.equal(r.snapshot.lockfileHash, undefined);
     assert.ok(Number.isFinite(Date.parse(r.snapshot.createdAt)));
     assert.deepEqual(m.snapshotList().map((e) => e.name), [r.snapshot.name]);
-    // the bake sandbox parks soon after its snapshot is saved (a plain PATCH, not extendOnly)
-    assert.deepEqual(boat.updates.at(-1), { id: r.sandbox.sandboxId, input: { ttlSeconds: BAKE_PARK_SECONDS } });
-    const rec = records().find((x) => x.sandboxId === r.sandbox.sandboxId)!;
-    assert.equal(rec.protected, true);
-    assert.equal(rec.boot?.path, "bake");
-    assert.equal(rec.boot?.snapshot, r.snapshot.name);
-    assert.ok(typeof rec.boot?.timing?.phases.install === "number");
-    assert.ok(typeof rec.boot?.timing?.phases.snapshotSave === "number");
+    // the bake sandbox is deleted only after its snapshot is ready, and that never deletes the snapshot
+    assert.equal(r.bakeSandboxDeleted, true);
+    assert.deepEqual(boat.deleted, [r.sandbox.sandboxId]);
+    const saveAt = boat.calls.findIndex((c) => c.method === "saveSnapshot");
+    const deleteAt = boat.calls.findIndex((c) => c.method === "deleteSandbox");
+    assert.ok(saveAt >= 0 && saveAt < deleteAt, "deleted after the save");
+    assert.ok(boat.saved.has(r.snapshot.name), "the saved snapshot stays");
+    assert.deepEqual(boat.deletedSnapshots, []);
+    assert.deepEqual(records(), [], "no record left behind");
+    assert.equal(r.sandbox.boot?.path, "bake");
+    assert.equal(r.sandbox.boot?.snapshot, r.snapshot.name);
+    assert.ok(typeof r.sandbox.boot?.timing?.phases.install === "number");
+    assert.ok(typeof r.sandbox.boot?.timing?.phases.snapshotSave === "number");
     assert.ok(logs.some((l) => l.includes(`snapshot ${r.snapshot.name} is ready`)));
   });
 
@@ -203,24 +210,140 @@ describe("bake", () => {
     assert.equal(rec!.forceDestroy, true);
   });
 
-  it("the GC never deletes a bake sandbox, and the reaper never renews or scans it", async () => {
+  it("QA: repeated successful bakes leave no parked, protected bake VMs behind", async () => {
+    const { boat, m } = setup({ T3BOAT_SNAPSHOT_KEEP: "1" });
+    const results = [];
+    for (let i = 0; i < 4; i++) results.push(await m.bake({}));
+    assert.deepEqual(boat.deleted, results.map((r) => r.sandbox.sandboxId), "every bake VM deleted");
+    assert.ok(results.every((r) => r.bakeSandboxDeleted));
+    assert.deepEqual(records(), [], "no bake records accumulate");
+    const last = results.at(-1)!.snapshot.name;
+    assert.deepEqual(m.snapshotList().map((e) => e.name), [last]);
+    assert.deepEqual([...boat.saved.keys()], [last], "exactly the kept snapshot survives on boat");
+    // nothing protected is left for the GC to skip forever
+    assert.equal(await m.gc(() => {}, { force: true }), 0);
+  });
+
+  it("QA: a bake VM whose delete fails loses its protection, parks soon, is never renewed, and the GC finishes it", async () => {
     const { boat, m } = setup();
+    const del = boat.deleteSandbox.bind(boat);
+    let fail = true;
+    boat.deleteSandbox = async (id: string) => {
+      if (fail) {
+        fail = false;
+        boat.calls.push({ method: "deleteSandbox", args: [id] });
+        throw new Error("boat 503");
+      }
+      return del(id);
+    };
     const r = await m.bake({});
     const id = r.sandbox.sandboxId;
+    assert.equal(r.bakeSandboxDeleted, false);
+    assert.ok(boat.saved.has(r.snapshot.name), "the snapshot is kept and catalogued");
+    assert.deepEqual(m.snapshotList().map((e) => e.name), [r.snapshot.name]);
+    assert.equal(boat.labelSets.length, 1);
+    assert.equal(boat.labelSets[0]!.labels[PROTECTED_LABEL], undefined, "protected label dropped");
+    assert.equal(boat.labelSets[0]!.labels[BAKE_LABEL], "1");
+    assert.deepEqual(boat.updates.at(-1), { id, input: { ttlSeconds: BAKE_PARK_SECONDS } }, "parks soon");
+    const rec = records().find((x) => x.sandboxId === id)!;
+    assert.equal(rec.protected, undefined);
+    assert.equal(rec.phase, "destroying");
+    assert.equal(rec.destroyOrigin, "explicit");
+    assert.equal(rec.forceDestroy, true);
+    // once boat reports it parked, the GC finishes the decided (forced, explicit) delete; the snapshot stays
+    boat.info[id] = { ...boat.info[id], state: "archived", stoppedAt: iso(Date.now() - 1000) };
+    await m.gc(() => {}, { force: true }); // the first pass pins the park it sees
+    await m.gc(() => {}, { force: true });
+    assert.ok((boat.deleted as readonly string[]).includes(id), "the GC deleted the bake VM");
+    assert.equal(m.find(id), undefined);
+    assert.ok(boat.saved.has(r.snapshot.name));
+  });
+
+  it("QA: a bake VM whose delete failed and that boat still reports live is never renewed, parks, and the GC reclaims it", async () => {
+    const { boat, m } = setup();
+    const del = boat.deleteSandbox.bind(boat);
+    let fail = true;
+    boat.deleteSandbox = async (id: string) => {
+      if (fail) {
+        fail = false;
+        boat.calls.push({ method: "deleteSandbox", args: [id] });
+        throw new Error("boat 503");
+      }
+      return del(id);
+    };
+    const r = await m.bake({});
+    const id = r.sandbox.sandboxId;
+    // still running: the decided delete is voided (the GC never deletes a live sandbox), but it is unprotected,
+    // and the reaper neither renews nor scans it
     const updatesBefore = boat.updates.length;
     const execsBefore = boat.commands.length;
-    boat.info[id] = { archiveAfter: iso(Date.now() + 2 * MIN) };
+    boat.info[id] = { ...boat.info[id], archiveAfter: iso(Date.now() + 2 * MIN) };
     await m.reap();
+    await m.gc(() => {}, { force: true });
     assert.equal(boat.updates.length, updatesBefore, "not renewed");
     assert.equal(boat.commands.length, execsBefore, "no thread scan");
-    // parked for days: still protected
-    boat.info[id] = { state: "archived", stoppedAt: iso(Date.now() - 1000) };
+    assert.equal(m.find(id)!.protected, undefined);
+    // it parks at its (shortened) TTL; past the grace the automatic GC deletes it
+    boat.info[id] = { ...boat.info[id], state: "archived", stoppedAt: iso(Date.now() - 1000) };
     await m.reap();
-    const rec = m.find(id)!;
-    m.update(rec, { parkedAt: iso(Date.now() - 30 * DAY), parkStoppedAt: Date.now() - 1000, createdAt: iso(Date.now() - 31 * DAY) });
-    assert.equal(await m.gc(() => {}, { force: true }), 0);
-    assert.deepEqual(boat.deleted, []);
     assert.equal(m.find(id)!.phase, "parked");
+    const stoppedAt = iso(Date.now() - 30 * DAY);
+    boat.info[id] = { ...boat.info[id], stoppedAt };
+    m.update(m.find(id)!, { parkedAt: stoppedAt, parkStoppedAt: Date.parse(stoppedAt), createdAt: iso(Date.now() - 31 * DAY) });
+    await m.gc(() => {}, { force: true });
+    assert.ok((boat.deleted as readonly string[]).includes(id), "the GC deleted the bake VM");
+    assert.ok(boat.saved.has(r.snapshot.name), "the snapshot stays");
+  });
+
+  it("QA: a bake without codex (or claude, or the expected t3) fails and saves nothing", async () => {
+    const { boat, m } = setup();
+    boat.toolsExitCode = 1;
+    await assert.rejects(m.bake({}), /a required tool is missing after the install[\s\S]*codex/);
+    assert.equal(boat.saves.length, 0);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+    assert.deepEqual(m.snapshotList(), []);
+    assert.deepEqual(records(), []);
+  });
+
+  it("QA: a failed bake kept with T3BOAT_KEEP_FAILED=1 loses its protection, so park + GC reclaim it", async () => {
+    const boat = new FakeBoat({ installExitCode: 1 });
+    const m = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: V, T3BOAT_KEEP_FAILED: "1" },
+      clock: noSleep,
+    });
+    await assert.rejects(m.bake({}), /install failed/);
+    assert.deepEqual(boat.deleted, [], "kept for debugging");
+    assert.equal(boat.labelSets.length, 1);
+    assert.equal(boat.labelSets[0]!.labels[PROTECTED_LABEL], undefined, "protected label dropped on boat");
+    const [rec] = records();
+    assert.equal(rec!.phase, "failed");
+    assert.equal(rec!.protected, undefined, "protected marker dropped in the record");
+    // it parks at its TTL; after the grace the normal (automatic) GC deletes it
+    boat.info.sbx_1 = { state: "archived", stoppedAt: iso(Date.now() - 1000), labels: boat.labelSets[0]!.labels };
+    await m.reap();
+    const parked = m.find("sbx_1")!;
+    assert.equal(parked.phase, "parked");
+    const stoppedAt = iso(Date.now() - 30 * DAY);
+    boat.info.sbx_1 = { ...boat.info.sbx_1, stoppedAt };
+    m.update(parked, { parkedAt: stoppedAt, parkStoppedAt: Date.parse(stoppedAt), createdAt: iso(Date.now() - 31 * DAY) });
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+
+  it("QA: a failed bake whose protection cannot be dropped is deleted even with T3BOAT_KEEP_FAILED=1", async () => {
+    const boat = new FakeBoat({ installExitCode: 1 });
+    boat.setLabelsError = new Error("boat 503");
+    const m = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: V, T3BOAT_KEEP_FAILED: "1" },
+      clock: noSleep,
+    });
+    await assert.rejects(m.bake({}), /install failed/);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+    assert.deepEqual(records(), []);
   });
 
   it("bake and resume count against start pacing", async () => {
@@ -300,18 +423,19 @@ describe("create from a snapshot", () => {
     assert.equal(s.boot?.lockfileHash, LOCK_B);
   });
 
-  it("a failed dependency refresh is a redacted warning, not a failed create", async () => {
+  it("QA: a failed dependency refresh fails the create (the installer may have erased the baked deps), redacted", async () => {
     const { boat, m } = setup();
     seed(m, boat, repoEntry("t3b-repo"));
     boat.lock = { lockfile: "package-lock.json", hash: LOCK_B };
     boat.depsExitCode = 1;
     boat.depsStdout = `npm ERR! token ${SECRET}\n`;
-    const s = await m.create({ name: "a", repo: REPO, expectedSha: SHA });
-    assert.equal(s.phase, "ready");
-    assert.equal(s.boot?.depsRefreshed, false);
-    assert.ok(s.boot?.warnings?.some((w) => w.includes("refreshing dependencies failed")));
-    assert.ok(!JSON.stringify(records()).includes(SECRET));
-    assert.ok(!JSON.stringify(s).includes(SECRET));
+    await assert.rejects(
+      m.create({ name: "a", repo: REPO, expectedSha: SHA }),
+      (e: Error) => !e.message.includes(SECRET) && /refreshing dependencies from package-lock\.json failed[\s\S]*not used/.test(e.message),
+    );
+    assert.deepEqual(boat.deleted, ["sbx_1"], "the sandbox with possibly erased deps is deleted");
+    assert.deepEqual(records(), []);
+    assert.ok(boat.saved.has("t3b-repo"), "the snapshot itself is untouched");
   });
 
   it("a base snapshot for a repo create clones fresh and installs no dependencies (as cold)", async () => {
@@ -573,6 +697,55 @@ describe("pruning", () => {
   });
 });
 
+describe("interrupted pruning", () => {
+  it("QA: a failed snapshot DELETE stays pending (catalogued, never picked or leased) and a later prune finishes it", async () => {
+    const { boat, m } = setup({ T3BOAT_SNAPSHOT_KEEP: "1" });
+    const old = seed(m, boat, { name: "t3b-old", createdAt: iso(Date.now() - 2 * DAY) });
+    const del = boat.deleteSavedSnapshot.bind(boat);
+    boat.deleteSavedSnapshot = async (name: string) => {
+      boat.calls.push({ method: "deleteSavedSnapshot", args: [name] });
+      throw new Error("boat 503");
+    };
+    const r = await m.bake({});
+    assert.deepEqual(r.pruned, []);
+    let cat = JSON.parse(catalogText());
+    assert.deepEqual(cat.pendingDeletes, [old.name], "the delete intent is durable");
+    assert.ok(cat.entries.some((e: SnapshotEntry) => e.name === old.name), "still catalogued until boat confirms");
+    assert.equal(m.catalog.lease(old.name), undefined, "never leased again");
+    // even as the only candidate it is never picked
+    m.catalog.update((d) => {
+      d.entries = d.entries.filter((e) => e.name === old.name);
+    });
+    const s = await m.create({ name: "a" });
+    assert.notEqual(boat.created.at(-1)!.from, old.name);
+    assert.equal(s.boot?.path, "cold");
+    // a later prune (a new process) retries and only then drops the entry
+    boat.deleteSavedSnapshot = del;
+    const m2 = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_SNAPSHOT_KEEP: "1" }, clock: noSleep });
+    await m2.bake({});
+    assert.ok((boat.deletedSnapshots as readonly string[]).includes(old.name));
+    cat = JSON.parse(catalogText());
+    assert.deepEqual(cat.pendingDeletes, []);
+    assert.ok(!cat.entries.some((e: SnapshotEntry) => e.name === old.name));
+  });
+
+  it("QA: a prune interrupted between the intent and the DELETE is finished by the next prune (404 counts as done)", async () => {
+    const { boat, m } = setup();
+    // the process died right after durably marking t3b-gone: still catalogued, already gone on boat
+    seed(m, boat, { name: "t3b-gone" });
+    boat.saved.delete("t3b-gone");
+    m.catalog.update((d) => {
+      d.pendingDeletes.push("t3b-gone");
+    });
+    assert.ok(boat.saved.size === 0);
+    await m.bake({});
+    assert.ok((boat.deletedSnapshots as readonly string[]).includes("t3b-gone"));
+    const cat = JSON.parse(catalogText());
+    assert.deepEqual(cat.pendingDeletes, []);
+    assert.ok(!cat.entries.some((e: SnapshotEntry) => e.name === "t3b-gone"));
+  });
+});
+
 describe("resume", () => {
   it("resumes a parked sandbox, re-inits T3 (serve, pairing, relink) and the park/GC logic sees it live", async () => {
     const { boat, t3, m } = setup();
@@ -671,10 +844,58 @@ describe("resume", () => {
     assert.ok(!JSON.stringify(rec).includes(SECRET));
   });
 
-  it("refuses to resume a bake sandbox", async () => {
-    const { m } = setup();
+  it("refuses to resume a bake sandbox (one whose delete failed after the bake)", async () => {
+    const { boat, m } = setup();
+    boat.deleteSandbox = async (id: string) => {
+      boat.calls.push({ method: "deleteSandbox", args: [id] });
+      throw new Error("boat 503");
+    };
     const r = await m.bake({});
+    assert.ok(m.find(r.sandbox.sandboxId)?.bake);
     await assert.rejects(m.resume(r.sandbox.sandboxId), /bake sandbox/);
+    await assert.rejects(m.resume("sbx_nope"), /no managed sandbox/);
+  });
+
+  it("QA: a paced resume re-claims after the pacing wait and aborts if the GC took the record meanwhile", async () => {
+    let offset = 0;
+    let first = true;
+    const clock: Clock = {
+      now: () => Date.now() + offset,
+      sleep: async (ms: number) => {
+        offset += ms;
+        if (first) {
+          first = false;
+          // while the resume waits for a start slot, the GC decides the delete
+          const other = new SandboxManager(new FakeBoat(), { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V } });
+          const rec = other.find("sbx_1")!;
+          other.update(rec, { phase: "destroying", destroyOrigin: "automatic" });
+        }
+      },
+    };
+    const boat = new FakeBoat();
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_STARTS_PER_MINUTE: "1" }, clock });
+    const s = await m.create({ name: "a" });
+    await park(m, boat, s);
+    const { logs, log } = collect();
+    await assert.rejects(m.resume(s.sandboxId, log), /waited for a start slot[\s\S]*not resumed/);
+    assert.ok(logs.some((l) => l.includes("start pacing: resume waits")), "the resume did wait");
+    assert.deepEqual(boat.resumes, [], "no boat resume after losing the claim");
+    const rec = records()[0]!;
+    assert.equal(rec.phase, "destroying", "the GC's decision stands");
+    assert.equal(rec.error, undefined, "the lost resume writes nothing");
+  });
+
+  it("a paced resume whose record was untouched during the wait still resumes", async () => {
+    let offset = 0;
+    const clock: Clock = { now: () => Date.now() + offset, sleep: async (ms: number) => void (offset += ms) };
+    const boat = new FakeBoat();
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_STARTS_PER_MINUTE: "1" }, clock });
+    const s = await m.create({ name: "a" });
+    await park(m, boat, s);
+    const r = await m.resume(s.sandboxId);
+    assert.equal(boat.resumes.length, 1);
+    assert.equal(r.phase, "ready");
+    assert.ok(offset > 0, "it waited");
   });
 });
 
@@ -751,6 +972,45 @@ describe("command builders", () => {
       const fresh = run(projectSetupCommand(origin, "main", dir, tip, { refresh: true }));
       assert.equal(fresh.status, 0, fresh.stderr);
       assert.equal(parseHeadSha(fresh.stdout), tip);
+    });
+
+    it("QA: a refresh with no ref and no sha checks out the remote default branch tip, not the baked commit", () => {
+      const dir = join(root, "ws-default");
+      const baked = run(projectSetupCommand(origin, undefined, dir));
+      assert.equal(baked.status, 0, baked.stderr);
+      const bakedHead = parseHeadSha(baked.stdout);
+      writeFileSync(join(origin, "advance.txt"), `${Date.now()}\n`);
+      git(origin, "add", ".");
+      git(origin, "commit", "-q", "-m", "advance");
+      const tip = git(origin, "rev-parse", "HEAD");
+      assert.notEqual(tip, bakedHead);
+      const fresh = run(projectSetupCommand(origin, undefined, dir, undefined, { refresh: true }));
+      assert.equal(fresh.status, 0, fresh.stderr);
+      assert.equal(parseHeadSha(fresh.stdout), tip, "reports the resolved default-branch tip");
+      assert.equal(git(dir, "rev-parse", "HEAD"), tip);
+      assert.equal(git(dir, "rev-parse", "--abbrev-ref", "HEAD"), "main", "on the default branch, not detached");
+    });
+
+    it("toolCheckCommand fails without codex and passes with t3 (expected version), claude and codex", () => {
+      const bin = join(root, "bin");
+      mkdirSync(bin, { recursive: true });
+      const stub = (name: string, out: string) => {
+        writeFileSync(join(bin, name), `#!/bin/sh\necho '${out}'\n`, { mode: 0o755 });
+      };
+      stub("t3", `t3 v${V}`);
+      stub("claude", "1.0.0 (Claude Code)");
+      const path = `${bin}:/usr/bin:/bin`;
+      const check = (v: string) => spawnSync("/bin/bash", ["-c", toolCheckCommand(v)], { env: { PATH: path, HOME: root }, encoding: "utf8" });
+      const missing = check(V);
+      assert.notEqual(missing.status, 0);
+      assert.match(missing.stdout + missing.stderr, /codex/);
+      assert.ok(!missing.stdout.includes("T3BOAT_TOOLS=ok"));
+      stub("codex", "codex-cli 0.1.0");
+      const ok = check(V);
+      assert.equal(ok.status, 0, ok.stderr);
+      assert.match(ok.stdout, /T3BOAT_TOOLS=ok/);
+      const wrong = check("9.9.9");
+      assert.notEqual(wrong.status, 0, "the wrong t3 version fails");
     });
 
     it("lockfileCommand hashes the lockfile (or reports none)", () => {

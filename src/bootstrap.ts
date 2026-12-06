@@ -132,6 +132,18 @@ export function projectSetupCommand(
         ` else ${git} checkout --quiet --detach "$t3b_c"; fi; }`,
     );
   }
+  if (opts.refresh && !ref && !expectedSha) {
+    // A restored checkout sits on the baked commit: with no ref or sha, move it to the remote default
+    // branch's current tip (where a fresh clone would be), as a local branch tracking it.
+    const def = `git -c ${NO_REDIRECTS} -C ${sh(dir)} remote set-head origin --auto`;
+    steps.push(
+      `{ ${def} >/dev/null 2>&1 && t3b_def=$(${git} symbolic-ref --quiet --short refs/remotes/origin/HEAD) &&` +
+        ` t3b_def="\${t3b_def#origin/}" && [ -n "$t3b_def" ] && t3b_c=$(${verify("refs/remotes/origin/HEAD")}) &&` +
+        ` ${git} checkout --quiet -B "$t3b_def" "$t3b_c" &&` +
+        ` { ${git} branch --quiet --set-upstream-to="origin/$t3b_def" "$t3b_def" 2>/dev/null || true; } ||` +
+        ` { echo "t3boat: could not resolve the remote default branch" >&2; false; }; }`,
+    );
+  }
   if (expectedSha) {
     steps.push(
       `{ ${git} cat-file -e ${sh(`${expectedSha}^{commit}`)} 2>/dev/null || ${fetch} origin ${sh(expectedSha)}; }`,
@@ -144,6 +156,26 @@ export function projectSetupCommand(
     `{ t3 project add ${sh(dir)} --base-dir "$HOME/.t3" 2>&1 || true; }`,
   );
   return steps.join(" && ");
+}
+
+/** Marker line `toolCheckCommand` prints when every required tool is present. */
+export const TOOLS_MARKER = "T3BOAT_TOOLS=ok";
+
+/**
+ * Checks a bake sandbox before its snapshot is saved: t3 (at exactly `t3Version`, when given), claude and
+ * codex must all be installed and answer `--version`. install.sh tolerates a failed codex install (a cold
+ * boot can still run Claude); a golden snapshot may not. Exits non-zero naming the missing tool.
+ */
+export function toolCheckCommand(t3Version: string): string {
+  return [
+    `export PATH="$HOME/.local/bin:$HOME/.t3boat/node/bin:$PATH";`,
+    `t3b_v=$(t3 --version 2>/dev/null | sed -n 's/^t3 v//p');`,
+    `[ -n "$t3b_v" ] || { echo "t3boat: t3 is not installed" >&2; exit 1; };`,
+    ...(t3Version ? [`[ "$t3b_v" = ${sh(t3Version)} ] || { echo "t3boat: t3 is $t3b_v, expected "${sh(t3Version)} >&2; exit 1; };`] : []),
+    `for t3b_t in claude codex; do command -v "$t3b_t" >/dev/null && "$t3b_t" --version >/dev/null 2>&1 ||`,
+    `{ echo "t3boat: $t3b_t is not installed or does not run" >&2; exit 1; }; done;`,
+    `echo "${TOOLS_MARKER}"`,
+  ].join(" ");
 }
 
 /** Marker line `lockfileCommand` prints: `T3BOAT_LOCK=<file>:<sha256>` or `T3BOAT_LOCK=none`. */

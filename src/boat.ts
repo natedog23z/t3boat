@@ -241,6 +241,16 @@ export class BoatClient {
     return res.sandbox ?? res;
   }
 
+  /**
+   * `PATCH /sandboxes/{id}` with `labels`: replaces all of the sandbox's labels
+   * (https://docs.boat.dev/api/reference/sandboxes/update-sandbox.md). Used to drop the protected label of a
+   * failed bake sandbox, so normal park + GC reclaim it.
+   */
+  async setLabels(id: string, labels: Record<string, string>): Promise<BoatSandbox> {
+    const res = await this.request("PATCH", `/sandboxes/${encodeURIComponent(id)}`, { labels });
+    return res.sandbox ?? res;
+  }
+
   /** Cheapest authenticated call (one page of one sandbox): resolves when boat accepts the key. */
   async ping(): Promise<void> {
     await this.request("GET", "/sandboxes?limit=1", undefined, {}, 30_000);

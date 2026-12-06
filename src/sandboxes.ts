@@ -33,6 +33,8 @@ import {
   parseGuardFailure,
   parseHeadSha,
   parseLockfile,
+  TOOLS_MARKER,
+  toolCheckCommand,
   projectSetupCommand,
   shellQuote,
   startServerCommand,
@@ -280,6 +282,7 @@ export type BoatApi = Pick<
   | "saveSnapshot"
   | "getSavedSnapshot"
   | "deleteSavedSnapshot"
+  | "setLabels"
 >;
 
 /** The local T3 operations the manager uses. */
@@ -971,7 +974,9 @@ export class SandboxManager {
     if (opts.snapshot === false) return cold("snapshots are off for this create (snapshot: false)");
     let entries: SnapshotEntry[];
     try {
-      entries = this.catalog.read().entries;
+      const data = this.catalog.read();
+      // A name pending deletion is never booted from.
+      entries = data.entries.filter((e) => !data.pendingDeletes.includes(e.name));
     } catch (e) {
       return cold(`the snapshot catalogue is unreadable (${errorMessage(e)})`);
     }
@@ -1095,17 +1100,17 @@ export class SandboxManager {
       ...extra.record,
     };
     const restore = extra.from ? "snapshotRestore" : "coldCreate";
+    const unprotectedLabels: Record<string, string> = {
+      [LABEL]: "1",
+      t3boatName: name,
+      ...(kind === "bake" ? { [BAKE_LABEL]: "1" } : {}),
+    };
     const created = await timer.phase(restore, () =>
       this.boat
         .createSandbox({
         name,
         ttlSeconds: Math.floor(ttlMinutes * 60),
-        labels: {
-          [LABEL]: "1",
-          t3boatName: name,
-          ...(opts.protected ? { [PROTECTED_LABEL]: "1" } : {}),
-          ...(kind === "bake" ? { [BAKE_LABEL]: "1" } : {}),
-        },
+        labels: { ...unprotectedLabels, ...(opts.protected ? { [PROTECTED_LABEL]: "1" } : {}) },
         idempotencyKey: randomUUID(),
         ...(Object.keys(env).length ? { env } : {}),
         // Always explicit, so the size cap never depends on boat's default machine type.
@@ -1129,7 +1134,18 @@ export class SandboxManager {
       return s;
     } catch (caught) {
       // A commit-guard failure always deletes the VM: it must never be used at the wrong commit.
-      const keep = this.env.T3BOAT_KEEP_FAILED === "1" && !(caught instanceof CommitGuardError);
+      let keep = this.env.T3BOAT_KEEP_FAILED === "1" && !(caught instanceof CommitGuardError);
+      // A failed bake must never stay protected: kept for debugging, it first loses the protected label so
+      // normal park + GC reclaim it. If the label can't be dropped, it is deleted after all.
+      let unprotected = false;
+      if (keep && s.bake) {
+        try {
+          await this.boat.setLabels(s.sandboxId, unprotectedLabels);
+          unprotected = true;
+        } catch {
+          keep = false;
+        }
+      }
       // 1. The boat delete comes first: no state write and no callback runs before it.
       let deleteFailed = false;
       let deleteError: unknown;
@@ -1152,8 +1168,18 @@ export class SandboxManager {
       const say = progress; // already non-throwing
       if (keep) {
         say(`setup failed, keeping sandbox ${s.sandboxId} for debugging (it parks at its TTL; the GC deletes it later)`);
-        this.tryUpdate(s, { phase: "failed", error: err.message });
+        this.tryUpdate(s, { phase: "failed", error: err.message, ...(unprotected ? { protected: undefined } : {}) });
       } else if (deleteFailed) {
+        // A failed bake's delete failed: drop its protection too (best effort), so even if boat later reports
+        // it live (which voids the decided delete) normal park + GC still reclaim it.
+        if (s.bake) {
+          try {
+            await this.boat.setLabels(s.sandboxId, unprotectedLabels);
+            unprotected = true;
+          } catch {
+            // the forced, explicit delete below still lets the GC finish it once archived
+          }
+        }
         err.message += `\n(also: deleting sandbox ${s.sandboxId} failed: ${errorMessage(deleteError)}; the GC retries)`;
         say(`setup failed, deleting sandbox ${s.sandboxId} failed too`);
         // The delete was decided: "destroying" makes the GC retry it. A failed bake carries the protected
@@ -1162,6 +1188,7 @@ export class SandboxManager {
           phase: "destroying",
           error: err.message,
           ...(s.bake ? { destroyOrigin: "explicit", forceDestroy: true } : { destroyOrigin: "automatic" }),
+          ...(unprotected ? { protected: undefined } : {}),
         });
       } else {
         say(`setup failed, sandbox deleted: ${err.message}`);
@@ -1313,8 +1340,9 @@ export class SandboxManager {
 
   /**
    * After a snapshot checkout: reinstall dependencies only when the snapshot baked them for this repo and the
-   * lockfile changed since (or appeared). A base snapshot has none, as on a cold boot. A failed refresh is a
-   * warning (the baked dependencies stay), never a reason to delete the sandbox.
+   * lockfile changed since (or appeared). A base snapshot has none, as on a cold boot. A failed refresh fails
+   * the create: the installer (e.g. `npm ci`) may already have removed the baked dependencies, so the sandbox
+   * would be left with an unknown, possibly empty dependency tree.
    */
   private async refreshDeps(s: ManagedSandbox, entry: SnapshotEntry, boot: BootInfo, progress: Progress): Promise<void> {
     const warning = (w: string) => {
@@ -1348,9 +1376,10 @@ export class SandboxManager {
       .exec(s.sandboxId, depsInstallCommand(dir, lock.lockfile), 600)
       .catch((e) => ({ exitCode: -1, stdout: "", stderr: errorMessage(e) }));
     if (r.exitCode !== 0) {
-      boot.depsRefreshed = false;
-      warning(`refreshing dependencies failed (exit ${r.exitCode}); the baked ones stay:\n${redactRepo(`${r.stdout}${r.stderr}`, undefined)}`);
-      return;
+      throw new Error(
+        `refreshing dependencies from ${lock.lockfile} failed (exit ${r.exitCode}); the installer may have removed the ` +
+          `baked dependencies, so the sandbox is not used:\n${r.stdout}${r.stderr}`,
+      );
     }
     boot.depsRefreshed = true;
   }
@@ -1394,15 +1423,17 @@ export class SandboxManager {
    * Bakes a golden snapshot: boots a protected sandbox (marker + `t3boatProtected` label, never GC'd, never
    * renewed, counted against start pacing as "bake"), installs the local T3 version and the provider CLIs,
    * optionally clones `repo` at its pinned commit through the guarded checkout and installs its dependencies,
-   * scrubs per-machine T3 state, saves a boat snapshot and catalogues it (T3 version, repo, lockfile hash,
-   * date). Then lets the bake sandbox park soon and prunes the key's older snapshots (keeping
-   * T3BOAT_SNAPSHOT_KEEP, never one in use). A failure deletes the bake sandbox (delete-first) and never
-   * touches an existing snapshot.
+   * checks t3 (exact version), claude and codex are all present, scrubs per-machine T3 state, saves a boat
+   * snapshot, waits until boat reports it ready and catalogues it (T3 version, repo, lockfile hash, date).
+   * Then deletes the bake sandbox (an owned delete of our own finished bake, not an idle GC: a saved snapshot is
+   * independent of its source sandbox) and prunes the key's older snapshots (keeping T3BOAT_SNAPSHOT_KEEP,
+   * never one in use). A failure deletes the bake sandbox (delete-first; a kept one loses its protection) and
+   * never touches an existing snapshot.
    */
   async bake(
     opts: BakeOptions,
     report: Progress = () => {},
-  ): Promise<{ sandbox: ManagedSandbox; snapshot: SnapshotEntry; pruned: string[] }> {
+  ): Promise<{ sandbox: ManagedSandbox; snapshot: SnapshotEntry; pruned: string[]; bakeSandboxDeleted: boolean }> {
     const progress = safeProgress(report);
     const input: CreateOptions = {
       ...(opts.repo ? { repo: opts.repo } : {}),
@@ -1436,6 +1467,11 @@ export class SandboxManager {
         this.update(s, { phase: "installing" });
         progress(`installing t3 ${t3Version} and provider CLIs`);
         await timer.phase("install", () => this.install(id, t3Version, {}));
+        // install.sh tolerates a failed codex install; a golden snapshot needs every tool.
+        const tools = await this.boat.exec(id, toolCheckCommand(t3Version), 120);
+        if (tools.exitCode !== 0 || !tools.stdout.includes(TOOLS_MARKER)) {
+          throw new Error(`a required tool is missing after the install, not saving a snapshot:\n${tools.stdout}${tools.stderr}`);
+        }
         let lock: { lockfile: string; hash: string } | null = null;
         if (input.repo) {
           await this.checkout(s, input, progress, timer, false);
@@ -1485,21 +1521,55 @@ export class SandboxManager {
         progress(`snapshot ${name} is ready`);
       },
     );
-    // The bake sandbox has done its job: let boat park it soon (it stays protected; the snapshot is independent).
-    try {
-      const res = await this.boat.updateSandbox(sandbox.sandboxId, { ttlSeconds: BAKE_PARK_SECONDS });
-      const at = Date.parse(String(res?.archiveAfter ?? ""));
-      this.tryUpdate(sandbox, { expiresAt: new Date(Number.isFinite(at) ? at : Date.now() + BAKE_PARK_SECONDS * 1000).toISOString() });
-    } catch (e) {
-      progress(`could not shorten the bake sandbox's TTL (it parks at its original TTL): ${errorMessage(e)}`);
-    }
+    // The snapshot is saved and ready, and boat keeps a saved snapshot whatever happens to its source sandbox:
+    // the bake sandbox has done its job and is deleted now (our own owned delete, not the idle GC).
+    const bakeSandboxDeleted = await this.retireBakeSandbox(sandbox, progress);
     let pruned: string[] = [];
     try {
       pruned = await this.pruneSnapshots(slot, progress);
     } catch (e) {
       progress(`pruning older snapshots failed (retried after the next bake): ${errorMessage(e)}`);
     }
-    return { sandbox, snapshot: snapshot!, pruned };
+    return { sandbox, snapshot: snapshot!, pruned, bakeSandboxDeleted };
+  }
+
+  /**
+   * Deletes a finished bake sandbox and forgets its record. If the DELETE fails, its protection is dropped
+   * (record marker and boat label) and its TTL shortened, so it parks soon and the normal GC reclaims it; the
+   * record also carries a forced, explicit delete the GC finishes once boat reports it archived.
+   */
+  private async retireBakeSandbox(s: ManagedSandbox, progress: Progress): Promise<boolean> {
+    try {
+      await this.boat.deleteSandbox(s.sandboxId);
+      this.forget(s);
+      progress(`deleted the bake sandbox ${s.name} (the snapshot does not depend on it)`);
+      return true;
+    } catch (e) {
+      progress(`deleting the bake sandbox ${s.name} failed (the GC reclaims it once parked): ${errorMessage(e)}`);
+    }
+    let unprotected = false;
+    try {
+      await this.boat.setLabels(s.sandboxId, { [LABEL]: "1", t3boatName: s.name, [BAKE_LABEL]: "1" });
+      unprotected = true;
+    } catch (e) {
+      progress(`could not drop the bake sandbox's protected label: ${errorMessage(e)}`);
+    }
+    let expiresAt: string | undefined;
+    try {
+      const res = await this.boat.updateSandbox(s.sandboxId, { ttlSeconds: BAKE_PARK_SECONDS });
+      const at = Date.parse(String(res?.archiveAfter ?? ""));
+      expiresAt = new Date(Number.isFinite(at) ? at : Date.now() + BAKE_PARK_SECONDS * 1000).toISOString();
+    } catch (e) {
+      progress(`could not shorten the bake sandbox's TTL (it parks at its original TTL): ${errorMessage(e)}`);
+    }
+    this.tryUpdate(s, {
+      phase: "destroying",
+      destroyOrigin: "explicit",
+      forceDestroy: true,
+      ...(unprotected ? { protected: undefined } : {}),
+      ...(expiresAt ? { expiresAt } : {}),
+    });
+    return false;
   }
 
   /** Saves `name` from sandbox `id` and polls until boat reports it ready. A failed or abandoned save is queued for deletion. */
@@ -1541,32 +1611,32 @@ export class SandboxManager {
     const recordsInUse = this.list()
       .filter((r) => SETUP_PHASES.has(r.phase) && r.boot?.snapshot)
       .map((r) => r.boot!.snapshot!);
-    const { names, retry } = this.catalog.update((d) => {
+    // 1. Durably record the delete intent first (entries stay catalogued, but a name pending deletion is never
+    //    picked or leased again), so an interrupted prune is finished by a later one.
+    const { names, todo } = this.catalog.update((d) => {
       const live = d.leases.filter((l) => leaseActive(l, processAlive));
       d.leases = live;
       const inUse = new Set<string>([...recordsInUse, ...live.map((l) => l.name)]);
-      const names = selectPrunable(d.entries, slot, this.snapshots.keep, inUse);
-      d.entries = d.entries.filter((e) => !names.includes(e.name));
-      const retry = d.pendingDeletes.filter((n) => !inUse.has(n) && !d.entries.some((e) => e.name === n));
-      d.pendingDeletes = d.pendingDeletes.filter((n) => !retry.includes(n));
-      return { names, retry };
+      const candidates = d.entries.filter((e) => !d.pendingDeletes.includes(e.name));
+      const names = selectPrunable(candidates, slot, this.snapshots.keep, inUse);
+      for (const n of names) d.pendingDeletes.push(n);
+      return { names, todo: d.pendingDeletes.filter((n) => !inUse.has(n)) };
     });
+    // 2. DELETE on boat (404 counts as done), 3. then drop the entry and the intent, only on success.
     const deleted: string[] = [];
-    const failed: string[] = [];
-    for (const n of [...names, ...retry]) {
+    for (const n of todo) {
       try {
         await this.boat.deleteSavedSnapshot(n);
-        deleted.push(n);
-        progress(`pruned snapshot ${n}`);
       } catch (e) {
-        failed.push(n);
         progress(`deleting snapshot ${n} failed (retried after the next bake): ${errorMessage(e)}`);
+        continue;
       }
-    }
-    if (failed.length) {
+      deleted.push(n);
       this.catalog.update((d) => {
-        for (const n of failed) if (!d.pendingDeletes.includes(n)) d.pendingDeletes.push(n);
+        d.entries = d.entries.filter((e) => e.name !== n);
+        d.pendingDeletes = d.pendingDeletes.filter((x) => x !== n);
       });
+      progress(`pruned snapshot ${n}`);
     }
     return deleted.filter((n) => names.includes(n));
   }
@@ -1613,11 +1683,28 @@ export class SandboxManager {
     );
     if (!claim.written) throw new Error(`${s.name} changed meanwhile (the GC or another manager acted on it); retry`);
     replaceContents(s, claim.record!);
+    // Our claim: the record version and resumedAt we wrote. Anything else on disk means someone else acted.
+    let mine = { version: s.version, resumedAt: s.resumedAt };
+    const ours = (cur: ManagedSandbox | undefined) =>
+      !!cur && cur.phase !== "destroying" && cur.version === mine.version && cur.resumedAt === mine.resumedAt;
+    let lost = false;
     let started = !parked;
     try {
       if (parked) {
         const ttlMinutes = Math.min(s.ttlMinutes || this.ttlDefaultMinutes, this.ceilingMinutes(s));
         await timer.phase("pacing", () => this.pacer.acquire("resume", progress));
+        // The pacing wait can be long: the TTL step or the GC may have taken the record back meanwhile (e.g.
+        // parked again, then a delete decided). Re-claim with a compare-and-swap right before the boat call,
+        // which also makes any GC decision taken on an older version stale.
+        const reclaim = this.store.mutate(s.sandboxId, (cur) =>
+          ours(cur) ? sanitizeRecord({ ...cur!, phase: "starting", resumedAt: new Date().toISOString() } as ManagedSandbox) : undefined,
+        );
+        if (!reclaim.written) {
+          lost = true;
+          throw new Error(`${s.name} changed while this resume waited for a start slot (the GC or another manager acted on it); not resumed`);
+        }
+        replaceContents(s, reclaim.record!);
+        mine = { version: s.version, resumedAt: s.resumedAt };
         progress(`resuming ${s.name}`);
         await timer.phase("resume", async () => {
           await this.boat.resumeSandbox(s.sandboxId, { ttlSeconds: Math.floor(ttlMinutes * 60) });
@@ -1648,8 +1735,21 @@ export class SandboxManager {
       } catch {
         // keep it
       }
-      // Never deleted here: it is an existing sandbox. Live: normal management (idle, it parks again).
-      this.tryUpdate(s, { phase: started ? "ready" : prior, error: `resume failed: ${err.message}` });
+      // Never deleted here: it is an existing sandbox. Live: normal management (idle, it parks again). A lost
+      // claim writes nothing: the record now belongs to whoever took it.
+      if (!lost) {
+        const resumedAt = s.resumedAt;
+        try {
+          const r = this.store.mutate(s.sandboxId, (cur) =>
+            cur && cur.phase !== "destroying" && cur.resumedAt === resumedAt
+              ? sanitizeRecord({ ...cur, phase: started ? "ready" : prior, error: `resume failed: ${err.message}` } as ManagedSandbox)
+              : undefined,
+          );
+          if (r.written) replaceContents(s, r.record!);
+        } catch (e) {
+          warn(`could not record the failed resume of ${s.name}: ${errorMessage(e)}`);
+        }
+      }
       throw err;
     }
   }

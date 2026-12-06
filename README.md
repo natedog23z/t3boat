@@ -123,7 +123,7 @@ and no reaper or GC runs.
 | Tool | What it does |
 | - | - |
 | `boat_sandbox_create` | Boots and links a sandbox, from the newest matching baked snapshot when there is one (see *Golden boot*). Returns `environmentId` and `projectId` for `delegate_task`'s `target`, plus `bootPath` (`snapshot` or `cold`), `snapshot` / `coldReason` and per-phase `boot.timing`. `snapshot: false` always boots cold. 1–4 min cold. |
-| `boat_bake` | Bakes a golden snapshot (T3 at the local version, Claude Code and Codex CLIs, optionally a repo's dependencies) on a protected sandbox. |
+| `boat_bake` | Bakes a golden snapshot (T3 at the local version, Claude Code and Codex CLIs, optionally a repo's dependencies) on a protected sandbox, verifies `t3`, `claude` and `codex`, then deletes that sandbox once the snapshot is ready. |
 | `boat_sandbox_resume` | Resumes a parked sandbox and re-inits T3 in it (restarts `t3 serve`, new pairing, re-link; a new `environmentId` may be returned). |
 | `boat_sandbox_list` | Managed sandboxes, their remote threads and statuses, and the snapshot catalogue. |
 | `boat_sandbox_destroy` | Unlink + permanently delete now (running or parked). A protected sandbox needs `force: true`. |
@@ -207,8 +207,8 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
     on, snapshotted before the boat GET, so two passes can never both act on the same record version, and a
     resume + repark seen meanwhile voids the decision.
   - **Protected** sandboxes are never deleted by the GC: `protected: true` on the record, or the boat label
-    `t3boatProtected=1` (set at create with `protected`; slice 4 sets it on snapshot-bake sandboxes, because a
-    DELETE also removes the sandbox's snapshots). Fail closed: every lifecycle decision (reaper park/unpark, GC
+    `t3boatProtected=1` (set at create with `protected`; the golden-boot slice sets it on a bake sandbox only while
+    the bake runs: once the saved snapshot is ready the bake sandbox is deleted, and a failed bake loses it). Fail closed: every lifecycle decision (reaper park/unpark, GC
     decision, GC final read, destroy's protection check, gone handling) reads boat through one strict parser.
     An answer counts only if it is a plain object with the requested id, a `state` boat reports
     (`provisioning`, `provisioned`, `starting`, `cloning`, `ready`, `idle`, `running`, `archiving`, `archived`,
@@ -311,8 +311,8 @@ is measured in the live pilot, not in tests.
 `boat_bake` / `t3boat bake [--repo <url|none>] [--ref <ref>] [--expected-sha <40-hex>] [--size small]`:
 
 1. Boots a sandbox (counts against start pacing, kind `bake`) carrying the **protected** marker (record field and
-   boat label `t3boatProtected=1`) and the label `t3boatBake=1`. The GC never deletes it, the reaper never renews
-   or scans it (it is never idle-for-deletion), and it cannot be resumed.
+   boat label `t3boatProtected=1`) and the label `t3boatBake=1`, so the GC never deletes it while the bake runs.
+   The reaper never renews or scans it (it is never idle-for-deletion), and it cannot be resumed.
 2. Installs the **local** T3 version (`T3BOAT_T3_VERSION`, else `t3 --version`: the version the server links to),
    node, and the Claude Code and Codex CLIs (the same `install.sh` as a cold boot).
 3. With `repo` (default: none, a *base* snapshot): clones it through the slice-1 guarded checkout (owner
@@ -320,6 +320,8 @@ is measured in the live pilot, not in tests.
    (`pnpm-lock.yaml`, `yarn.lock`, `bun.lock(b)` or `package-lock.json`, sha256) and installs the dependencies
    from it (`pnpm install --frozen-lockfile`, `yarn install --immutable`, `bun install --frozen-lockfile`,
    `npm ci`). A failed install fails the bake.
+   Then it **verifies the tools**: `t3 --version` must be exactly the expected version, and `claude` and `codex`
+   must be on the `PATH` and run (`--version`). A missing or wrong tool fails the bake; no snapshot is saved.
 4. Scrubs per-machine T3 state (stops `t3 serve`; removes `~/.t3/userdata` except `settings.json`, the env file,
    logs and shell history), so sandboxes started from the snapshot never share a T3 identity, pairing or project
    registry. Installed binaries, settings, `serve.sh` and the checkout stay.
@@ -327,11 +329,21 @@ is measured in the live pilot, not in tests.
    (30 min max), then catalogues it in `<stateDir>/snapshots.json` with its T3 version, repo (`owner/name` and a
    hash of the exact clone URL, never the URL), lockfile and its hash, commit and date. boat's saved snapshots
    carry only a name, so this catalogue is where the labels live; it is written under a lock and redacted.
-6. Shortens the bake sandbox's TTL to 5 min, so boat parks it soon (it stays protected; the snapshot does not
-   depend on it), and **prunes** (below).
+6. **Deletes the bake sandbox**, only after its snapshot is confirmed `ready` and catalogued, and forgets its
+   record, so repeated bakes leave no protected VMs behind. A saved snapshot does not depend on its source sandbox
+   (see *Live-pilot assumptions*), so this never deletes the snapshot. If that DELETE fails, the bake still
+   succeeds (`bakeSandboxDeleted: false`): the sandbox loses its protection (the `t3boatProtected` label is
+   removed with `PATCH /sandboxes/{id}` `{ labels }`, and the record marker is dropped), its TTL is shortened to
+   5 min so boat parks it soon, and its record carries a forced, explicit destroy that the GC finishes once boat
+   reports it archived. If boat still reports it live, that destroy is voided like any other, and normal park +
+   GC reclaim the now unprotected VM.
+7. **Prunes** (below).
 
 A failed bake goes through the slice-1 delete-first cleanup (boat DELETE first; a commit-guard failure always
-deletes, even with `T3BOAT_KEEP_FAILED=1`; a failed DELETE leaves a *forced* destroy the GC finishes). It never
+deletes, even with `T3BOAT_KEEP_FAILED=1`; a failed DELETE leaves a *forced* destroy the GC finishes, and the
+sandbox's protected label is dropped). A failed bake kept with `T3BOAT_KEEP_FAILED=1` first **loses its
+protection** (label and record marker), so it parks at its TTL and the normal GC deletes it after the grace. If
+the label can't be dropped, it is deleted instead of kept. It never
 deletes or replaces an existing snapshot: every bake saves under a new name, and a save that failed or timed out
 is queued for deletion at the next prune.
 
@@ -346,11 +358,16 @@ is queued for deletion at the next prune.
 - the sandbox is created with `from: <name>` (start pacing, kind `create`); no install runs;
 - the shared post-boot T3 init runs: start `t3 serve`, then the guarded checkout **with a fetch first** (a restored
   checkout is as old as the bake, so branches and tags are fetched and `ref` resolves to today's tip; the exact
-  commit is checked out and `expectedSha`/`headSha` are enforced as in slice 1, delete on mismatch), then the
-  dependency step, then expose, pair and link;
+  commit is checked out and `expectedSha`/`headSha` are enforced as in slice 1, delete on mismatch). With no
+  `ref` and no `expectedSha`, the remote's **default branch** is resolved after the fetch
+  (`git remote set-head origin --auto`) and its tip is checked out on that branch, so the create never runs on the
+  baked commit. `headSha` reports the resolved tip; if the default branch can't be resolved, the create fails.
+  Then the dependency step, then expose, pair and link;
 - dependencies are reinstalled **only when the lockfile hash changed** since the bake (or a lockfile appeared). A
   base snapshot has no baked dependencies, so a repo create on it installs none, as on a cold boot. A failed
-  refresh is a warning (the baked dependencies stay), not a failed create.
+  refresh **fails the create** (delete-first cleanup): the installer (`npm ci` removes `node_modules` first, for
+  example) may already have erased the baked dependencies, so the sandbox is not handed out. The snapshot itself
+  is untouched.
 
 The result says which path was used: `bootPath: "snapshot"` with `snapshot` (and `boot.snapshotId`), or
 `bootPath: "cold"` with `coldReason`.
@@ -378,8 +395,17 @@ After a **successful** bake only, t3boat keeps the `T3BOAT_SNAPSHOT_KEEP` (defau
 and deletes the older ones on boat. The key is the repo at its clone URL, or "base": a bake for a new T3 version or
 a changed lockfile supersedes older ones of the same repo. A snapshot is never pruned while a running create uses
 it: a live lease (its process is alive; a lease that can't be read counts as live) or a sandbox record still in
-setup that booted from it. If any sandbox record is unreadable, nothing is pruned (it can't tell). A boat delete
-that fails is retried after the next bake.
+setup that booted from it. If any sandbox record is unreadable, nothing is pruned (it can't tell).
+
+Pruning is ordered so an interruption never orphans a snapshot on boat:
+
+1. under the catalogue lock, the names to delete are added to `pendingDeletes` in `snapshots.json` (durable). They
+   stay catalogued, but a pending name is never picked or leased again;
+2. `DELETE /saved-snapshots/{name}` on boat;
+3. only when that succeeds (a 404 counts as success) is the name removed from the catalogue and from
+   `pendingDeletes`.
+
+A failed or interrupted delete stays pending and is retried by the next prune (after the next successful bake).
 
 ### Timing
 
@@ -395,8 +421,11 @@ pairing, link) and `snapshotSave` (bake). Like every record field it is written 
 1. Reads boat (404, malformed answers and `archiving` are refused) and claims the record with a compare-and-swap
    to `starting`: if the GC decided a delete (`destroying`) or changed the record meanwhile, the resume is refused;
    once claimed, a GC decision made on the old version is stale and the GC does not delete.
-2. `POST /sandboxes/{id}/resume` with the sandbox's TTL (start pacing, kind `resume`), then waits until ready. A
-   sandbox boat already reports running (resumed outside t3boat) skips this step.
+2. Waits for a start slot (start pacing, kind `resume`). The wait can be long, so right after it the record is
+   **claimed again** with a compare-and-swap: if anything changed it meanwhile (the TTL tick, a GC decision), the
+   resume aborts without calling boat and writes nothing. Then `POST /sandboxes/{id}/resume` with the sandbox's
+   TTL, and it waits until ready. A sandbox boat already reports running (resumed outside t3boat) skips this step.
+   (Create and bake pace before any record exists, so they hold no claim during the wait.)
 3. Runs the **same post-boot T3 init** as a snapshot boot: restart `t3 serve`, expose the port again, create a
    fresh pairing code, drop the old link and link again (the `environmentId` may change).
 4. Marks it `ready` and live (park fields cleared, `lastBoatState: "live"`), so the TTL tick and the GC treat it
@@ -423,8 +452,13 @@ assumed until the live pilot confirms them:
 - A saved snapshot of a sandbox restores its home directory (installed tools under `~/.local`, `~/.t3boat`,
   `~/.t3/userdata/settings.json`, the checkout and `node_modules`), and a restore is a reboot: no process survives,
   so `t3 serve` is always started by the T3 init.
-- `PATCH /sandboxes/{id}` `{ ttlSeconds }` without `extendOnly` sets the auto-stop to now + ttlSeconds (used to park
-  a finished bake sandbox early).
+- A saved snapshot is independent of its source sandbox: boat's snapshot docs say the sandbox "can change, stop,
+  or be deleted and the saved snapshot still deploys". t3boat therefore deletes the bake sandbox (`DELETE
+  /sandboxes/{id}`) once the snapshot is `ready`; that DELETE removes the sandbox's own snapshots, not saved
+  snapshots taken from it. The live pilot should confirm a create `from` the name still works after the delete.
+- `PATCH /sandboxes/{id}` `{ ttlSeconds }` without `extendOnly` sets the auto-stop to now + ttlSeconds, and
+  `PATCH /sandboxes/{id}` `{ labels }` replaces the sandbox's labels (both used only when a bake sandbox's DELETE
+  failed: drop its protected label and park it early).
 
 ## State
 
@@ -481,7 +515,7 @@ manage each other's sandboxes without overwriting each other's records:
 | `T3BOAT_STARTS_PER_MINUTE` / `_PER_HOUR` / `_PER_DAY` | `12` / `60` / `200` (boat's $20 plan); creates queue beyond these |
 | `T3BOAT_STATE_DIR` | `~/.t3boat` |
 | `T3BOAT_SKIP_LINK` | `1` = provision + pair the VM but don't link it locally (testing) |
-| `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (never renewed: it parks, then the GC deletes it) |
+| `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (never renewed: it parks, then the GC deletes it; a failed bake loses its protection first) |
 | `T3BOAT_ALLOWED_OWNERS` | `natedog23z`; comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
 | `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request |
 | `T3BOAT_DOCTOR_STRICT` | `1` = `doctor` / `boat_doctor` treat an unverifiable AI proxy state as a failure |

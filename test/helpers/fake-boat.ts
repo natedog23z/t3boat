@@ -73,6 +73,12 @@ export class FakeBoat implements BoatApi {
   depsStdout = "added 1 package\n";
   /** When set, getSavedSnapshot throws it. */
   getSavedError: Error | undefined;
+  /** Exit code of the bake's tool check (t3, claude, codex present). */
+  toolsExitCode = 0;
+  /** PATCH /sandboxes/{id} label replacements, in order. */
+  readonly labelSets: { id: string; labels: Record<string, string> }[] = [];
+  /** When set, setLabels throws it. */
+  setLabelsError: Error | undefined;
   private next = 1;
 
   private readonly opts: FakeBoatOptions;
@@ -126,6 +132,11 @@ export class FakeBoat implements BoatApi {
       };
     }
     if (command.includes("auth pairing create")) return { exitCode: 0, stdout: '{"credential":"PAIRCODE"}', stderr: "" };
+    if (command.includes("T3BOAT_TOOLS=ok")) {
+      return this.toolsExitCode
+        ? { exitCode: this.toolsExitCode, stdout: "", stderr: "t3boat: codex is not installed or does not run\n" }
+        : { exitCode: 0, stdout: "T3BOAT_TOOLS=ok\n", stderr: "" };
+    }
     if (command.includes("T3BOAT_LOCK=")) {
       const lock = id in this.locks ? this.locks[id] : this.lock;
       return { exitCode: 0, stdout: lock ? `T3BOAT_LOCK=${lock.lockfile}:${lock.hash}\n` : "T3BOAT_LOCK=none\n", stderr: "" };
@@ -186,6 +197,14 @@ export class FakeBoat implements BoatApi {
   async listSandboxes(label: string): Promise<BoatSandbox[]> {
     this.record("listSandboxes", label);
     return [];
+  }
+
+  async setLabels(id: string, labels: Record<string, string>): Promise<BoatSandbox> {
+    this.record("setLabels", id, labels);
+    if (this.setLabelsError) throw this.setLabelsError;
+    this.labelSets.push({ id, labels });
+    this.info[id] = { ...this.info[id], labels: { ...labels } };
+    return { id, state: "ready", labels };
   }
 
   async resumeSandbox(id: string, input: { ttlSeconds?: number } = {}): Promise<BoatSandbox> {

@@ -52,7 +52,10 @@ export interface SnapshotLease {
 export interface SnapshotCatalogData {
   entries: SnapshotEntry[];
   leases: SnapshotLease[];
-  /** Names pruned from the catalogue whose boat delete failed; retried on the next prune. */
+  /**
+   * Names whose delete is decided (prune) or that must be cleaned up (a failed save), recorded before the boat
+   * DELETE is sent and dropped (with their entry) only once it succeeded; retried on every prune.
+   */
   pendingDeletes: string[];
 }
 
@@ -221,7 +224,7 @@ export class SnapshotCatalog {
   /** Takes a lease on `name` if it is still catalogued. Returns the lease id, or undefined if it was pruned. */
   lease(name: string): string | undefined {
     return this.update((d) => {
-      if (!d.entries.some((e) => e.name === name)) return undefined;
+      if (!d.entries.some((e) => e.name === name) || d.pendingDeletes.includes(name)) return undefined;
       const leaseId = randomUUID();
       d.leases.push({ name, leaseId, pid: process.pid, at: new Date().toISOString() });
       return leaseId;
