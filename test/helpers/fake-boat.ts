@@ -1,0 +1,126 @@
+// In-process fake of the boat REST client plus a fake local T3, for SandboxManager tests.
+// No network, no child processes: every call is recorded so tests can assert on it.
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { BoatSandbox, CommandResult } from "../../src/boat.ts";
+import { HEAD_MARKER } from "../../src/bootstrap.ts";
+import type { BoatApi, LocalT3Api } from "../../src/sandboxes.ts";
+
+export interface FakeBoatOptions {
+  /** HEAD the fake clone step reports; default: expectedSha from the command, else a fixed SHA. */
+  headSha?: string | ((command: string) => string);
+  /** Exit code of the clone step. */
+  cloneExitCode?: number;
+}
+
+export const DEFAULT_HEAD = "0123456789abcdef0123456789abcdef01234567";
+
+export class FakeBoat implements BoatApi {
+  readonly calls: { method: string; args: unknown[] }[] = [];
+  readonly created: Parameters<BoatApi["createSandbox"]>[0][] = [];
+  readonly deleted: string[] = [];
+  readonly commands: string[] = [];
+  private next = 1;
+
+  private readonly opts: FakeBoatOptions;
+
+  constructor(opts: FakeBoatOptions = {}) {
+    this.opts = opts;
+  }
+
+  private record(method: string, ...args: unknown[]) {
+    this.calls.push({ method, args });
+  }
+
+  async createSandbox(input: Parameters<BoatApi["createSandbox"]>[0]): Promise<BoatSandbox> {
+    this.record("createSandbox", input);
+    this.created.push(input);
+    return { id: `sbx_${this.next++}`, state: "starting", name: input.name };
+  }
+
+  async getSandbox(id: string): Promise<BoatSandbox> {
+    this.record("getSandbox", id);
+    return { id, state: "ready" };
+  }
+
+  async waitUntilReady(id: string): Promise<BoatSandbox> {
+    this.record("waitUntilReady", id);
+    return { id, state: "ready" };
+  }
+
+  async exec(id: string, command: string, timeoutSeconds?: number): Promise<CommandResult> {
+    this.record("exec", id, command, timeoutSeconds);
+    this.commands.push(command);
+    if (command.includes("install.sh")) return { exitCode: 0, stdout: "[t3boat] install done\n", stderr: "" };
+    if (command.includes("/.well-known/t3/environment")) return { exitCode: 0, stdout: "{}", stderr: "" };
+    if (command.includes("git clone")) {
+      const head =
+        typeof this.opts.headSha === "function"
+          ? this.opts.headSha(command)
+          : (this.opts.headSha ?? command.match(/checkout --quiet --detach '([0-9a-f]{40})'/)?.[1] ?? DEFAULT_HEAD);
+      return {
+        exitCode: this.opts.cloneExitCode ?? 0,
+        stdout: `${HEAD_MARKER}${head}\nAdded project 11111111-2222-3333-4444-555555555555 (repo) at /home/user/repo.\n`,
+        stderr: "",
+      };
+    }
+    if (command.includes("auth pairing create")) return { exitCode: 0, stdout: '{"credential":"PAIRCODE"}', stderr: "" };
+    if (command.includes("thread list")) return { exitCode: 0, stdout: "[]", stderr: "" };
+    return { exitCode: 0, stdout: "", stderr: "" };
+  }
+
+  async execDetached(id: string, command: string): Promise<string | undefined> {
+    this.record("execDetached", id, command);
+    return "proc_1";
+  }
+
+  async writeFile(id: string, path: string, content: string): Promise<void> {
+    this.record("writeFile", id, path, content);
+  }
+
+  async host(id: string, port: number): Promise<string> {
+    this.record("host", id, port);
+    return `https://${id}-${port}.example.test/`;
+  }
+
+  async listSandboxes(label: string): Promise<BoatSandbox[]> {
+    this.record("listSandboxes", label);
+    return [];
+  }
+
+  async deleteSandbox(id: string): Promise<void> {
+    this.record("deleteSandbox", id);
+    this.deleted.push(id);
+  }
+}
+
+export class FakeT3 implements LocalT3Api {
+  readonly cli = "fake-t3";
+  readonly home = "/nonexistent/fake-t3-home";
+  readonly links: string[] = [];
+  readonly unlinks: string[] = [];
+  linkedEnvironmentsEnabled() {
+    return true;
+  }
+  async version() {
+    return "0.0.0-test";
+  }
+  async link(url: string) {
+    this.links.push(url);
+    return { environmentId: `env_${this.links.length}`, url };
+  }
+  async unlink(environmentId: string) {
+    this.unlinks.push(environmentId);
+  }
+  async list() {
+    return [];
+  }
+}
+
+/** A fresh temp state dir; call the returned cleanup when done. */
+export function tempStateDir(): { dir: string; cleanup: () => void } {
+  const dir = mkdtempSync(join(tmpdir(), "t3boat-test-"));
+  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}

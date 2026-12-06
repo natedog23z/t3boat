@@ -1,8 +1,9 @@
 // t3boat CLI: the same operations as the MCP tools, for testing and cron.
-//   t3boat create [--repo <url|none>] [--ref <ref>] [--idle <min>] [--ttl <min>] [--access <mode>]
+//   t3boat create [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>] [--idle <min>] [--ttl <min>] [--access <mode>]
 //   t3boat list | destroy <id> | exec <id> <command> | reap | doctor
 import { parseArgs } from "node:util";
 import { BoatClient } from "./boat.ts";
+import type { Size } from "./guards.ts";
 import { SandboxManager } from "./sandboxes.ts";
 
 const { positionals, values } = parseArgs({
@@ -10,6 +11,8 @@ const { positionals, values } = parseArgs({
   options: {
     repo: { type: "string" },
     ref: { type: "string" },
+    "expected-sha": { type: "string" },
+    size: { type: "string" },
     idle: { type: "string" },
     ttl: { type: "string" },
     access: { type: "string" },
@@ -43,6 +46,8 @@ switch (cmd) {
         {
           repo: values.repo === "none" ? undefined : values.repo,
           ref: values.ref,
+          expectedSha: values["expected-sha"],
+          size: values.size as Size | undefined,
           idleMinutes: values.idle ? Number(values.idle) : undefined,
           ttlMinutes: values.ttl ? Number(values.ttl) : undefined,
           access: values.access as any,

@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { BoatClient } from "./boat.ts";
+import { REF_RE, SHA_RE, SIZES } from "./guards.ts";
 import { type ManagedSandbox, SandboxManager } from "./sandboxes.ts";
 
 const log = (msg: string) => process.stderr.write(`[t3boat] ${msg}\n`);
@@ -32,6 +33,9 @@ const summary = (s: ManagedSandbox) => ({
   url: s.url,
   repo: s.repo,
   workspacePath: s.workspacePath,
+  ref: s.ref,
+  expectedSha: s.expectedSha,
+  headSha: s.headSha,
   projectId: s.projectId,
   access: s.access,
   createdAt: s.createdAt,
@@ -77,8 +81,17 @@ server.registerTool(
       repo: z
         .string()
         .optional()
-        .describe('Git URL to clone. Defaults to the current project\'s origin. "none" skips cloning.'),
-      ref: z.string().optional().describe("Branch, tag or commit to check out."),
+        .describe('GitHub URL to clone (owner must be in T3BOAT_ALLOWED_OWNERS). Defaults to the current project\'s origin. "none" skips cloning.'),
+      ref: z
+        .string()
+        .regex(REF_RE, "ref must be a 40-hex SHA or a branch/tag name of [A-Za-z0-9._/-]")
+        .optional()
+        .describe("Branch, tag or commit to check out. The commit actually checked out is returned as headSha."),
+      expectedSha: z
+        .string()
+        .regex(SHA_RE, "expectedSha must be a full 40-hex commit id")
+        .optional()
+        .describe("Full commit SHA the sandbox must end up at. It is checked out; if HEAD differs, create fails and the sandbox is deleted."),
       name: z.string().optional().describe("Sandbox name (shown in boat and T3)."),
       idleMinutes: z.number().min(1).max(240).optional().describe("Delete after this many idle minutes once a thread has run. Default 10."),
       ttlMinutes: z.number().min(5).max(24 * 60).optional().describe("Hard lifetime enforced by boat. Default 120."),
@@ -86,7 +99,7 @@ server.registerTool(
         .enum(["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"])
         .optional()
         .describe("Broadest runtime mode agents here may use there. Default full-access."),
-      size: z.enum(["small", "medium", "large"]).optional().describe("boat machine size."),
+      size: z.enum(SIZES).optional().describe("boat machine size, capped by T3BOAT_MAX_SIZE (default small)."),
       boatEnvironment: z.string().optional().describe("boat environment (repos/secrets/credentials preset). Default: the account's base."),
       keepAlive: z.boolean().optional().describe("Skip idle cleanup (TTL still applies)."),
     },

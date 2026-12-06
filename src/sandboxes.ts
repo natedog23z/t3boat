@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { BoatClient } from "./boat.ts";
+import type { BoatClient } from "./boat.ts";
 import {
   BUSY_STATUSES,
   SCRIPT_DIR,
@@ -15,11 +15,13 @@ import {
   healthCommand,
   installScript,
   pairingCommand,
+  parseHeadSha,
   projectSetupCommand,
   shellQuote,
   startServerCommand,
   threadListCommand,
 } from "./bootstrap.ts";
+import { type Size, validateCreateInput } from "./guards.ts";
 import { type LinkAccess, LocalT3 } from "./t3local.ts";
 
 export type Phase = "creating" | "installing" | "starting" | "linking" | "ready" | "destroying" | "failed";
@@ -33,6 +35,12 @@ export interface ManagedSandbox {
   environmentId?: string;
   repo?: string;
   workspacePath?: string;
+  /** Requested branch/tag/commit. */
+  ref?: string;
+  /** Commit the caller pinned; the clone must be at exactly this commit. */
+  expectedSha?: string;
+  /** Commit actually checked out on the sandbox (`git rev-parse HEAD`). */
+  headSha?: string;
   /** T3 project id of the clone on the sandbox; pass as delegate_task target.projectId. */
   projectId?: string;
   access: LinkAccess;
@@ -48,11 +56,13 @@ export interface ManagedSandbox {
 export interface CreateOptions {
   repo?: string;
   ref?: string;
+  /** Full 40-hex commit the clone must end up at; create fails (and deletes the VM) otherwise. */
+  expectedSha?: string;
   name?: string;
   ttlMinutes?: number;
   idleMinutes?: number;
   access?: LinkAccess;
-  size?: "small" | "medium" | "large";
+  size?: Size;
   boatEnvironment?: string;
   env?: Record<string, string>;
   keepAlive?: boolean;
@@ -60,11 +70,26 @@ export interface CreateOptions {
 
 type Progress = (message: string) => void;
 
+/** The boat endpoints the manager uses; tests pass an in-process fake. */
+export type BoatApi = Pick<
+  BoatClient,
+  "createSandbox" | "getSandbox" | "waitUntilReady" | "exec" | "execDetached" | "writeFile" | "host" | "listSandboxes" | "deleteSandbox"
+>;
+
+/** The local T3 operations the manager uses. */
+export type LocalT3Api = Pick<LocalT3, "cli" | "home" | "linkedEnvironmentsEnabled" | "version" | "link" | "unlink" | "list">;
+
+export interface ManagerOptions {
+  t3?: LocalT3Api;
+  /** Where state.json lives. Default $T3BOAT_STATE_DIR, else ~/.t3boat. */
+  stateDir?: string;
+  /** Provision and pair but don't link locally. Default $T3BOAT_SKIP_LINK === "1". */
+  skipLink?: boolean;
+  /** Env used for guards and forwarding. Default process.env. */
+  env?: NodeJS.ProcessEnv;
+}
+
 const LABEL = "t3boat";
-/** Test switch: provision the VM and create a pairing code, but don't link it locally. */
-const skipLink = process.env.T3BOAT_SKIP_LINK === "1";
-const stateDir = process.env.T3BOAT_STATE_DIR ?? join(homedir(), ".t3boat");
-const stateFile = join(stateDir, "state.json");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const minutesSince = (iso: string) => (Date.now() - Date.parse(iso)) / 60_000;
 
@@ -73,15 +98,25 @@ const repoDirName = (repo: string) =>
   repo.replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop() || "workspace";
 
 export class SandboxManager {
-  readonly boat: BoatClient;
-  readonly t3 = new LocalT3();
+  readonly boat: BoatApi;
+  readonly t3: LocalT3Api;
+  private readonly stateDir: string;
+  private readonly stateFile: string;
+  /** Test switch: provision the VM and create a pairing code, but don't link it locally. */
+  private readonly skipLink: boolean;
+  private readonly env: NodeJS.ProcessEnv;
   private sandboxes = new Map<string, ManagedSandbox>();
   private reaping = false;
 
-  constructor(boat: BoatClient) {
+  constructor(boat: BoatApi, opts: ManagerOptions = {}) {
     this.boat = boat;
+    this.env = opts.env ?? process.env;
+    this.t3 = opts.t3 ?? new LocalT3();
+    this.stateDir = opts.stateDir ?? this.env.T3BOAT_STATE_DIR ?? join(homedir(), ".t3boat");
+    this.stateFile = join(this.stateDir, "state.json");
+    this.skipLink = opts.skipLink ?? this.env.T3BOAT_SKIP_LINK === "1";
     try {
-      const saved: ManagedSandbox[] = JSON.parse(readFileSync(stateFile, "utf8"));
+      const saved: ManagedSandbox[] = JSON.parse(readFileSync(this.stateFile, "utf8"));
       for (const s of saved) this.sandboxes.set(s.sandboxId, s);
     } catch {
       // first run
@@ -89,10 +124,10 @@ export class SandboxManager {
   }
 
   private save() {
-    mkdirSync(stateDir, { recursive: true });
-    const tmp = `${stateFile}.tmp`;
+    mkdirSync(this.stateDir, { recursive: true });
+    const tmp = `${this.stateFile}.tmp`;
     writeFileSync(tmp, JSON.stringify([...this.sandboxes.values()], null, 2));
-    renameSync(tmp, stateFile);
+    renameSync(tmp, this.stateFile);
   }
 
   update(s: ManagedSandbox, patch: Partial<ManagedSandbox>) {
@@ -112,7 +147,7 @@ export class SandboxManager {
   }
 
   async preflight(): Promise<void> {
-    if (!skipLink && !this.t3.linkedEnvironmentsEnabled()) {
+    if (!this.skipLink && !this.t3.linkedEnvironmentsEnabled()) {
       throw new Error(
         `Linked environments are off in ${this.t3.home}/userdata/settings.json. ` +
           `Turn on the Linked environments beta in T3 Code settings ("linkedEnvironmentsEnabled": true) and retry.`,
@@ -121,19 +156,22 @@ export class SandboxManager {
   }
 
   async create(opts: CreateOptions, progress: Progress = () => {}): Promise<ManagedSandbox> {
+    // Owner allowlist, ref/sha syntax and size cap: all checked before any VM exists.
+    validateCreateInput(opts, this.env);
+    if (opts.expectedSha) opts = { ...opts, expectedSha: opts.expectedSha.toLowerCase() };
     await this.preflight();
     // Match the local client's version so both ends speak the same protocol.
-    const t3Version = process.env.T3BOAT_T3_VERSION ?? (await this.t3.version());
+    const t3Version = this.env.T3BOAT_T3_VERSION ?? (await this.t3.version());
     const ttlMinutes = opts.ttlMinutes ?? 120;
     const name = opts.name ?? `t3boat-${randomUUID().slice(0, 8)}`;
 
     progress(`creating boat sandbox ${name}`);
     const forwarded = Object.fromEntries(
-      (process.env.T3BOAT_FORWARD_ENV ?? "")
+      (this.env.T3BOAT_FORWARD_ENV ?? "")
         .split(",")
         .map((k) => k.trim())
-        .filter((k) => k && process.env[k])
-        .map((k) => [k, process.env[k]!]),
+        .filter((k) => k && this.env[k])
+        .map((k) => [k, this.env[k]!]),
     );
     const env = { ...forwarded, ...opts.env };
     const created = await this.boat.createSandbox({
@@ -152,6 +190,8 @@ export class SandboxManager {
       phase: "creating",
       createdAt: new Date().toISOString(),
       repo: opts.repo,
+      ...(opts.ref ? { ref: opts.ref } : {}),
+      ...(opts.expectedSha ? { expectedSha: opts.expectedSha } : {}),
       access: opts.access ?? "full-access",
       idleMinutes: opts.idleMinutes ?? 10,
       ttlMinutes,
@@ -166,7 +206,7 @@ export class SandboxManager {
       return s;
     } catch (e: any) {
       this.update(s, { phase: "failed", error: e.message });
-      if (process.env.T3BOAT_KEEP_FAILED === "1") {
+      if (this.env.T3BOAT_KEEP_FAILED === "1") {
         progress(`setup failed, keeping sandbox ${s.sandboxId} for debugging (reaper deletes it later)`);
       } else {
         progress(`setup failed, deleting sandbox: ${e.message}`);
@@ -208,10 +248,16 @@ export class SandboxManager {
     if (opts.repo) {
       const dir = `/home/user/${repoDirName(opts.repo)}`;
       progress(`cloning ${opts.repo}`);
-      const r = await this.boat.exec(id, projectSetupCommand(opts.repo, opts.ref, dir), 600);
+      const r = await this.boat.exec(id, projectSetupCommand(opts.repo, opts.ref, dir, opts.expectedSha), 600);
       if (r.exitCode !== 0) throw new Error(`clone failed:\n${r.stdout}${r.stderr}`);
+      const headSha = parseHeadSha(r.stdout);
+      if (!headSha) throw new Error(`commit guard: could not read HEAD after checkout:\n${r.stdout}${r.stderr}`);
+      if (opts.expectedSha && headSha !== opts.expectedSha) {
+        throw new Error(`commit guard: sandbox HEAD is ${headSha}, expected ${opts.expectedSha}`);
+      }
+      progress(`checked out ${headSha}`);
       const projectId = r.stdout.match(/Added project ([0-9a-f-]{36})/)?.[1];
-      this.update(s, { workspacePath: dir, ...(projectId ? { projectId } : {}) });
+      this.update(s, { workspacePath: dir, headSha, ...(projectId ? { projectId } : {}) });
     }
 
     progress("exposing port");
@@ -229,7 +275,7 @@ export class SandboxManager {
       }
     })();
     if (!code) throw new Error(`could not create pairing code:\n${pairing.stdout}${pairing.stderr}`);
-    if (skipLink) {
+    if (this.skipLink) {
       this.update(s, { phase: "ready" });
       progress("T3BOAT_SKIP_LINK=1: pairing code created, not linking");
       return;

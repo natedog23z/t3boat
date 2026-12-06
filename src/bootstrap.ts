@@ -73,15 +73,48 @@ export const startServerCommand = `bash "$HOME/.t3boat/serve.sh"`;
 
 export const healthCommand = `curl -fsS -m 5 http://127.0.0.1:${T3_PORT}/.well-known/t3/environment`;
 
-/** Clones the repo (with the same origin URL as locally, so T3 matches the project by repository identity) and registers it. */
-export function projectSetupCommand(repo: string, ref: string | undefined, dir: string): string {
-  const checkout = ref ? ` && git -C ${sh(dir)} checkout ${sh(ref)}` : "";
-  return [
+/** Marker line `projectSetupCommand` prints with the resolved commit. */
+export const HEAD_MARKER = "T3BOAT_HEAD=";
+
+/**
+ * Clones the repo (with the same origin URL as locally, so T3 matches the project by repository identity),
+ * checks out `ref` and/or `expectedSha`, prints `T3BOAT_HEAD=<sha>` with the real HEAD, and registers the project.
+ * Callers validate ref/sha first (see guards.ts); quoting here is defence in depth.
+ */
+export function projectSetupCommand(
+  repo: string,
+  ref: string | undefined,
+  dir: string,
+  expectedSha?: string,
+): string {
+  const git = `git -C ${sh(dir)}`;
+  const steps = [
     `export PATH="$HOME/.local/bin:$PATH"`,
-    `if [ ! -d ${sh(dir)}/.git ]; then git clone ${sh(repo)} ${sh(dir)}${checkout}; fi`,
+    `{ [ -d ${sh(dir)}/.git ] || git clone --quiet -- ${sh(repo)} ${sh(dir)}; }`,
+  ];
+  if (ref) {
+    // Branch/tag/sha known to the clone, else fetch it (e.g. a SHA not reachable from the default refs).
+    steps.push(
+      `{ ${git} checkout --quiet ${sh(ref)} || { ${git} fetch --quiet origin ${sh(ref)} && ${git} checkout --quiet --detach FETCH_HEAD; }; }`,
+    );
+  }
+  if (expectedSha) {
+    steps.push(
+      `{ ${git} cat-file -e ${sh(`${expectedSha}^{commit}`)} 2>/dev/null || ${git} fetch --quiet origin ${sh(expectedSha)}; }`,
+      `${git} checkout --quiet --detach ${sh(expectedSha)}`,
+    );
+  }
+  steps.push(
+    `echo "${HEAD_MARKER}$(${git} rev-parse HEAD)"`,
     // Prints "Added project <id> (<title>) at <path>."; an already-added path is not an error.
     `{ t3 project add ${sh(dir)} --base-dir "$HOME/.t3" 2>&1 || true; }`,
-  ].join(" && ");
+  );
+  return steps.join(" && ");
+}
+
+/** The commit `projectSetupCommand` reported, or undefined. */
+export function parseHeadSha(stdout: string): string | undefined {
+  return stdout.match(/^T3BOAT_HEAD=([0-9a-f]{40})\s*$/m)?.[1];
 }
 
 export function pairingCommand(label: string): string {

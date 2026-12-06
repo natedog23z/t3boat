@@ -111,13 +111,34 @@ npx @tanstack/intent@latest install
 | `T3BOAT_STATE_DIR` | `~/.t3boat` |
 | `T3BOAT_SKIP_LINK` | `1` = provision + pair the VM but don't link it locally (testing) |
 | `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (the reaper still deletes it) |
+| `T3BOAT_ALLOWED_OWNERS` | `natedog23z`; comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
+| `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request |
+
+## Safety guards
+
+All of these run before any VM is created, so a rejected request creates nothing.
+
+- **Repo owner allowlist**: only GitHub repos (`https://github.com/<owner>/<repo>[.git]`,
+  `git@github.com:<owner>/<repo>.git` or `ssh://git@github.com/...`) whose owner is in `T3BOAT_ALLOWED_OWNERS`
+  can be cloned. Other hosts, local paths and unparseable URLs are rejected. This also applies to the default
+  (the current project's origin).
+- **Ref rules**: `ref` must be a 40-hex SHA or a name of `[A-Za-z0-9._/-]`, 1-200 chars, not starting with `-` or
+  `/`, without `..`, `//` or `@{`, and not ending with `/`, `.` or `.lock` (`REF_RE` in `src/guards.ts`).
+  Values are still shell-quoted on the VM.
+- **Size cap**: `size` maps to boat's sandbox `type`. Requests above `T3BOAT_MAX_SIZE` are rejected. Omitting
+  `size` uses boat's default machine, assumed to be the smallest tier. There is no concurrency cap.
+- **Commit guard**: after the clone the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
+  `boat_sandbox_create` / `boat_sandbox_list` (and the CLI). Pass `expectedSha` (full 40-hex SHA,
+  `--expected-sha` on the CLI) to pin the checkout: that commit is checked out (after `ref`, if given), and if HEAD
+  differs the create fails and the sandbox is deleted. Without `expectedSha`, `ref` (branch, tag or SHA) is checked
+  out and `headSha` tells you what it resolved to, so QA can record it and a merge can be pinned to it.
 
 ## CLI
 
 `npx t3code-boat` with no arguments starts the MCP server on stdio (installed globally, the command is also available as `t3boat`). With arguments it is a CLI over the same operations:
 
 ```
-npx t3code-boat create [--repo <url|none>] [--ref main] [--idle 10] [--ttl 120] [--access full-access]
+npx t3code-boat create [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small] [--idle 10] [--ttl 120] [--access full-access]
 npx t3code-boat list | destroy <id> | exec <id> <cmd> | reap | doctor
 ```
 
@@ -144,6 +165,7 @@ git clone https://github.com/trevize-dev/t3boat && cd t3boat && npm install
 echo 'BOAT_API_KEY=boat_…' > .env   # loaded automatically from a checkout
 node bin/t3boat.mjs doctor           # a checkout runs src/ directly (Node ≥ 23.6)
 npm run typecheck && npm run build
+npm test                             # node:test (Node ≥ 22.18) against an in-process fake boat API; no network, temp state dir
 npm exec -- intent maintainer check  # validates the agent skill
 ```
 
