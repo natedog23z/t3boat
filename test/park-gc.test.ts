@@ -57,8 +57,12 @@ function collect() {
  * observed as archived) and boat's stoppedAt, the evidence an automatic delete needs.
  */
 function parkedFor(m: SandboxManager, s: ManagedSandbox, ms: number) {
-  const at = iso(Date.now() - ms);
-  m.update(m.find(s.sandboxId)!, { parkedAt: at, lastBoatState: "archived" });
+  const t = Date.now() - ms;
+  const at = iso(t);
+  const rec = m.find(s.sandboxId)!;
+  // pinned to boat's stoppedAt; the sandbox existed before it stopped
+  const createdAt = Date.parse(rec.createdAt) > t - MIN ? iso(t - MIN) : rec.createdAt;
+  m.update(rec, { parkedAt: at, parkStoppedAt: t, lastBoatState: "archived", createdAt });
   const boat = m.boat as FakeBoat;
   boat.info[s.sandboxId] = { ...boat.info[s.sandboxId], stoppedAt: at };
 }
@@ -555,6 +559,8 @@ describe("explicit destroy", () => {
     await assert.rejects(m.destroy(s.sandboxId), /boat 500/);
     failDelete = false;
     boat.info[s.sandboxId] = { state: "archived" };
+    await m.gc(() => {}, { force: true }); // first sight of the park: recorded, nothing deleted this pass
+    assert.deepEqual(boat.deleted, []);
     await m.gc(() => {}, { force: true });
     assert.deepEqual(boat.deleted, [s.sandboxId]);
     assert.deepEqual(records(), []);
@@ -1052,6 +1058,8 @@ describe("QA round 2 on e2f96f0", () => {
       assert.equal(records()[0]!.destroyOrigin, "explicit");
       fail = false;
       boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - MIN) };
+      await m.gc(() => {}, { force: true }); // pins the park (a changed record is never deleted on that pass)
+      assert.deepEqual(boat.deleted, []);
       await m.gc(() => {}, { force: true });
       assert.deepEqual(boat.deleted, [s.sandboxId]);
     });
@@ -1277,6 +1285,8 @@ describe("QA round 3 on ae23d65: one parser, one delete predicate, current-park 
         await assert.rejects(m.destroy(s.sandboxId, { force }));
         fail = false;
         boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - MIN) };
+        await m.gc(() => {}, { force: true }); // pins the park
+        assert.deepEqual(boat.deleted, []);
         finalRead(boat, (id) => ({ id, state: "archived", labels: { [PROTECTED_LABEL]: "1" } }));
         await m.gc(() => {}, { force: true });
         assert.deepEqual(boat.deleted, force ? [s.sandboxId] : []);
@@ -1449,7 +1459,7 @@ describe("QA round 3 on ae23d65: one parser, one delete predicate, current-park 
 describe("QA round 4 on 6594dc2", () => {
   describe("1: stoppedAt counts only as a strict ISO 8601 date-time", () => {
     /** A park observed for 30 h whose boat answer then carries `stoppedAt` as given. */
-    async function parkedWith(stoppedAt: unknown) {
+    async function parkedWith(stoppedAt: unknown | ((pinned: number) => unknown)) {
       const boat = new FakeBoat();
       const t3 = new FakeT3();
       const m = manager(boat, {}, t3);
@@ -1457,7 +1467,8 @@ describe("QA round 4 on 6594dc2", () => {
       boat.info[s.sandboxId] = { state: "archived" };
       await m.reap();
       parkedFor(m, s, 30 * HOUR);
-      boat.info[s.sandboxId] = { state: "archived", stoppedAt };
+      const pinned = m.find(s.sandboxId)!.parkStoppedAt!;
+      boat.info[s.sandboxId] = { state: "archived", stoppedAt: typeof stoppedAt === "function" ? stoppedAt(pinned) : stoppedAt };
       await m.gc(() => {}, { force: true });
       return { boat, t3, s };
     }
@@ -1487,13 +1498,12 @@ describe("QA round 4 on 6594dc2", () => {
     });
 
     it("control: a valid old ISO date-time deletes", async () => {
-      const { boat, s } = await parkedWith(iso(Date.now() - 30 * HOUR));
+      const { boat, s } = await parkedWith((pinned: number) => iso(pinned));
       assert.deepEqual(boat.deleted, [s.sandboxId]);
     });
 
     it("control: a valid old ISO date-time with an offset deletes", async () => {
-      const offset = new Date(Date.now() - 31 * HOUR).toISOString().replace(/\.\d+Z$/, "+00:00");
-      const { boat, s } = await parkedWith(offset);
+      const { boat, s } = await parkedWith((pinned: number) => new Date(pinned + 2 * HOUR).toISOString().replace("Z", "+02:00"));
       assert.deepEqual(boat.deleted, [s.sandboxId]);
     });
   });
@@ -1551,5 +1561,173 @@ describe("QA round 4 on 6594dc2", () => {
       assert.deepEqual(boat.deleted, [s.sandboxId]);
       assert.deepEqual(records(), []);
     });
+  });
+});
+
+describe("QA round 5 on d24d7ad: park identity pinned to boat's exact stoppedAt", () => {
+  afterEach(() => mock.timers.reset());
+
+  /** A sandbox created 50 h ago, parked and pinned (stoppedAt 30 h ago), with the GC's reads scripted. */
+  async function pinnedPark() {
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m = manager(boat, {}, t3);
+    const s = await ready(m, { createdAt: iso(Date.now() - 50 * HOUR) });
+    boat.info[s.sandboxId] = { state: "archived" };
+    await m.reap();
+    parkedFor(m, s, 30 * HOUR);
+    const pinned = m.find(s.sandboxId)!.parkStoppedAt!;
+    return { boat, t3, m, s, pinned };
+  }
+
+  /** Scripts the GC's reads: read N (1-based) answers with `stoppedAt` from `on[N]`, else the pinned one. */
+  function script(boat: FakeBoat, pinned: number, on: Record<number, unknown>) {
+    let reads = 0;
+    boat.getSandbox = async (id) => {
+      reads++;
+      const stoppedAt = reads in on ? on[reads] : iso(pinned);
+      return { id, state: "archived", labels: {}, stoppedAt } as any;
+    };
+  }
+
+  describe("(a) an invalid, zero or pre-creation stoppedAt on either GC read: no DELETE", () => {
+    const cases: [string, (s: ManagedSandbox) => unknown][] = [
+      ["2026-02-30T12:00:00Z (rolls over to March)", () => "2026-02-30T12:00:00Z"],
+      ["2026-02-29T12:00:00Z (not a leap year)", () => "2026-02-29T12:00:00Z"],
+      ["T24:00:00Z", () => "2026-01-10T24:00:00Z"],
+      ["an offset out of range", () => "2026-01-10T10:00:00+24:00"],
+      ["Go zero time 0001-01-01T00:00:00Z", () => "0001-01-01T00:00:00Z"],
+      ["epoch 1970-01-01T00:00:00Z", () => "1970-01-01T00:00:00Z"],
+      ["createdAt - 5 min", (s) => iso(Date.parse(s.createdAt) - 5 * MIN)],
+    ];
+    for (const [what, value] of cases) {
+      for (const read of [1, 2]) {
+        it(`${what} on read ${read}`, async () => {
+          const { boat, t3, m, s, pinned } = await pinnedPark();
+          script(boat, pinned, { [read]: value(m.find(s.sandboxId)!) });
+          await m.gc(() => {}, { force: true });
+          assert.deepEqual(boat.deleted, []);
+          assert.deepEqual(t3.unlinks, []);
+          assert.equal(records().length, 1);
+        });
+      }
+    }
+
+    it("control: the pinned stoppedAt on both reads deletes", async () => {
+      const { boat, m, s, pinned } = await pinnedPark();
+      script(boat, pinned, {});
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(boat.deleted, [s.sandboxId]);
+    });
+  });
+
+  describe("(b) old parkedAt with a different stoppedAt (earlier or later) re-pins, no DELETE until a new grace", () => {
+    for (const [what, shift] of [
+      ["earlier", -2 * HOUR],
+      ["later", 2 * HOUR],
+    ] as const) {
+      for (const read of [1, 2]) {
+        it(`${what} stoppedAt on read ${read}`, async () => {
+          const { boat, m, s, pinned } = await pinnedPark();
+          const other = pinned + shift;
+          script(boat, pinned, { [read]: iso(other) });
+          await m.gc(() => {}, { force: true });
+          assert.deepEqual(boat.deleted, []);
+          const rec = records()[0]!;
+          assert.equal(rec.parkStoppedAt, other);
+          assert.ok(Date.now() - Date.parse(rec.parkedAt!) < 5000);
+          // boat keeps saying the new value: still no DELETE until a full grace from the re-pin
+          script(boat, other, {});
+          await m.gc(() => {}, { force: true });
+          assert.deepEqual(boat.deleted, []);
+          m.update(m.find(s.sandboxId)!, { parkedAt: iso(Date.now() - 25 * HOUR) });
+          await m.gc(() => {}, { force: true });
+          assert.deepEqual(boat.deleted, [s.sandboxId]);
+        });
+      }
+    }
+  });
+
+  it("(c) first sight of a 48 h-old archived VM only pins; 24 h later, the same stoppedAt deletes", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, { createdAt: iso(Date.now() - 50 * HOUR) });
+    const stoppedAt = iso(Date.now() - 48 * HOUR);
+    boat.info[s.sandboxId] = { state: "archived", stoppedAt };
+    m.update(m.find(s.sandboxId)!, { phase: "parked" }); // parked before this manager ever looked
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.parkStoppedAt, Date.parse(stoppedAt));
+    mock.timers.tick(23 * HOUR);
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual(boat.deleted, []);
+    mock.timers.tick(HOUR);
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+  });
+
+  it("regression: another process returns the record to ready during the GC's GET, then it reparks: no DELETE", async () => {
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m = manager(boat, {}, t3);
+    const other = manager(boat, {}, t3);
+    const s = await ready(m);
+    const del = boat.deleteSandbox.bind(boat);
+    let fail = true;
+    boat.deleteSandbox = async (id) => {
+      if (fail) throw new Error("boat 500");
+      return del(id);
+    };
+    await assert.rejects(m.destroy(s.sandboxId)); // explicit, destroying
+    fail = false;
+    const stoppedAt = iso(Date.now() - MIN);
+    const get = boat.getSandbox.bind(boat);
+    let hooked = true;
+    boat.getSandbox = async (id) => {
+      if (hooked) {
+        hooked = false;
+        // inside the GC's first GET: another process sees it live (back to ready), then boat parks it again
+        boat.info[id] = { state: "running" };
+        await other.reap();
+        assert.equal(records()[0]!.phase, "ready");
+        boat.info[id] = { state: "archived", stoppedAt };
+      }
+      return get(id);
+    };
+    await m.gc(() => {}, { force: true });
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual(boat.deleted, []);
+    const rec = records()[0]!;
+    assert.notEqual(rec.destroyOrigin, "explicit");
+    assert.notEqual(rec.phase, "destroying");
+  });
+
+  it("maintainTtl clears 'destroying' and an explicit destroyOrigin when boat reports the VM live", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m);
+    const del = boat.deleteSandbox.bind(boat);
+    let fail = true;
+    boat.deleteSandbox = async (id) => {
+      if (fail) throw new Error("boat 500");
+      return del(id);
+    };
+    await assert.rejects(m.destroy(s.sandboxId, { force: true }));
+    assert.equal(records()[0]!.destroyOrigin, "explicit");
+    fail = false;
+    boat.info[s.sandboxId] = { state: "running" };
+    await m.reap();
+    const rec = records()[0]!;
+    assert.equal(rec.phase, "ready");
+    assert.equal(rec.destroyOrigin, undefined);
+    assert.equal(rec.forceDestroy, undefined);
+    // a later park is a normal park: not deleted at once on the old explicit decision
+    boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - MIN) };
+    await m.reap();
+    await m.gc(() => {}, { force: true });
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.phase, "parked");
   });
 });

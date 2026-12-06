@@ -15,7 +15,7 @@ orchestrator thread ──boat_sandbox_create──▶ t3boat ──boat API─�
 orchestrator ──delegate_task(target.environmentId)──▶ thread runs on the VM, wakes the parent when done
 t3boat tick (every 60 s) ──t3 thread list on VM──▶ busy / waiting / unknown → PATCH ttlSeconds (extendOnly, ≤ ceiling)
                                                     idle → nothing (boat's auto-stop parks it at the deadline)
-t3boat GC (every 15 min, one owner) ──────────────▶ parked > 24 h → t3 environment unlink + boat DELETE
+t3boat GC (every 15 min, one owner) ──────────────▶ parked > 24 h → boat DELETE, then t3 environment unlink
 ```
 
 The link is one-way: your machine holds a token for the sandbox, the sandbox gets nothing for your machine.
@@ -101,7 +101,7 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
                ▲                                                       │        │
                └──────────── resumed outside t3boat (boat resume) ─────┘        │
                                                                                 ▼
-            explicit destroy (any time) ──────────────────────────▶ unlink + boat DELETE ◀── GC: parked > grace
+            explicit destroy (any time): unlink, then DELETE              GC: parked > grace: DELETE, then unlink
 ```
 
 - **Idle means stop renewing, never delete.** There is no idle DELETE. Every tick (`T3BOAT_REAP_INTERVAL_SECONDS`)
@@ -111,11 +111,13 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   (boat keeps it for 14+ days) and does not count toward boat's concurrency limit.
 - **Parked.** When boat reports the sandbox `archiving` or `archived` (the API's name for stopped; the CLI shows
   `stopped`), the record turns `phase: "parked"` with a fresh `parkedAt`: when the park was first observed.
-  `parkedAt` belongs to the current park only. The reaper and the GC share one rule for it, in every phase
-  (`destroying` included): a new park starts (`parkedAt` = now, or boat's `stoppedAt` if later) whenever boat
-  reports the sandbox stopped and the previous observation was not of this same park: live, another state,
-  nothing recorded yet, `archiving` after `archived` (a new stop), or a `stoppedAt` later than `parkedAt` (a
-  resume + repark nobody saw). Whenever boat reports the sandbox live, `parkedAt` is cleared. A waiting thread that reaches the lifetime
+  `parkedAt` belongs to the current park only, and a park is identified by boat's exact `stoppedAt`, pinned on
+  the record (`parkStoppedAt`) when boat first reports it `archived`. The reaper and the GC share one rule, in
+  every phase (`destroying` included): a new park starts (`parkedAt` = now, pin replaced) whenever boat reports
+  the sandbox stopped and the previous observation was not of this same park: live, another state, nothing
+  recorded yet, `archiving` after `archived` (a new stop), or an `archived` answer whose `stoppedAt` differs from
+  the pin (earlier or later: a resume + repark nobody saw). Live clears `parkedAt` and the pin, and voids a
+  pending `destroying` decision (explicit or automatic): the record goes back to `ready` (or `failed`). A waiting thread that reaches the lifetime
   ceiling is parked too, never deleted. A sandbox boat no longer knows (404) is unlinked and its record cleared,
   without a DELETE.
 - **GC (the only automatic delete).** A slow pass, at most once per `T3BOAT_GC_INTERVAL_MINUTES` (default 15)
@@ -124,12 +126,16 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   (same host) or it has not been refreshed for 6 hours; the holder refreshes it before every sandbox. It decides
   from boat's state and the record's age only (no thread scan), and **only ever DELETEs a sandbox boat reports
   `archived` at that moment**:
-  - `parked` for longer than `T3BOAT_PARKED_GC_HOURS` (default 24), measured from the current park (the later of
-    the record's `parkedAt` and boat's `stoppedAt`): DELETE. An automatic delete needs both: boat's `stoppedAt`
-    is the only evidence that no unobserved resume + repark happened since `parkedAt`. If boat omits it, the
-    GC keeps the sandbox and logs why (an explicit destroy still deletes it).
-    `stoppedAt` counts only as a strict ISO 8601 date-time string (e.g. `2026-12-06T10:00:00Z`) no more than
-    a minute in the future; numbers, arrays, objects, empty or other date strings are no evidence.
+  - `parked` for longer than `T3BOAT_PARKED_GC_HOURS` (default 24): DELETE only when boat's `stoppedAt` on
+    **both** GC reads equals the pinned one, at least the grace has passed since `parkedAt` (this manager's first
+    sight of the park) **and** since `stoppedAt`. A pass that has to record anything (a new park, a pin) never
+    deletes; every such write is a compare-and-swap on the record version it read. So a park first seen late
+    (e.g. a 48 h-old one) is pinned on one pass and deleted a full grace later. If boat omits `stoppedAt` or it is
+    not evidence, the GC keeps the sandbox and logs why (an explicit destroy still deletes it).
+    `stoppedAt` is evidence only as a strict ISO 8601 date-time string naming a real instant (e.g.
+    `2026-12-06T10:00:00Z`; no rollover dates such as Feb 30, no `24:00`, offsets within ±23:59), after the
+    epoch, no earlier than the record's `createdAt` (less a minute) and no more than a minute in the future;
+    numbers, arrays, objects, empty or other strings are no evidence.
   - `destroying` records carry the origin of the decision (`destroyOrigin`). `explicit` (your destroy whose DELETE
     or unlink failed): retried once boat reports it archived, with no grace. `automatic` (a GC decision whose
     DELETE failed, a failed create whose DELETE failed, and every record migrated from an older version): held
@@ -238,7 +244,9 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
 - **Crash-safe**: state survives restarts (see *State* below); a restarted server keeps renewing, parking and
   GC'ing. A record left mid-setup by a crashed server is never renewed, so it parks at its TTL and the GC deletes it. Sandboxes carry the
   boat label `t3boat=1`; `boat_sandbox_list` reports labelled sandboxes it doesn't track.
-- Order is unlink → delete, so T3's remote-delegation follower stops instead of retrying a dead peer.
+- Order: an explicit destroy unlinks first, then (after a fresh protection read) deletes, so T3's remote-delegation
+  follower stops instead of retrying a dead peer. The GC deletes first and unlinks after, so nothing is awaited
+  between its last boat read and the DELETE; a failed unlink is retried on the next pass (boat's 404).
 
 ## State
 

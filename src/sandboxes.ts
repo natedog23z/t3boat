@@ -2,7 +2,7 @@
 // create → install → serve → host → pair → link → ready, then:
 //   ready ──(busy / waiting on the user / unknown: TTL renewed)──> ready
 //   ready ──(idle: TTL not renewed, boat's auto-stop parks it)──> parked (stopped, disk kept, no compute)
-//   parked ──(GC, after T3BOAT_PARKED_GC_HOURS)──> unlink + boat DELETE
+//   parked ──(GC, after T3BOAT_PARKED_GC_HOURS)──> boat DELETE, then unlink (explicit destroy: unlink, then DELETE)
 // Nothing deletes a sandbox because it looks idle: idleness only stops the renewals. Deletes happen in
 // the single-owner GC pass (parked long enough, or a delete already decided) and on explicit destroy.
 // State is persisted (one file per sandbox, see state.ts) so a restarted MCP server still manages what it
@@ -102,6 +102,8 @@ export interface ManagedSandbox {
    * observation); cleared when boat reports it live. See `parkObservation`.
    */
   parkedAt?: string;
+  /** boat's `stoppedAt` (ms) pinned as the identity of the current park (see `parkObservation`). */
+  parkStoppedAt?: number;
   /** Class of boat's last well-formed answer, so a new park is told apart from the same park seen again. */
   lastBoatState?: BoatStateClass;
   /** Never deleted by the GC; an explicit destroy needs `force` (e.g. a sandbox holding baked snapshots). */
@@ -277,23 +279,35 @@ export function parseBoatSandbox(raw: unknown, expectedId: string): ParsedSandbo
   return { ok: true, id, state, labels, ...(stoppedAt !== undefined ? { stoppedAt } : {}), info: raw as BoatSandbox };
 }
 
-/** Strict ISO 8601 UTC-or-offset date-time, e.g. 2026-12-06T10:00:00Z or 2026-12-06T10:00:00.123+01:00. */
-const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-/** Clock skew tolerated between boat and this host for `stoppedAt` (a later time is clamped to now). */
+/** Strict ISO 8601 date-time with a UTC designator or offset, e.g. 2026-12-06T10:00:00Z, ...00.123+01:00. */
+const ISO_DATE_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+/** Clock skew tolerated between boat and this host for `stoppedAt`. */
 const STOPPED_AT_SKEW_MS = 60_000;
 
 /**
  * boat's `stoppedAt` as evidence of when the current park began: only a string that is a strict ISO 8601
- * date-time, parses, and is not in the future beyond STOPPED_AT_SKEW_MS (within it: clamped to now).
- * Anything else (numbers including 0, arrays, objects, "", "yesterday", far-future dates) is no evidence.
+ * date-time naming a real calendar instant (no rollover such as Feb 30, no 24:00, no out-of-range offset),
+ * after the epoch and not in the future beyond STOPPED_AT_SKEW_MS. Returned unclamped, so the same string
+ * always gives the same number. Anything else is no evidence.
  */
-function parseStoppedAt(v: unknown): number | undefined {
-  if (typeof v !== "string" || !ISO_DATE_TIME.test(v)) return undefined;
-  const t = Date.parse(v);
-  if (!Number.isFinite(t)) return undefined;
-  const now = Date.now();
-  if (t > now + STOPPED_AT_SKEW_MS) return undefined;
-  return Math.min(t, now);
+function parseStoppedAt(v: unknown, now = Date.now()): number | undefined {
+  if (typeof v !== "string") return undefined;
+  const m = ISO_DATE_TIME.exec(v);
+  if (!m) return undefined;
+  const [y, mo, d, h, mi, sec] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+  const ms = m[7] ? Number(m[7].slice(0, 3).padEnd(3, "0")) : 0;
+  const tzH = m[9] ? Number(m[9]) : 0;
+  const tzM = m[10] ? Number(m[10]) : 0;
+  if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59 || tzH > 23 || tzM > 59) {
+    return undefined;
+  }
+  const localUtc = Date.UTC(y, mo - 1, d, h, mi, sec, ms);
+  const check = new Date(localUtc);
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return undefined;
+  const t = localUtc - (m[8] === "-" ? -1 : 1) * (tzH * 60 + tzM) * 60_000;
+  if (!Number.isFinite(t) || t <= 0 || t > now + STOPPED_AT_SKEW_MS) return undefined;
+  return t;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -314,45 +328,62 @@ function boatStateClass(state: string): BoatStateClass {
   return LIVE_STATES.has(state) ? "live" : state === "archiving" || state === "archived" ? state : "other";
 }
 
+/** boat's `stoppedAt` as evidence for `rec`: only one from no earlier than the record's creation (less skew). */
+function parkEvidence(rec: Pick<ManagedSandbox, "createdAt">, view: { stoppedAt?: number }): number | undefined {
+  const created = Date.parse(rec.createdAt);
+  if (view.stoppedAt === undefined || !Number.isFinite(created)) return undefined;
+  return view.stoppedAt >= created - STOPPED_AT_SKEW_MS ? view.stoppedAt : undefined;
+}
+
 /**
  * Park bookkeeping for one well-formed observation, shared by the reaper and the GC: the record patch that
- * keeps `parkedAt` on the current park. A new park begins whenever boat reports the sandbox
- * stopped and the previous observation was not of this same park: no parkedAt yet, the last observation was
- * live, another state or unknown (records written before this was tracked), a new stop started
- * (`archiving` after `archived`), or boat's `stoppedAt` is later than parkedAt (a resume + repark nobody
- * observed). parkedAt is then the later of now and boat's `stoppedAt`: never earlier than the first
- * observation of the park, so a park first seen late still gets its full grace.
- * Any phase, "destroying" included. Live clears parkedAt. Only fields that change are in the patch.
+ * keeps `parkedAt` and `parkStoppedAt` on the current park. A park is identified by boat's exact `stoppedAt`,
+ * pinned in `parkStoppedAt`. A new park (parkedAt = now) begins when boat reports the sandbox stopped and:
+ * no parkedAt yet; the last observation was not of a park (live, another state, or nothing recorded); a new
+ * stop started (`archiving` after `archived`); or, archived, boat's `stoppedAt` differs from the pinned one
+ * (earlier or later: a resume + repark nobody observed, or a different answer). `archived` pins boat's
+ * `stoppedAt` (if it is evidence, see `parkEvidence`); live and `archiving` clear the pin; live clears
+ * parkedAt. Any phase, "destroying" included. Only fields that change are in the patch.
  */
 function parkObservation(rec: ManagedSandbox, view: { state: string; stoppedAt?: number }, now: number): Partial<ManagedSandbox> {
   const cls = boatStateClass(view.state);
   const prior = rec.lastBoatState;
   const patch: Partial<ManagedSandbox> = {};
   if (cls !== prior) patch.lastBoatState = cls;
-  if (cls === "archiving" || cls === "archived") {
-    const parkedAt = Date.parse(rec.parkedAt ?? "");
-    const newPark =
-      !Number.isFinite(parkedAt) ||
-      (view.stoppedAt !== undefined && view.stoppedAt > parkedAt) ||
-      (prior !== "archiving" && prior !== "archived") ||
-      (prior === "archived" && cls === "archiving");
-    if (newPark) patch.parkedAt = new Date(Math.max(now, view.stoppedAt ?? 0)).toISOString();
-  } else if (cls === "live" && rec.parkedAt !== undefined) {
-    patch.parkedAt = undefined;
+  const wasParked = prior === "archiving" || prior === "archived";
+  const parkedAtKnown = Number.isFinite(Date.parse(rec.parkedAt ?? ""));
+  if (cls === "archiving") {
+    if (!parkedAtKnown || !wasParked || prior === "archived") patch.parkedAt = new Date(now).toISOString();
+    if (rec.parkStoppedAt !== undefined) patch.parkStoppedAt = undefined;
+  } else if (cls === "archived") {
+    const ev = parkEvidence(rec, view);
+    if (!parkedAtKnown || !wasParked || (ev !== undefined && ev !== rec.parkStoppedAt)) {
+      patch.parkedAt = new Date(now).toISOString();
+      if (ev !== rec.parkStoppedAt) patch.parkStoppedAt = ev;
+    }
+  } else if (cls === "live") {
+    if (rec.parkedAt !== undefined) patch.parkedAt = undefined;
+    if (rec.parkStoppedAt !== undefined) patch.parkStoppedAt = undefined;
   }
   return patch;
 }
 
 /**
- * How long the current park has lasted, or undefined without evidence that the age belongs to it. Needs
- * both the record's parkedAt (set fresh at each observed park, see `parkObservation`) and boat's `stoppedAt`
- * (boat's own time of the last stop, which also catches a resume + repark nobody observed); counts from the
- * later of the two.
+ * How long the current park has lasted, or undefined without evidence that the age belongs to it: boat's
+ * `stoppedAt` must be evidence and exactly the pinned `parkStoppedAt` (the same park), and parkedAt known.
+ * The age is the shorter of the time since parkedAt (our first observation of this park) and since stoppedAt.
  */
-export function currentParkAge(rec: Pick<ManagedSandbox, "parkedAt">, view: { stoppedAt?: number }, now: number): number | undefined {
+export function currentParkAge(
+  rec: Pick<ManagedSandbox, "parkedAt" | "parkStoppedAt" | "createdAt">,
+  view: { stoppedAt?: number },
+  now: number,
+): number | undefined {
   const parkedAt = Date.parse(rec.parkedAt ?? "");
-  if (!Number.isFinite(parkedAt) || view.stoppedAt === undefined) return undefined;
-  return now - Math.max(parkedAt, view.stoppedAt);
+  const ev = parkEvidence(rec, view);
+  if (!Number.isFinite(parkedAt) || ev === undefined || rec.parkStoppedAt === undefined || ev !== rec.parkStoppedAt) {
+    return undefined;
+  }
+  return Math.min(now - parkedAt, now - ev);
 }
 
 /** Whether `s` is protected by its record marker or boat's label in a well-formed answer. */
@@ -380,7 +411,7 @@ export interface DeleteMode {
  * least the grace old. Returns why not, or undefined when the delete may go ahead.
  */
 export function mayDelete(
-  rec: Pick<ManagedSandbox, "protected" | "parkedAt">,
+  rec: Pick<ManagedSandbox, "protected" | "parkedAt" | "parkStoppedAt" | "createdAt">,
   view: BoatView,
   now: number,
   mode: DeleteMode,
@@ -390,7 +421,7 @@ export function mayDelete(
   if (!(mode.origin === "explicit" && mode.force) && isProtected(rec, view)) return "it is protected";
   if (mode.origin === "automatic") {
     const age = currentParkAge(rec, view, now);
-    if (age === undefined) return "no evidence of when the current park began (boat sent no stoppedAt)";
+    if (age === undefined) return "no evidence that this is the same park as pinned (boat's stoppedAt missing, invalid or changed)";
     if (age < mode.graceMs) return `parked ${(age / 3_600_000).toFixed(1)} h, under the grace`;
   }
   return undefined;
@@ -1201,7 +1232,11 @@ export class SandboxManager {
         return view;
       }
       // A malformed answer changes nothing here (no park, no unpark); a ready sandbox still gets its renewal.
-      if (view.kind === "ok") {
+      if (view.kind === "ok" && LIVE_STATES.has(view.state) && s.phase === "destroying") {
+        // A decided delete (explicit or automatic) of a VM boat reports live is void: back to normal management,
+        // so a later park is never deleted on the strength of this old decision.
+        this.backToNormal(s, s.version, view.state, say);
+      } else if (view.kind === "ok") {
         const patch = parkObservation(s, view, Date.now());
         const parked = PARKED_STATES.has(view.state);
         const fresh = parked && s.phase !== "parked" && s.phase !== "destroying";
@@ -1308,7 +1343,7 @@ export class SandboxManager {
    * The slow, single-owner GC pass. Holds the state dir's "gc" lock (no wait: another manager running it
    * means this one skips) and runs at most once per gcIntervalMinutes across all managers. Decides from
    * boat's state and the record's age only (no thread scan):
-   *  - "destroying" (a delete already decided): retry unlink + DELETE (a protected record only if forced);
+   *  - "destroying" (a delete already decided): retry DELETE, then unlink (a protected record only if forced);
    *  - "parked" for longer than parkedGcHours and boat still reports it archived: DELETE, unless protected
    *    (record marker or boat label). A parked sandbox boat reports live again goes back to "ready".
    * Returns how many sandboxes it deleted (undefined when it did not run).
@@ -1392,13 +1427,10 @@ export class SandboxManager {
       if (Number.isFinite(parkedAt) && Date.now() - parkedAt < mode.graceMs) return false;
     }
     const view = await this.boatView(s.sandboxId);
-    if (!(await this.gcObserve(s, seen, view, say, explicit))) return false;
-    if (s.version !== seen.version) Object.assign(seen, s); // an explicit decision's new park was recorded
-    // Same park as before; at most the archiving → archived step to record.
-    const obs = view.kind === "ok" ? parkObservation(seen, view, Date.now()) : {};
+    // Anything to record (a new park, a pin) ends this pass for this record: no delete on a changed record.
+    if (!(await this.gcObserve(s, seen, view, say))) return false;
     const why = mayDelete(seen, view, Date.now(), mode);
     if (why !== undefined) {
-      if (Object.keys(obs).length) this.tryUpdate(s, obs);
       if (why === "it is protected" || why.startsWith("no evidence")) say(`not deleting ${s.name}: ${why}`);
       return false;
     }
@@ -1409,7 +1441,6 @@ export class SandboxManager {
         cur && cur.version === seen.version
           ? {
               ...cur,
-              ...obs,
               phase: "destroying",
               destroyOrigin: mode.origin,
               gcDeleteAt: new Date().toISOString(),
@@ -1425,7 +1456,7 @@ export class SandboxManager {
     const decided: ManagedSandbox = { ...s };
     // Last look, immediately before the DELETE (no other await in between): the same predicate again.
     const last = await this.boatView(s.sandboxId);
-    if (!(await this.gcObserve(s, decided, last, say, explicit))) return false;
+    if (!(await this.gcObserve(s, decided, last, say))) return false;
     const now = Date.now();
     const whyNot = mayDelete(decided, last, now, mode);
     if (whyNot !== undefined) {
@@ -1455,17 +1486,11 @@ export class SandboxManager {
 
   /**
    * The GC's handling of one boat read against the record as it was (`rec`): a 404 clears it, a live
-   * sandbox goes back to normal, a malformed answer changes nothing, and a new park is recorded; for an
-   * automatic decision it restarts the grace (the decision waits for a later pass), an explicit one needs no
-   * grace. Returns whether the GC may go on deciding.
+   * sandbox goes back to normal, a malformed answer changes nothing, and park bookkeeping (a new park, a
+   * pin) is written. Every write is a compare-and-swap on `rec.version`. Returns whether the GC may go on
+   * deciding: only when nothing at all had to change.
    */
-  private async gcObserve(
-    s: ManagedSandbox,
-    rec: ManagedSandbox,
-    view: BoatView,
-    say: (m: string) => void,
-    explicit: boolean,
-  ): Promise<boolean> {
+  private async gcObserve(s: ManagedSandbox, rec: ManagedSandbox, view: BoatView, say: (m: string) => void): Promise<boolean> {
     if (view.kind === "gone") {
       await this.dropGone(s, say);
       return false;
@@ -1476,13 +1501,22 @@ export class SandboxManager {
       return false;
     }
     const patch = parkObservation(rec, view, Date.now());
-    if ("parkedAt" in patch) {
-      this.tryUpdate(s, patch);
-      if (explicit) return true;
-      say(`${s.name} is in a new park (boat state ${view.state}); its grace starts over`);
-      return false;
+    if (Object.keys(patch).length === 0) return true;
+    this.casUpdate(s, rec.version, patch, say);
+    if ("parkedAt" in patch) say(`${s.name} is in a new park (boat state ${view.state}); its grace starts over`);
+    return false;
+  }
+
+  /** Writes `patch` only if the record is still at `version` (compare-and-swap). Never throws. */
+  private casUpdate(s: ManagedSandbox, version: number | undefined, patch: Partial<ManagedSandbox>, say: (m: string) => void) {
+    try {
+      const r = this.store.mutate(s.sandboxId, (cur) =>
+        cur && cur.version === version ? sanitizeRecord({ ...cur, ...patch } as ManagedSandbox) : undefined,
+      );
+      if (r.written) replaceContents(s, r.record!);
+    } catch (e) {
+      say(`could not update ${s.name}: ${errorMessage(e)}`);
     }
-    return true;
   }
 
   /**
@@ -1491,11 +1525,12 @@ export class SandboxManager {
    * create (never renewed, so it parks and is collected later).
    */
   private backToNormal(s: ManagedSandbox, version: number | undefined, state: string, say: (m: string) => void) {
-    const back: Phase = s.phase === "destroying" && s.error ? "failed" : "ready";
+    let back: Phase = s.phase === "destroying" && s.error ? "failed" : "ready";
     try {
       const r = this.store.mutate(s.sandboxId, (cur) => {
         if (!cur || cur.version !== version) return undefined;
-        const { parkedAt: _p, forceDestroy: _f, gcDeleteAt: _g, destroyOrigin: _o, ...rest } = cur;
+        back = cur.phase === "destroying" && cur.error ? "failed" : cur.phase === "failed" ? "failed" : "ready";
+        const { parkedAt: _p, parkStoppedAt: _s, forceDestroy: _f, gcDeleteAt: _g, destroyOrigin: _o, ...rest } = cur;
         return { ...rest, phase: back, lastBoatState: "live" } as ManagedSandbox;
       });
       if (r.written) replaceContents(s, r.record!);
