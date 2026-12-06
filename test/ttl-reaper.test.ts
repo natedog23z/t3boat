@@ -304,7 +304,7 @@ describe("a thread waiting on the user is not idle", () => {
  * Writes T3's project registry (the table `REGISTRY_SCRIPT` reads) under `home`'s T3 data dir, as
  * T3 0.1.13 lays it out.
  */
-function writeRegistry(home: string, projects: { id: string; root: string; deleted?: boolean }[]) {
+function writeRegistry(home: string, projects: { id: string | null | Uint8Array; root: string; deleted?: boolean }[]) {
   const dir = join(home, ".t3", "userdata");
   mkdirSync(dir, { recursive: true });
   const db = new DatabaseSync(join(dir, "statev2.sqlite"));
@@ -313,7 +313,7 @@ function writeRegistry(home: string, projects: { id: string; root: string; delet
       "scripts_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT)",
   );
   const add = db.prepare("INSERT INTO projection_projects VALUES (?, ?, ?, '[]', 'now', 'now', ?)");
-  for (const p of projects) add.run(p.id, p.id, p.root, p.deleted ? "2026-01-01T00:00:00.000Z" : null);
+  for (const p of projects) add.run(p.id, String(p.id), p.root, p.deleted ? "2026-01-01T00:00:00.000Z" : null);
   db.close();
 }
 
@@ -1656,4 +1656,132 @@ describe("round 5: projects come from T3's registry, plus Git checkouts at any d
     const { boat, s } = await reapOn(registryOnlyHome("e2", false));
     assert.deepEqual(boat.deleted, [s.sandboxId]);
   });
+});
+
+describe("round 6: one project listed twice never lets dedup order decide", () => {
+  const old = () => ({ sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+  const idleRow = { threadId: "t1", status: "completed", settled: true, updatedAt: "u1" };
+  const waitingRow = { threadId: "t1", status: "waiting", settled: false, updatedAt: "u2", pendingRequestCount: 1 };
+  const out = (rows: unknown[]) => ({ exitCode: 0, stdout: JSON.stringify([...rows, { t3boatProjectsScanned: 2 }]), stderr: "" });
+
+  for (const [order, rows] of [
+    ["idle copy first", [idleRow, waitingRow]],
+    ["waiting copy first", [waitingRow, idleRow]],
+  ] as const) {
+    it(`regular scan, ${order}: busy, no DELETE`, async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m, old());
+      boat.listResult[s.sandboxId] = out([...rows]);
+      await m.reap();
+      assert.deepEqual(boat.deleted, []);
+      const rec = records()[0]!;
+      assert.ok(Date.now() - Date.parse(rec.lastBusyAt!) < 5000);
+      assert.deepEqual(rec.threads!.map((t) => t.status), ["waiting"]); // the busiest copy is kept
+    });
+  }
+
+  it("a disagreeing pair in the final scan's first listing: no DELETE", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, old());
+    boat.threads[s.sandboxId] = [idleRow];
+    const l = JSON.stringify([idleRow, waitingRow, { t3boatProjectsScanned: 2 }]);
+    boat.finalScanResult[s.sandboxId] = { exitCode: 0, stdout: `${FINAL_SCAN.first}${l}\n${FINAL_SCAN.second}${l}\n`, stderr: "" };
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.phase, "ready");
+  });
+
+  it("a disagreeing pair only in the final scan's second listing: no DELETE", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, old());
+    boat.threads[s.sandboxId] = [idleRow];
+    const l1 = JSON.stringify([idleRow, { t3boatProjectsScanned: 2 }]);
+    const l2 = JSON.stringify([idleRow, waitingRow, { t3boatProjectsScanned: 2 }]);
+    boat.finalScanResult[s.sandboxId] = { exitCode: 0, stdout: `${FINAL_SCAN.first}${l1}\n${FINAL_SCAN.second}${l2}\n`, stderr: "" };
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.phase, "ready");
+  });
+
+  /** One checkout, registered as proj-1: listed by path it shows `byPath`, by id `byId`. */
+  function twiceHome(name: string, byPath: object, byId: object) {
+    const home = join(state.dir, name);
+    mkdirSync(join(home, "repo", ".git"), { recursive: true });
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    writeRegistry(home, [{ id: "proj-1", root: join(home, "repo") }]);
+    writeFileSync(
+      join(home, ".local", "bin", "t3"),
+      [
+        "#!/usr/bin/env bash",
+        '[ "$2" = list ] || exit 1',
+        'case "$5" in',
+        `  proj-1) echo '${JSON.stringify([byId])}' ;;`,
+        `  */repo) echo '${JSON.stringify([byPath])}' ;;`,
+        `  *) echo "No T3 Code project matches '$5'." >&2; exit 1 ;;`,
+        "esac",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    return home;
+  }
+  const list = (home: string, cmd = threadListCommand()) =>
+    execFileSync("bash", ["-c", cmd], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" });
+
+  it("the shell merge keeps both disagreeing copies, and collapses identical ones", { skip: !hasJq() && "jq missing" }, () => {
+    let rows = JSON.parse(list(twiceHome("m1", idleRow, waitingRow)));
+    assert.deepEqual(rows.filter((r: any) => r.threadId === "t1").map((r: any) => r.status).sort(), ["completed", "waiting"]);
+    rows = JSON.parse(list(twiceHome("m2", idleRow, idleRow)));
+    assert.equal(rows.filter((r: any) => r.threadId === "t1").length, 1);
+  });
+
+  for (const [name, byPath, byId] of [
+    ["path idle, id waiting", idleRow, waitingRow],
+    ["path waiting, id idle", waitingRow, idleRow],
+  ] as const) {
+    it(`end to end through the real command (${name}): no DELETE`, { skip: !hasJq() && "jq missing" }, async () => {
+      const home = twiceHome(`e-${name.replace(/\W/g, "")}`, byPath, byId);
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      await ready(m, old());
+      const exec = boat.exec.bind(boat);
+      boat.exec = async (id, command, timeout) => {
+        if (!command.includes("thread list")) return exec(id, command, timeout);
+        return { exitCode: 0, stdout: list(home, command), stderr: "" };
+      };
+      await m.reap();
+      assert.deepEqual(boat.deleted, []);
+    });
+  }
+
+  it("control: the same project twice with identical rows is idle and reaped", { skip: !hasJq() && "jq missing" }, async () => {
+    const home = twiceHome("e-same", idleRow, idleRow);
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, old());
+    const exec = boat.exec.bind(boat);
+    boat.exec = async (id, command, timeout) => {
+      if (!command.includes("thread list")) return exec(id, command, timeout);
+      return { exitCode: 0, stdout: list(home, command), stderr: "" };
+    };
+    await m.reap();
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
+  });
+
+  for (const [what, id] of [
+    ["NULL", null],
+    ["empty", ""],
+    ["non-string (blob)", new Uint8Array([112, 49])],
+  ] as const) {
+    it(`a ${what} project id in the registry makes the scan incomplete`, { skip: !hasJq() && "jq missing" }, () => {
+      const home = join(state.dir, `bad-${what.replace(/\W/g, "")}`);
+      mkdirSync(join(home, ".local", "bin"), { recursive: true });
+      writeRegistry(home, [{ id: "proj-1", root: "/x" }, { id, root: "/y" }]);
+      writeFileSync(join(home, ".local", "bin", "t3"), `#!/usr/bin/env bash\necho '[]'\n`, { mode: 0o755 });
+      const rows = JSON.parse(list(home));
+      assert.ok(rows.some((r: any) => r.t3boatListError === true), JSON.stringify(rows));
+    });
+  }
 });

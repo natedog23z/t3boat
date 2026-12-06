@@ -165,7 +165,8 @@ export const T3_REGISTRY_DB = "$HOME/.t3/userdata/statev2.sqlite";
 /**
  * Prints the id of every live (not deleted) project in T3's registry, NUL-terminated, reading T3's own
  * database read-only with Node's built-in `node:sqlite` (the VM has Node >= 22.16, see `installScript`).
- * Exits non-zero if the database can't be opened or queried, or an id looks wrong.
+ * Exits non-zero if the database can't be opened or queried, or an id is not a plain non-empty string
+ * (NULL, empty, numeric or odd ids are never skipped silently: the scan is then incomplete).
  */
 export const REGISTRY_SCRIPT = [
   'const { DatabaseSync } = require("node:sqlite");',
@@ -173,8 +174,8 @@ export const REGISTRY_SCRIPT = [
   'const rows = db.prepare("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL").all();',
   "let out = '';",
   "for (const r of rows) {",
-  "  const id = String(r.project_id);",
-  "  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)) process.exit(3);",
+  "  const id = r.project_id;",
+  "  if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)) process.exit(3);",
   "  out += id + '\\0';",
   "}",
   "process.stdout.write(out);",
@@ -196,10 +197,19 @@ export const REGISTRY_SCRIPT = [
  * - Any other listing failure, a failing `find` and an unreadable registry add a
  *   `{"t3boatListError": true}` row.
  * - The last row is `{"t3boatProjectsScanned": n}`; without it the output is incomplete.
- * The command exits non-zero if a temp file can't be made or jq fails. Rows are merged and deduplicated
- * by threadId (a project reached both by id and by path is listed twice); marker rows (no threadId) are
- * kept as they are. Rows are full `t3 thread list` rows.
+ * The command exits non-zero if a temp file can't be made or jq fails. Rows are merged (`MERGE_ROWS_JQ`):
+ * a project reached both by id and by path is listed twice, so identical rows are deduplicated, but rows
+ * for one threadId that differ in any field are all kept (the reader treats that as a conflict, i.e.
+ * busy). Marker rows (no threadId) are kept as they are. Rows are full `t3 thread list` rows.
  */
+/**
+ * Merges the per-project listings: identical rows (same project listed twice) collapse to one; rows for
+ * the same threadId that disagree in any field are ALL kept, never chosen by order. The reader
+ * (`readListing`) treats a threadId seen twice as a conflict, which counts as busy.
+ */
+export const MERGE_ROWS_JQ =
+  "add | (map(select(.threadId != null)) | group_by(.threadId) | map(unique) | add // []) + map(select(.threadId == null))";
+
 export function threadListCommand(knownDirs: string[] = []): string {
   const known = knownDirs.filter((d) => d && !d.includes("\0")).map(sh).join(" ");
   return [
@@ -220,7 +230,7 @@ export function threadListCommand(knownDirs: string[] = []): string {
     `elif grep -q "No T3 Code project matches" "$t3b_tmp/$t3b_j.err" 2>/dev/null; then :;`,
     `else echo '[{"${THREAD_LIST_ERROR}":true}]'; fi; t3b_j=$((t3b_j+1)); done;`,
     `echo "[{\\"${PROJECTS_SCANNED}\\":$t3b_n}]"; }`,
-    `| jq -s 'add | (map(select(.threadId != null)) | unique_by(.threadId)) + map(select(.threadId == null))';`,
+    `| jq -s ${sh(MERGE_ROWS_JQ)};`,
     `t3b_rc=$?; rm -rf "$t3b_tmp"; exit $t3b_rc`,
   ].join(" ");
 }

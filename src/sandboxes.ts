@@ -251,6 +251,8 @@ const repoDirName = (repo: string) =>
 /** One parsed `t3 thread list` result (see `threadListCommand`). */
 interface Listing {
   known: boolean;
+  /** The same threadId came back with different rows (one project listed twice disagreed): busy. */
+  conflict: boolean;
   rows: Record<string, unknown>[];
   threads: ThreadInfo[];
   /** Completed, unsettled threads that may have ended with a plain-text question. */
@@ -264,8 +266,10 @@ interface Listing {
 function readListing(s: ManagedSandbox, parsed: unknown): Listing {
   if (!Array.isArray(parsed)) throw new Error("thread list did not return a JSON array");
   let known = true;
+  let conflict = false;
   let projects: number | undefined;
   const rows: Record<string, unknown>[] = [];
+  const seen = new Map<string, Record<string, unknown>>();
   for (const t of parsed as any[]) {
     if (t && typeof t === "object" && typeof t[PROJECTS_SCANNED] === "number" && t.threadId === undefined) {
       projects = t[PROJECTS_SCANNED];
@@ -275,6 +279,16 @@ function readListing(s: ManagedSandbox, parsed: unknown): Listing {
       known = false;
       continue;
     }
+    // Never let order pick between two rows for one thread: any second row for a threadId (the merge
+    // only keeps rows that differ) is a conflict, and the busiest row is the one kept.
+    const prev = seen.get(t.threadId);
+    if (prev) {
+      conflict = true;
+      if (activityRank(t) > activityRank(prev)) rows[rows.indexOf(prev)] = t;
+      seen.set(t.threadId, activityRank(t) > activityRank(prev) ? t : prev);
+      continue;
+    }
+    seen.set(t.threadId, t);
     rows.push(t);
   }
   // Missing count: truncated output. Zero projects where there must be one: discovery did not work.
@@ -287,7 +301,12 @@ function readListing(s: ManagedSandbox, parsed: unknown): Listing {
     ...(isAwaitingInput(t) ? { awaitingInput: true } : {}),
   }));
   const candidates = rows.filter((t) => !isBusyThread(t) && !isAwaitingInput(t) && mayEndWithQuestion(t));
-  return { known, rows, threads, candidates };
+  return { known, conflict, rows, threads, candidates };
+}
+
+/** 2 = busy, 1 = waits on the user, 0 = neither. */
+function activityRank(t: Record<string, unknown>): number {
+  return isBusyThread(t) ? 2 : isAwaitingInput(t) ? 1 : 0;
 }
 
 /**
@@ -332,7 +351,7 @@ function checkAttention(listing: Listing, lines: string[] | undefined): Activity
     }
     if (candidates.some((c) => !checked.has(String(c.threadId)))) known = false;
   }
-  const busy = changed || threads.some((t) => isBusyThread(t) || t.awaitingInput === true);
+  const busy = listing.conflict || changed || threads.some((t) => isBusyThread(t) || t.awaitingInput === true);
   return { busy, known, threads };
 }
 

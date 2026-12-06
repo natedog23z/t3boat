@@ -105,9 +105,11 @@ npx @tanstack/intent@latest install
     `find -print0` (paths with spaces stay whole).
 
   All projects are listed at the same time (one background listing each, then `wait`) and each listing is a
-  full set of rows. If any part of the scan fails or is incomplete, the sandbox is treated as busy: never
+  full set of rows. A project reached twice (by registry id and by path) is listed twice: identical rows
+  collapse to one, but if two rows for the same thread differ in any field, both are kept and the scan
+  counts as busy (the busiest row is recorded). Listing order never picks between them. If any part of the scan fails or is incomplete, the sandbox is treated as busy: never
   deleted on that tick, and its TTL is extended. That covers: the registry can't be read (no database, not a
-  database, unexpected schema, an id that isn't a plain id); the exec fails or times out; output doesn't parse
+  database, unexpected schema, a project id that is NULL, empty, not a string or not a plain id); the exec fails or times out; output doesn't parse
   or lacks the final project count; `find` fails; a
   project's `t3 thread list` fails for a reason other than "not a T3 project"; no project is found on a sandbox
   that has a checkout or ever had threads; a question check fails, returns no row for a thread, or finds the
