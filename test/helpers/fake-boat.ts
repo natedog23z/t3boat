@@ -71,7 +71,8 @@ export class FakeBoat implements BoatApi {
   async getSandbox(id: string): Promise<BoatSandbox> {
     this.record("getSandbox", id);
     if (this.gone.has(id)) throw Object.assign(new Error(`boat 404 not_found: ${id}`), { status: 404 });
-    return { id, state: "ready", ...this.info[id] };
+    // Like boat: a sandbox always carries a labels object (empty when none were set).
+    return { id, state: "ready", labels: {}, ...this.info[id] };
   }
 
   async waitUntilReady(id: string): Promise<BoatSandbox> {

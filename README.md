@@ -121,9 +121,17 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   from boat's state and the record's age only (no thread scan), and **only ever DELETEs a sandbox boat reports
   `archived` at that moment**:
   - `parked` for longer than `T3BOAT_PARKED_GC_HOURS` (default 24), measured from the current park (the later of
-    the record's `parkedAt` and boat's `stoppedAt`): unlink + DELETE.
-  - `destroying` (a delete already decided: an explicit destroy whose DELETE or unlink failed, a failed create
-    whose DELETE failed, or a record from an older version): retry unlink + DELETE, again only while archived.
+    the record's `parkedAt` and boat's `stoppedAt`): DELETE.
+  - `destroying` records carry the origin of the decision (`destroyOrigin`). `explicit` (your destroy whose DELETE
+    or unlink failed): retried once boat reports it archived, with no grace. `automatic` (a GC decision whose
+    DELETE failed, a failed create whose DELETE failed, and every record migrated from an older version): held
+    to the same rule as `parked`, archived now **and** parked for the full grace of the current park. Only an
+    explicit destroy ever skips the grace.
+  - Order: decide (one boat read), commit (compare-and-swap below), read boat again immediately before the
+    DELETE and require the same verdict (still `archived`, still past the grace for an automatic decision),
+    then DELETE, then unlink. A failed unlink keeps the record `destroying`; the next pass sees boat's 404,
+    unlinks and clears it. A resume that lands in the single request gap between that last read and the DELETE
+    cannot be excluded: boat's DELETE has no state precondition.
   - Boat reports it live (`ready`/`idle`/`running`, e.g. resumed by hand): never deleted. Its park and any destroy
     intent are cleared and it goes back to normal management (`ready`, or `failed` for a failed create, which is
     never renewed, so it parks and is GC'd later). A 404 clears the record. `archiving`, `error`, any other state,
@@ -133,8 +141,9 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
     resume + repark seen meanwhile voids the decision.
   - **Protected** sandboxes are never deleted by the GC: `protected: true` on the record, or the boat label
     `t3boatProtected=1` (set at create with `protected`; slice 4 sets it on snapshot-bake sandboxes, because a
-    DELETE also removes the sandbox's snapshots). Fail closed: if the label can't be read, the sandbox counts as
-    protected. An explicit destroy of one, or of one whose protection can't be verified, needs `force`
+    DELETE also removes the sandbox's snapshots). Fail closed: the label is trusted only from a well-formed boat
+    answer (a sandbox object with the requested id, a `state` string and a `labels` object); an error, an empty
+    body, another id or malformed labels count as protected, and as an unknown state (no park, no delete). An explicit destroy of one, or of one whose protection can't be verified, needs `force`
     (`boat_sandbox_destroy` `force: true`, `t3boat destroy <id> --force`).
 - **Explicit destroy** unlinks and DELETEs in the foreground at once, running or parked. If that fails, the
   record stays `destroying`; the GC retries only once boat reports the sandbox archived (or you destroy again).

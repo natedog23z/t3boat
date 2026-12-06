@@ -599,14 +599,20 @@ describe("migration of records from the claim-based reaper", () => {
     assert.equal(records()[0]!.phase, "ready");
   });
 
-  it("a legacy 'destroying' record boat reports archived: the GC finishes the decided delete", async () => {
+  it("a legacy 'destroying' record counts as automatic: deleted only archived AND parked for the grace", async () => {
     writeRecord(base("sbx_e", "destroying"));
     const boat = new FakeBoat();
-    boat.info.sbx_e = { state: "archived" };
+    boat.info.sbx_e = { state: "archived", stoppedAt: iso(Date.now() - MIN) }; // QA repro: stopped 1 min ago
     const m = manager(boat);
+    assert.equal(records()[0]!.destroyOrigin, "automatic");
     await m.reap();
     assert.deepEqual(boat.deleted, []); // the tick itself never deletes
-    await m.gc();
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.phase, "destroying");
+    boat.info.sbx_e = { state: "archived", stoppedAt: iso(Date.now() - 25 * HOUR) };
+    m.update(m.find("sbx_e")!, { parkedAt: undefined });
+    await m.gc(() => {}, { force: true });
     assert.deepEqual(boat.deleted, ["sbx_e"]);
     assert.deepEqual(records(), []);
   });
@@ -936,8 +942,8 @@ describe("QA round 1 on ee71fdc: the GC fails closed", () => {
         return get(id);
       };
       await m.gc(() => {}, { force: true });
-      assert.equal(stamps.length, 2);
-      assert.ok(stamps[1]! - stamps[0]! >= HOUR, String(stamps));
+      assert.equal(stamps.length, 4); // two boat reads per sandbox (decision, then right before the DELETE)
+      assert.ok(stamps[2]! - stamps[0]! >= HOUR, String(stamps));
     });
 
     it("two passes acting on the same record version: only the first commits; no second DELETE", async () => {
@@ -967,6 +973,204 @@ describe("QA round 1 on ee71fdc: the GC fails closed", () => {
       release();
       assert.equal(await p1, 0); // its compare-and-swap fails: the record is gone/changed
       assert.equal(boat.calls.filter((c) => c.method === "deleteSandbox").length, 1);
+    });
+  });
+});
+
+describe("QA round 2 on e2f96f0", () => {
+  describe("1: only an explicit destroy skips the grace", () => {
+    it("a failed GC DELETE, then resume + repark: the retry waits for the new park's full grace", async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m);
+      boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - 30 * HOUR) };
+      await m.reap();
+      assert.equal(records()[0]!.phase, "parked");
+      const del = boat.deleteSandbox.bind(boat);
+      let fail = true;
+      boat.deleteSandbox = async (id) => {
+        if (fail) throw new Error("boat 500");
+        return del(id);
+      };
+      await m.gc(() => {}, { force: true }); // decided (automatic), DELETE failed
+      assert.equal(records()[0]!.phase, "destroying");
+      assert.equal(records()[0]!.destroyOrigin, "automatic");
+      fail = false;
+      // resumed and parked again between passes: boat's stoppedAt is one minute old
+      boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - MIN) };
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(boat.deleted, []);
+      assert.ok(Date.now() - Date.parse(records()[0]!.parkedAt!) < 2 * MIN);
+      // once the new park reaches the grace, it goes
+      m.update(m.find(s.sandboxId)!, { parkedAt: iso(Date.now() - 25 * HOUR) });
+      boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - 25 * HOUR) };
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(boat.deleted, [s.sandboxId]);
+    });
+
+    it("a failed create's automatic delete also waits for archived + grace", async () => {
+      const boat = new FakeBoat({ installExitCode: 1 });
+      const del = boat.deleteSandbox.bind(boat);
+      let fail = true;
+      boat.deleteSandbox = async (id) => {
+        if (fail) throw new Error("boat 503");
+        return del(id);
+      };
+      const m = manager(boat);
+      await assert.rejects(m.create({ name: "x" }));
+      fail = false;
+      const id = records()[0]!.sandboxId;
+      assert.equal(records()[0]!.destroyOrigin, "automatic");
+      boat.info[id] = { state: "archived", stoppedAt: iso(Date.now() - 10 * MIN) };
+      await m.reap(); // notes the park on the destroying record
+      assert.ok(records()[0]!.parkedAt);
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(boat.deleted, []);
+    });
+
+    it("an explicit destroy's retry needs archived only (no grace)", async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m);
+      const del = boat.deleteSandbox.bind(boat);
+      let fail = true;
+      boat.deleteSandbox = async (id) => {
+        if (fail) throw new Error("boat 500");
+        return del(id);
+      };
+      await assert.rejects(m.destroy(s.sandboxId));
+      assert.equal(records()[0]!.destroyOrigin, "explicit");
+      fail = false;
+      boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - MIN) };
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(boat.deleted, [s.sandboxId]);
+    });
+  });
+
+  describe("2: boat is re-read right before the DELETE; unlink comes after it", () => {
+    async function oldParked(m: SandboxManager, boat: FakeBoat, t3?: FakeT3) {
+      const s = await ready(m);
+      boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - 30 * HOUR) };
+      await m.reap();
+      return s;
+    }
+
+    it("a VM that resumes after the decision (during the commit and its awaits) gets no DELETE", async () => {
+      const boat = new FakeBoat();
+      const t3 = new FakeT3();
+      const m = manager(boat, {}, t3);
+      const s = await oldParked(m, boat);
+      const get = boat.getSandbox.bind(boat);
+      let reads = 0;
+      boat.getSandbox = async (id) => {
+        const r = await get(id);
+        if (++reads === 1) boat.info[id] = { state: "running" }; // resumes right after the decision's read
+        return r;
+      };
+      await m.gc(() => {}, { force: true });
+      assert.equal(reads, 2);
+      assert.deepEqual(boat.deleted, []);
+      assert.deepEqual(t3.unlinks, []);
+      const rec = records()[0]!;
+      assert.equal(rec.phase, "ready");
+      assert.equal(rec.destroyOrigin, undefined);
+      assert.equal(rec.parkedAt, undefined);
+    });
+
+    it("order: GET, GET, DELETE, then unlink; a failed unlink keeps the record 'destroying'", async () => {
+      const boat = new FakeBoat();
+      const t3 = new FakeT3();
+      const order: string[] = [];
+      const m = manager(boat, {}, t3);
+      const s = await oldParked(m, boat);
+      const get = boat.getSandbox.bind(boat);
+      boat.getSandbox = async (id) => {
+        order.push("get");
+        return get(id);
+      };
+      const del = boat.deleteSandbox.bind(boat);
+      boat.deleteSandbox = async (id) => {
+        order.push("delete");
+        return del(id);
+      };
+      t3.unlink = async () => {
+        order.push("unlink");
+        throw new Error("t3 busy");
+      };
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(order, ["get", "get", "delete", "unlink"]);
+      assert.equal(records()[0]!.phase, "destroying");
+      // next pass: boat 404 -> unlink retried, record cleared, no second DELETE
+      boat.gone.add(s.sandboxId);
+      t3.unlink = async () => {
+        order.push("unlink");
+      };
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(records(), []);
+      assert.equal(order.filter((o) => o === "delete").length, 1);
+    });
+  });
+
+  describe("3: strict parsing of boat's answer", () => {
+    for (const [what, body] of [
+      ["an empty 200 ({})", {}],
+      ["another sandbox's id", { id: "sbx_other", state: "ready", labels: {} }],
+      ["no labels", { state: "ready" }],
+      ["non-object labels", { state: "ready", labels: "t3boatProtected=1" }],
+      ["array labels", { state: "ready", labels: [] }],
+      ["null", null],
+    ] as const) {
+      it(`${what} counts as protected: an unforced destroy is refused`, async () => {
+        const boat = new FakeBoat();
+        const m = manager(boat);
+        const s = await ready(m);
+        boat.getSandbox = async (id) => {
+          if (body === null) return null as any;
+          return ("id" in body ? { ...body } : { id, ...body }) as any;
+        };
+        await assert.rejects(m.destroy(s.sandboxId), /could not verify/);
+        assert.deepEqual(boat.deleted, []);
+      });
+    }
+
+    it("the real client turning an empty 200 into {} (127.0.0.1 mock) is refused, not deleted", async () => {
+      const { createServer } = await import("node:http");
+      const hits: string[] = [];
+      const server = createServer((req, res) => {
+        hits.push(`${req.method} ${req.url}`);
+        res.writeHead(200).end(""); // empty body for everything
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      try {
+        const { BoatClient } = await import("../src/boat.ts");
+        const port = (server.address() as import("node:net").AddressInfo).port;
+        const client = new BoatClient("test-key", `http://127.0.0.1:${port}/api/v1`);
+        const m = new SandboxManager(client, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: "0.0.0-test" } });
+        const store = new StateStore<ManagedSandbox>(state.dir);
+        store.mutate("sbx_p", () => ({
+          sandboxId: "sbx_p", name: "p", phase: "ready", createdAt: iso(Date.now()), access: "full-access",
+          idleMinutes: 10, ttlMinutes: 30, keepAlive: false, sawThread: false,
+        }) as ManagedSandbox);
+        await assert.rejects(m.destroy("sbx_p"), /could not verify/);
+        assert.ok(!hits.some((h) => h.startsWith("DELETE")), hits.join("\n"));
+      } finally {
+        server.close();
+      }
+    });
+
+    it("the GC's archived check is strict too: an archived body for another id, or without labels, deletes nothing", async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m);
+      boat.info[s.sandboxId] = { state: "archived", stoppedAt: iso(Date.now() - 30 * HOUR) };
+      await m.reap();
+      boat.getSandbox = async () => ({ id: "sbx_other", state: "archived", labels: {} }) as any;
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(boat.deleted, []);
+      boat.getSandbox = async (id) => ({ id, state: "archived", stoppedAt: iso(Date.now() - 30 * HOUR) }) as any; // no labels
+      await m.gc(() => {}, { force: true });
+      assert.deepEqual(boat.deleted, []);
+      assert.equal(records()[0]!.phase, "parked");
     });
   });
 });
