@@ -226,7 +226,7 @@ server.registerTool(
     try {
       const repo = args.repo === "none" ? undefined : args.repo;
       const r = await mgr().bake({ ...args, repo }, progress);
-      return text({ snapshot: r.snapshot, bakeSandbox: summary(r.sandbox), pruned: r.pruned });
+      return text({ snapshot: r.snapshot, bakeSandbox: summary(r.sandbox), bakeSandboxDeleted: r.bakeSandboxDeleted, pruned: r.pruned });
     } catch (e) {
       return fail(e);
     }

@@ -112,10 +112,13 @@ export function slotOf(e: Pick<SnapshotEntry, "repo" | "originHash">): string {
   return e.repo === null ? "none" : `${e.repo}#${e.originHash ?? ""}`;
 }
 
-/** boat name for a new snapshot of `slot`: `t3b-<12 hex>-<yyyymmddhhmmss>-<4 hex>` (matches boat's name rule). */
-export function snapshotName(slot: string, now: number): string {
+/**
+ * boat name for a new snapshot of `slot`: `t3b-<12 hex>-<yyyymmddhhmmss>-<12 hex random>` (matches boat's name
+ * rule). The bake also never takes a name the catalogue already holds (see SandboxManager.bake).
+ */
+export function snapshotName(slot: string, now: number, rand: () => string = () => randomUUID().replace(/-/g, "").slice(0, 12)): string {
   const stamp = new Date(now).toISOString().replace(/[-:T]/g, "").slice(0, 14);
-  return `t3b-${sha256(`slot:${slot}`).slice(0, 12)}-${stamp}-${randomUUID().replace(/-/g, "").slice(0, 4)}`;
+  return `t3b-${sha256(`slot:${slot}`).slice(0, 12)}-${stamp}-${rand()}`;
 }
 
 /** boat's saved-snapshot name rule. */
@@ -167,6 +170,16 @@ export function selectPrunable(entries: SnapshotEntry[], slot: string, keep: num
     .filter((e) => slotOf(e) === slot)
     .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
   return group.slice(keep).map((e) => e.name).filter((n) => !inUse.has(n));
+}
+
+/** The names within the retention limit: the `keep` newest of every slot. Pruning never deletes one of them. */
+export function retainedNames(entries: SnapshotEntry[], keep: number): Set<string> {
+  const out = new Set<string>();
+  for (const slot of new Set(entries.map(slotOf))) {
+    const pruned = new Set(selectPrunable(entries, slot, keep, new Set()));
+    for (const e of entries) if (slotOf(e) === slot && !pruned.has(e.name)) out.add(e.name);
+  }
+  return out;
 }
 
 /** A lease that may still belong to a running create: its process is alive, or it can't be read. */

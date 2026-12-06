@@ -62,6 +62,7 @@ import {
   originHash,
   pickSnapshot,
   processAlive,
+  retainedNames,
   selectPrunable,
   slotOf,
   snapshotName,
@@ -304,6 +305,8 @@ export interface ManagerOptions {
   reapIntervalSeconds?: number;
   /** Clock for start pacing (tests pass a fake). */
   clock?: Clock;
+  /** New snapshot names for a slot (tests pass a fake to force collisions). Default `snapshotName`. */
+  snapshotNamer?: (slot: string) => string;
 }
 
 const LABEL = "t3boat";
@@ -311,8 +314,12 @@ const LABEL = "t3boat";
 export const PROTECTED_LABEL = "t3boatProtected";
 /** boat label of a bake sandbox. */
 export const BAKE_LABEL = "t3boatBake";
-/** A bake's initial TTL: room for install, dependencies and the snapshot save (capped by the ceiling). */
-export const BAKE_TTL_MINUTES = 120;
+/**
+ * Default T3BOAT_BAKE_MAX_MINUTES: how long a bake can still be in progress. A bake sandbox is protected only
+ * within this bound and until its snapshot is catalogued (see `bakeProtectionLapsed`); it is also the bake
+ * sandbox's TTL, so boat stops it by itself when the bound runs out.
+ */
+export const DEFAULT_BAKE_MAX_MINUTES = 60;
 /** After its snapshot is saved, a bake sandbox parks this soon. */
 export const BAKE_PARK_SECONDS = 300;
 /** Longest wait for boat to finish saving a snapshot. */
@@ -491,6 +498,31 @@ export function currentParkAge(
   return Math.min(now - parkedAt, now - ev);
 }
 
+/**
+ * Whether a bake sandbox's protection has run out, decided from durable facts only (never from the bake process
+ * finishing its cleanup): it is a bake (record field or boat's `t3boatBake` label) and either its snapshot is
+ * catalogued (`catalogued`: an entry names it as the source) or it was created `maxMs` or longer ago. The
+ * creation time is the earlier of the record's `createdAt` and boat's `createdAt`; with neither readable the
+ * protection has run out (bounded, never forever). A sandbox that is not a bake is never affected.
+ */
+export function bakeProtectionLapsed(
+  rec: Pick<ManagedSandbox, "bake" | "createdAt">,
+  view: BoatView,
+  now: number,
+  maxMs: number,
+  catalogued: boolean,
+): boolean {
+  const labels = view.kind === "ok" ? view.labels : {};
+  const isBake = rec.bake === true || Object.prototype.hasOwnProperty.call(labels, BAKE_LABEL);
+  if (!isBake) return false;
+  if (catalogued) return true;
+  const times = [Date.parse(rec.createdAt ?? ""), view.kind === "ok" ? Date.parse(String(view.info?.createdAt ?? "")) : NaN].filter(
+    Number.isFinite,
+  );
+  if (times.length === 0) return true;
+  return now - Math.min(...times) >= maxMs;
+}
+
 /** Whether `s` is protected by its record marker or boat's label in a well-formed answer. */
 function isProtected(rec: Pick<ManagedSandbox, "protected">, view: { labels: Record<string, unknown> }): boolean {
   return rec.protected === true || Object.prototype.hasOwnProperty.call(view.labels, PROTECTED_LABEL);
@@ -506,6 +538,8 @@ export interface DeleteMode {
   graceMs: number;
   /** Explicit destroy in the foreground: any boat state (the user asked to delete a running sandbox). */
   anyState?: boolean;
+  /** A bake sandbox whose protection ran out (`bakeProtectionLapsed`): its marker and label no longer protect it. */
+  bakeLapsed?: boolean;
 }
 
 /**
@@ -523,7 +557,7 @@ export function mayDelete(
 ): string | undefined {
   if (view.kind !== "ok") return view.kind === "gone" ? "boat no longer has it" : "boat's answer was missing or malformed";
   if (!mode.anyState && view.state !== "archived") return `boat reports it ${view.state}, not archived`;
-  if (!(mode.origin === "explicit" && mode.force) && isProtected(rec, view)) return "it is protected";
+  if (!(mode.origin === "explicit" && mode.force) && !mode.bakeLapsed && isProtected(rec, view)) return "it is protected";
   if (mode.origin === "automatic") {
     const age = currentParkAge(rec, view, now);
     if (age === undefined) return "no evidence that this is the same park as pinned (boat's stoppedAt missing, invalid or changed)";
@@ -731,6 +765,9 @@ export class SandboxManager {
   readonly catalog: SnapshotCatalog;
   /** T3BOAT_SNAPSHOT_MAX_AGE_DAYS / _STALE / _KEEP. */
   readonly snapshots: SnapshotSettings;
+  /** T3BOAT_BAKE_MAX_MINUTES: the bound on a bake sandbox's protection (and its TTL). */
+  readonly bakeMaxMinutes: number;
+  private readonly snapshotNamer: (slot: string) => string;
   private readonly clock: Clock;
   /** Extend the TTL when less than this is left. */
   readonly ttlMarginMinutes: number;
@@ -758,6 +795,8 @@ export class SandboxManager {
     this.pacer = new StartPacer(this.store, startLimitsFromEnv(this.env), this.clock);
     this.catalog = new SnapshotCatalog(this.store);
     this.snapshots = snapshotSettings(this.env, opts.warn ?? warn);
+    this.snapshotNamer = opts.snapshotNamer ?? ((slot) => snapshotName(slot, Date.now()));
+    this.bakeMaxMinutes = envNumber(this.env.T3BOAT_BAKE_MAX_MINUTES) ?? DEFAULT_BAKE_MAX_MINUTES;
     const intervalSeconds = opts.reapIntervalSeconds ?? envNumber(this.env.T3BOAT_REAP_INTERVAL_SECONDS) ?? 60;
     this.ttlMarginMinutes = envNumber(this.env.T3BOAT_TTL_EXTEND_MARGIN_MINUTES) ?? Math.max(10, (2 * intervalSeconds) / 60);
     // A step no larger than the margin would extend on every tick.
@@ -1455,7 +1494,7 @@ export class SandboxManager {
       {
         ...input,
         name: `t3boat-bake-${randomUUID().slice(0, 8)}`,
-        ttlMinutes: BAKE_TTL_MINUTES,
+        ttlMinutes: this.bakeMaxMinutes,
         protected: true,
         keepAlive: false,
       },
@@ -1490,7 +1529,7 @@ export class SandboxManager {
         progress("scrubbing per-machine T3 state before the snapshot");
         const scrub = await this.boat.exec(id, bakeScrubCommand, 60);
         if (scrub.exitCode !== 0) throw new Error(`scrubbing the bake sandbox failed (exit ${scrub.exitCode})`);
-        const name = snapshotName(slot, Date.now());
+        const name = this.freshSnapshotName(slot);
         progress(`saving snapshot ${name}`);
         const saved = await timer.phase("snapshotSave", () => this.saveAndWait(id, name));
         snapshot = {
@@ -1508,8 +1547,13 @@ export class SandboxManager {
         this.catalog.update((d) => {
           d.entries.push(entry);
         });
+        // Publishing the snapshot also records the bake sandbox's retirement: a forced, explicit delete the GC
+        // finishes once boat reports it archived, and that survives a live observation. (A crash between the two
+        // writes is covered too: a catalogued snapshot ends the bake sandbox's protection, see bakeProtectionLapsed.)
         this.update(s, {
-          phase: "ready",
+          phase: "destroying",
+          destroyOrigin: "explicit",
+          forceDestroy: true,
           boot: {
             path: "bake",
             snapshot: name,
@@ -1573,6 +1617,36 @@ export class SandboxManager {
   }
 
   /** Saves `name` from sandbox `id` and polls until boat reports it ready. A failed or abandoned save is queued for deletion. */
+  /**
+   * `bakeProtectionLapsed` for `rec` now: whether a snapshot catalogued from it exists (an unreadable catalogue
+   * counts as none, so only the time bound applies).
+   */
+  private bakeLapsed(rec: ManagedSandbox, view: BoatView): boolean {
+    let catalogued = false;
+    try {
+      catalogued = this.catalog.read().entries.some((e) => e.sourceSandboxId === rec.sandboxId);
+    } catch {
+      // time bound only
+    }
+    return bakeProtectionLapsed(rec, view, Date.now(), this.bakeMaxMinutes * 60_000, catalogued);
+  }
+
+  /** A snapshot name for `slot` the catalogue holds neither as an entry nor as a pending delete. */
+  private freshSnapshotName(slot: string): string {
+    let taken = new Set<string>();
+    try {
+      const d = this.catalog.read();
+      taken = new Set([...d.entries.map((e) => e.name), ...d.pendingDeletes]);
+    } catch {
+      // unreadable: the bake's catalogue write fails later anyway; the random suffix keeps the name unique
+    }
+    for (let i = 0; i < 16; i++) {
+      const name = this.snapshotNamer(slot);
+      if (!taken.has(name)) return name;
+    }
+    throw new Error("could not pick an unused snapshot name");
+  }
+
   private async saveAndWait(id: string, name: string): Promise<SavedSnapshot> {
     try {
       let snap = await this.boat.saveSnapshot(id, name);
@@ -1585,9 +1659,11 @@ export class SandboxManager {
       }
       return snap;
     } catch (e) {
-      // Our own new name only (never an existing good snapshot): delete it on the next prune.
+      // Our own new name only (freshSnapshotName never reuses a catalogued one), and never a catalogued snapshot:
+      // delete it on the next prune.
       try {
         this.catalog.update((d) => {
+          if (d.entries.some((e) => e.name === name)) return;
           if (!d.pendingDeletes.includes(name)) d.pendingDeletes.push(name);
         });
       } catch {
@@ -1620,6 +1696,10 @@ export class SandboxManager {
       const candidates = d.entries.filter((e) => !d.pendingDeletes.includes(e.name));
       const names = selectPrunable(candidates, slot, this.snapshots.keep, inUse);
       for (const n of names) d.pendingDeletes.push(n);
+      // Never below the retention limit: a pending name that is one of its slot's `keep` newest is not deleted
+      // (its intent is dropped).
+      const retained = retainedNames(d.entries, this.snapshots.keep);
+      d.pendingDeletes = d.pendingDeletes.filter((n) => !retained.has(n));
       return { names, todo: d.pendingDeletes.filter((n) => !inUse.has(n)) };
     });
     // 2. DELETE on boat (404 counts as done), 3. then drop the entry and the intent, only on success.
@@ -1812,7 +1892,7 @@ export class SandboxManager {
   private async explicitDeleteCheck(s: ManagedSandbox, unlinked = false): Promise<"gone" | "ok"> {
     const view = await this.boatView(s.sandboxId);
     if (view.kind === "gone") return "gone";
-    const why = mayDelete(s, view, Date.now(), { origin: "explicit", graceMs: 0, anyState: true });
+    const why = mayDelete(s, view, Date.now(), { origin: "explicit", graceMs: 0, anyState: true, bakeLapsed: this.bakeLapsed(s, view) });
     if (why === undefined) return "ok";
     const note = unlinked ? ` It was unlinked locally but NOT deleted.` : "";
     if (why === "it is protected") {
@@ -2237,7 +2317,7 @@ export class SandboxManager {
     const view = await this.boatView(s.sandboxId);
     // Anything to record (a new park, a pin) ends this pass for this record: no delete on a changed record.
     if (!(await this.gcObserve(s, seen, view, say))) return false;
-    const why = mayDelete(seen, view, Date.now(), mode);
+    const why = mayDelete(seen, view, Date.now(), { ...mode, bakeLapsed: this.bakeLapsed(seen, view) });
     if (why !== undefined) {
       if (why === "it is protected" || why.startsWith("no evidence")) say(`not deleting ${s.name}: ${why}`);
       return false;
@@ -2266,7 +2346,7 @@ export class SandboxManager {
     const last = await this.boatView(s.sandboxId);
     if (!(await this.gcObserve(s, decided, last, say))) return false;
     const now = Date.now();
-    const whyNot = mayDelete(decided, last, now, mode);
+    const whyNot = mayDelete(decided, last, now, { ...mode, bakeLapsed: this.bakeLapsed(decided, last) });
     if (whyNot !== undefined) {
       say(`not deleting ${s.name} after all (final check): ${whyNot}`);
       return false;
@@ -2333,6 +2413,24 @@ export class SandboxManager {
    * create (never renewed, so it parks and is collected later).
    */
   private backToNormal(s: ManagedSandbox, version: number | undefined, state: string, say: (m: string) => void) {
+    if (s.bake && s.phase === "destroying") {
+      // A bake sandbox's retirement (or failed-bake cleanup) stays decided while it runs: it is never renewed, so
+      // it parks, and the GC then finishes the delete. Only park evidence is cleared (a later park starts over).
+      try {
+        const r = this.store.mutate(s.sandboxId, (cur) => {
+          if (!cur || cur.version !== version || cur.phase !== "destroying") return undefined;
+          if (cur.parkedAt === undefined && cur.parkStoppedAt === undefined && cur.gcDeleteAt === undefined && cur.lastBoatState === "live") {
+            return undefined;
+          }
+          const { parkedAt: _p, parkStoppedAt: _s, gcDeleteAt: _g, ...rest } = cur;
+          return { ...rest, lastBoatState: "live" } as ManagedSandbox;
+        });
+        if (r.written) replaceContents(s, r.record!);
+      } catch (e) {
+        say(`could not update ${s.name}: ${errorMessage(e)}`);
+      }
+      return;
+    }
     let back: Phase = s.phase === "destroying" && s.error ? "failed" : "ready";
     try {
       const r = this.store.mutate(s.sandboxId, (cur) => {

@@ -28,7 +28,15 @@ import {
 import { formatDoctor, runDoctor } from "../src/doctor.ts";
 import { CommitGuardError } from "../src/guards.ts";
 import type { Clock } from "../src/pacing.ts";
-import { BAKE_LABEL, BAKE_PARK_SECONDS, type ManagedSandbox, PROTECTED_LABEL, SandboxManager } from "../src/sandboxes.ts";
+import {
+  BAKE_LABEL,
+  BAKE_PARK_SECONDS,
+  DEFAULT_BAKE_MAX_MINUTES,
+  type ManagedSandbox,
+  PROTECTED_LABEL,
+  SandboxManager,
+  bakeProtectionLapsed,
+} from "../src/sandboxes.ts";
 import { FakeBoat, FakeT3, LOCK_A, LOCK_B, tempStateDir } from "./helpers/fake-boat.ts";
 
 const REPO = "https://github.com/natedog23z/t3boat.git";
@@ -113,14 +121,16 @@ describe("bake", () => {
     assert.equal(input.from, undefined);
     assert.equal(r.sandbox.protected, true);
     assert.equal(r.sandbox.bake, true);
-    assert.equal(r.sandbox.phase, "ready");
+    assert.equal(r.sandbox.phase, "destroying", "publishing the snapshot records the bake sandbox's retirement");
+    assert.equal(r.sandbox.forceDestroy, true);
+    assert.equal(input.ttlSeconds, DEFAULT_BAKE_MAX_MINUTES * 60, "the bake sandbox stops by itself at the bound");
     assert.ok(boat.commands.some((c) => c.includes("install.sh") && c.includes(`'${V}'`)), "installs the local T3 version");
     assert.ok(boat.commands.some((c) => c.includes("T3BOAT_TOOLS=ok") && c.includes(`'${V}'`)), "verifies t3, claude and codex");
     assert.ok(boat.commands.some((c) => c === bakeScrubCommand), "scrubs per-machine T3 state");
     assert.ok(!boat.calls.some((c) => c.method === "execDetached"), "no t3 serve on a bake");
     assert.equal(boat.saves.length, 1);
     assert.equal(boat.saves[0]!.sandboxId, r.sandbox.sandboxId);
-    assert.match(r.snapshot.name, /^t3b-[0-9a-f]{12}-\d{14}-[0-9a-f]{4}$/);
+    assert.match(r.snapshot.name, /^t3b-[0-9a-f]{12}-\d{14}-[0-9a-f]{12}$/);
     assert.equal(r.snapshot.t3Version, V);
     assert.equal(r.snapshot.repo, null);
     assert.equal(r.snapshot.lockfileHash, undefined);
@@ -259,40 +269,209 @@ describe("bake", () => {
     assert.ok(boat.saved.has(r.snapshot.name));
   });
 
-  it("QA: a bake VM whose delete failed and that boat still reports live is never renewed, parks, and the GC reclaims it", async () => {
+  it("QA round 2: a DELETE + label PATCH outage, then live, then archived: the GC still deletes the bake VM", async () => {
     const { boat, m } = setup();
     const del = boat.deleteSandbox.bind(boat);
-    let fail = true;
+    let outage = true;
     boat.deleteSandbox = async (id: string) => {
-      if (fail) {
-        fail = false;
+      if (outage) {
         boat.calls.push({ method: "deleteSandbox", args: [id] });
         throw new Error("boat 503");
       }
       return del(id);
     };
+    boat.setLabelsError = new Error("boat 503");
     const r = await m.bake({});
     const id = r.sandbox.sandboxId;
-    // still running: the decided delete is voided (the GC never deletes a live sandbox), but it is unprotected,
-    // and the reaper neither renews nor scans it
+    assert.equal(r.bakeSandboxDeleted, false);
+    assert.equal(m.find(id)!.protected, true, "the outage kept both protection markers");
+    // the API recovers; the reaper sees the VM still live: never renewed or scanned, and the cleanup intent stays
+    outage = false;
+    boat.setLabelsError = undefined;
     const updatesBefore = boat.updates.length;
     const execsBefore = boat.commands.length;
-    boat.info[id] = { ...boat.info[id], archiveAfter: iso(Date.now() + 2 * MIN) };
+    boat.info[id] = { ...boat.info[id], state: "ready", archiveAfter: iso(Date.now() + 2 * MIN) };
     await m.reap();
     await m.gc(() => {}, { force: true });
     assert.equal(boat.updates.length, updatesBefore, "not renewed");
     assert.equal(boat.commands.length, execsBefore, "no thread scan");
-    assert.equal(m.find(id)!.protected, undefined);
-    // it parks at its (shortened) TTL; past the grace the automatic GC deletes it
+    const live = m.find(id)!;
+    assert.equal(live.phase, "destroying");
+    assert.equal(live.forceDestroy, true, "a live observation does not clear the bake cleanup");
+    // it archives at its TTL; the GC finishes the delete despite the protected marker and label
     boat.info[id] = { ...boat.info[id], state: "archived", stoppedAt: iso(Date.now() - 1000) };
     await m.reap();
-    assert.equal(m.find(id)!.phase, "parked");
-    const stoppedAt = iso(Date.now() - 30 * DAY);
-    boat.info[id] = { ...boat.info[id], stoppedAt };
-    m.update(m.find(id)!, { parkedAt: stoppedAt, parkStoppedAt: Date.parse(stoppedAt), createdAt: iso(Date.now() - 31 * DAY) });
+    await m.gc(() => {}, { force: true });
     await m.gc(() => {}, { force: true });
     assert.ok((boat.deleted as readonly string[]).includes(id), "the GC deleted the bake VM");
+    assert.equal(m.find(id), undefined);
     assert.ok(boat.saved.has(r.snapshot.name), "the snapshot stays");
+  });
+
+  it("QA round 2: the same outage after a failed install with T3BOAT_KEEP_FAILED=1 still ends in a GC delete", async () => {
+    const boat = new FakeBoat({ installExitCode: 1 });
+    const del = boat.deleteSandbox.bind(boat);
+    let outage = true;
+    boat.deleteSandbox = async (id: string) => {
+      if (outage) {
+        boat.calls.push({ method: "deleteSandbox", args: [id] });
+        throw new Error("boat 503");
+      }
+      return del(id);
+    };
+    boat.setLabelsError = new Error("boat 503");
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_KEEP_FAILED: "1" }, clock: noSleep });
+    await assert.rejects(m.bake({}), /install failed/);
+    outage = false;
+    boat.setLabelsError = undefined;
+    boat.info.sbx_1 = { ...boat.info.sbx_1, state: "ready" };
+    await m.reap();
+    assert.equal(m.find("sbx_1")!.phase, "destroying", "the cleanup intent survives the live observation");
+    boat.info.sbx_1 = { ...boat.info.sbx_1, state: "archived", stoppedAt: iso(Date.now() - 1000) };
+    await m.reap();
+    await m.gc(() => {}, { force: true });
+    await m.gc(() => {}, { force: true });
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+
+  it("QA round 2: a crash after the snapshot is catalogued, before the bake VM's DELETE: a fresh manager's GC deletes it", async () => {
+    const { boat, m } = setup();
+    // the process dies after "snapshot … is ready": the first DELETE never comes back
+    boat.deleteSandbox = () => new Promise<void>(() => {});
+    const { logs, log } = collect();
+    void m.bake({}, log);
+    for (let i = 0; i < 200 && !logs.some((l) => l.includes("is ready")); i++) await new Promise((r) => setImmediate(r));
+    const id = "sbx_1";
+    const name = m.snapshotList()[0]!.name;
+    // worst case: even the retirement intent is missing (as written before this fix); only the catalogue knows
+    const rec = records().find((x) => x.sandboxId === id)!;
+    assert.equal(rec.protected, true);
+    const crashed = new SandboxManager(new FakeBoat(), { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V } });
+    crashed.update(crashed.find(id)!, { phase: "ready", destroyOrigin: undefined, forceDestroy: undefined });
+    // a fresh manager on the same state; boat reports the VM archived, the park ages past the grace
+    const boat2 = new FakeBoat();
+    boat2.info[id] = { ...boat.info[id], state: "archived", stoppedAt: iso(Date.now() - 1000) };
+    // (a short grace keeps the bake well within T3BOAT_BAKE_MAX_MINUTES: only the catalogue ends its protection)
+    const fresh = new SandboxManager(boat2, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: V, T3BOAT_PARKED_GC_HOURS: "0.001" },
+      clock: noSleep,
+    });
+    await fresh.reap();
+    assert.equal(fresh.find(id)!.phase, "parked");
+    const stoppedAt = iso(Date.now() - 60_000);
+    boat2.info[id] = { ...boat2.info[id], stoppedAt };
+    fresh.update(fresh.find(id)!, { parkedAt: stoppedAt, parkStoppedAt: Date.parse(stoppedAt), createdAt: iso(Date.now() - 2 * MIN) });
+    assert.equal(fresh.find(id)!.protected, true, "still marked protected");
+    await fresh.gc(() => {}, { force: true });
+    assert.deepEqual(boat2.deleted, [id], "its catalogued snapshot ended the protection");
+    assert.deepEqual(fresh.snapshotList().map((e) => e.name), [name]);
+  });
+
+  it("a bake still in progress within T3BOAT_BAKE_MAX_MINUTES is protected from the GC; past the bound it is not", async () => {
+    const { boat, m } = setup();
+    // a bake sandbox (no snapshot catalogued yet) that boat reports archived, parked well past the grace
+    boat.deleteSandbox = () => new Promise<void>(() => {});
+    boat.exec = (() => new Promise(() => {})) as any; // the bake hangs in its install
+    void m.bake({});
+    for (let i = 0; i < 200 && !m.find("sbx_1"); i++) await new Promise((r) => setImmediate(r));
+    const id = "sbx_1";
+    const rec = m.find(id)!;
+    assert.equal(rec.bake, true);
+    // parked past a (short) grace, created 10 min ago: within the bound
+    const stoppedAt = iso(Date.now() - 60_000);
+    boat.info[id] = { ...boat.info[id], state: "archived", stoppedAt };
+    const gcBoat = new FakeBoat();
+    gcBoat.info[id] = { ...boat.info[id] };
+    const gcm = new SandboxManager(gcBoat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: V, T3BOAT_PARKED_GC_HOURS: "0.001" },
+      clock: noSleep,
+    });
+    gcm.update(gcm.find(id)!, {
+      phase: "parked",
+      parkedAt: stoppedAt,
+      parkStoppedAt: Date.parse(stoppedAt),
+      lastBoatState: "archived",
+      createdAt: iso(Date.now() - 10 * MIN),
+    });
+    const { logs, log } = collect();
+    assert.equal(await gcm.gc(log, { force: true }), 0);
+    assert.deepEqual(gcBoat.deleted, []);
+    assert.ok(logs.some((l) => l.includes("it is protected")), logs.join("\n"));
+    // created longer ago than the bound: its protection has run out
+    gcm.update(gcm.find(id)!, { createdAt: iso(Date.now() - (DEFAULT_BAKE_MAX_MINUTES + 1) * MIN) });
+    assert.equal(await gcm.gc(log, { force: true }), 1);
+    assert.deepEqual(gcBoat.deleted, [id]);
+  });
+
+  it("bakeProtectionLapsed: bounded by creation time and the catalogue; never affects a non-bake sandbox", () => {
+    const now = Date.now();
+    const max = 60 * MIN;
+    const view = (labels: Record<string, string>, createdAt?: string) =>
+      ({ kind: "ok", id: "x", state: "archived", labels, info: { id: "x", state: "archived", labels, ...(createdAt ? { createdAt } : {}) } }) as any;
+    const young = iso(now - 5 * MIN);
+    const old = iso(now - 61 * MIN);
+    assert.equal(bakeProtectionLapsed({ bake: true, createdAt: young }, view({}), now, max, false), false);
+    assert.equal(bakeProtectionLapsed({ bake: true, createdAt: young }, view({}), now, max, true), true, "catalogued");
+    assert.equal(bakeProtectionLapsed({ bake: true, createdAt: old }, view({}), now, max, false), true, "past the bound");
+    assert.equal(bakeProtectionLapsed({ createdAt: young }, view({ [BAKE_LABEL]: "1" }, old), now, max, false), true, "boat's earlier createdAt");
+    assert.equal(bakeProtectionLapsed({ bake: true, createdAt: "garbage" }, view({}), now, max, false), true, "unknown age: never forever");
+    assert.equal(bakeProtectionLapsed({ createdAt: old }, view({ [PROTECTED_LABEL]: "1" }), now, max, true), false, "not a bake");
+  });
+
+  it("a manually protected (non-bake) sandbox parked for weeks is still never deleted by the GC", async () => {
+    const { boat, m } = setup();
+    const s = await m.create({ name: "p", protected: true });
+    seed(m, boat, { name: "t3b-x", sourceSandboxId: s.sandboxId });
+    await park(m, boat, s);
+    const stoppedAt = iso(Date.now() - 30 * DAY);
+    boat.info[s.sandboxId] = { ...boat.info[s.sandboxId], stoppedAt };
+    m.update(m.find(s.sandboxId)!, { parkedAt: stoppedAt, parkStoppedAt: Date.parse(stoppedAt), createdAt: iso(Date.now() - 31 * DAY) });
+    assert.equal(await m.gc(() => {}, { force: true }), 0);
+    assert.deepEqual(boat.deleted, []);
+  });
+
+  it("QA round 2: a failed save under a colliding name never queues the existing good snapshot", async () => {
+    const boat = new FakeBoat();
+    const names = ["t3b-dup", "t3b-dup", "t3b-dup2", "t3b-third"];
+    const m = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: V, T3BOAT_SNAPSHOT_KEEP: "10" },
+      clock: noSleep,
+      snapshotNamer: () => names.shift() ?? `t3b-${Math.random().toString(16).slice(2, 10)}`,
+    });
+    const first = await m.bake({});
+    assert.equal(first.snapshot.name, "t3b-dup");
+    const save = boat.saveSnapshot.bind(boat);
+    boat.saveSnapshot = async (id: string, name: string) => {
+      boat.calls.push({ method: "saveSnapshot", args: [id, name] });
+      throw Object.assign(new Error("boat 503"), { status: 503 });
+    };
+    await assert.rejects(m.bake({}), /503/);
+    assert.ok(!boat.calls.some((c) => c.method === "saveSnapshot" && c.args[1] === "t3b-dup" && c.args[0] !== first.sandbox.sandboxId), "the catalogued name is never reused");
+    const cat = JSON.parse(catalogText());
+    assert.ok(!cat.pendingDeletes.includes("t3b-dup"), "the good snapshot is not queued");
+    boat.saveSnapshot = save;
+    await m.bake({});
+    assert.ok(!(boat.deletedSnapshots as readonly string[]).includes("t3b-dup"), "never deleted on boat");
+    assert.ok(boat.saved.has("t3b-dup"));
+    assert.ok(m.snapshotList().some((e) => e.name === "t3b-dup"));
+  });
+
+  it("pruning never deletes below the retention limit, even a name already pending", async () => {
+    const { boat, m } = setup();
+    const good = seed(m, boat, { name: "t3b-good" });
+    m.catalog.update((d) => {
+      d.pendingDeletes.push(good.name);
+    });
+    await m.bake({});
+    assert.ok(!(boat.deletedSnapshots as readonly string[]).includes(good.name));
+    assert.ok(boat.saved.has(good.name));
+    assert.deepEqual(JSON.parse(catalogText()).pendingDeletes, [], "the wrong intent is dropped");
   });
 
   it("QA: a bake without codex (or claude, or the expected t3) fails and saves nothing", async () => {
@@ -693,7 +872,7 @@ describe("pruning", () => {
     assert.equal((pickSnapshot(all, { t3Version: V, repo: "o/r", originHash: "other" }, Date.now(), 7) as any).entry.name, "c");
     assert.equal(pickSnapshot(all, { t3Version: V, repo: "o/r", originHash: "h" }, Date.now(), 4).kind, "stale");
     assert.equal(pickSnapshot([], { t3Version: V }, Date.now(), 7).kind, "cold");
-    assert.match(snapshotName("none", Date.UTC(2026, 11, 6, 1, 2, 3)), /^t3b-[0-9a-f]{12}-20261206010203-[0-9a-f]{4}$/);
+    assert.match(snapshotName("none", Date.UTC(2026, 11, 6, 1, 2, 3)), /^t3b-[0-9a-f]{12}-20261206010203-[0-9a-f]{12}$/);
   });
 });
 
@@ -731,13 +910,13 @@ describe("interrupted pruning", () => {
 
   it("QA: a prune interrupted between the intent and the DELETE is finished by the next prune (404 counts as done)", async () => {
     const { boat, m } = setup();
-    // the process died right after durably marking t3b-gone: still catalogued, already gone on boat
-    seed(m, boat, { name: "t3b-gone" });
+    // the process died right after durably marking t3b-gone (beyond retention): still catalogued, already gone on boat
+    seed(m, boat, { name: "t3b-gone", createdAt: iso(Date.now() - 3 * DAY) });
+    seed(m, boat, { name: "t3b-newer" });
     boat.saved.delete("t3b-gone");
     m.catalog.update((d) => {
       d.pendingDeletes.push("t3b-gone");
     });
-    assert.ok(boat.saved.size === 0);
     await m.bake({});
     assert.ok((boat.deletedSnapshots as readonly string[]).includes("t3b-gone"));
     const cat = JSON.parse(catalogText());

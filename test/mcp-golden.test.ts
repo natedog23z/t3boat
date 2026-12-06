@@ -117,3 +117,72 @@ describe("golden-boot MCP tools are redacted", { skip: !existsSync(server) && "d
     for (const s of [OAT, GH, KEY]) assert.ok(!disk.includes(s), `state leaked ${s.slice(0, 10)}…`);
   });
 });
+
+describe("boat_bake reports bakeSandboxDeleted", { skip: !existsSync(server) && "dist/index.js missing (run npm run build)" }, () => {
+  let http: Server;
+  let dir: string;
+  let client: Client;
+  const requests: string[] = [];
+
+  before(async () => {
+    dir = mkdtempSync(join(tmpdir(), "t3boat-mcp-bake-"));
+    http = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        requests.push(`${req.method} ${req.url}`);
+        res.setHeader("content-type", "application/json");
+        const ok = (v: unknown) => res.end(JSON.stringify({ ok: true, ...(v as object) }));
+        const sb = { id: "sbx_b", state: "ready", labels: {} };
+        if (req.method === "POST" && req.url === "/sandboxes") ok({ sandbox: { ...sb, state: "provisioning" } });
+        else if (req.method === "GET" && req.url === "/sandboxes/sbx_b") ok({ sandbox: sb });
+        else if (req.method === "POST" && req.url === "/sandboxes/sbx_b/commands") ok({ exitCode: 0, stdout: "install done\nT3BOAT_TOOLS=ok\n", stderr: "" });
+        else if (req.method === "PATCH" && req.url === "/sandboxes/sbx_b") ok({ sandbox: sb });
+        else if (req.method === "POST" && req.url === "/saved-snapshots") {
+          const { name } = JSON.parse(body);
+          ok({ snapshot: { name, status: "ready", snapshotId: "snap_1" } });
+        } else if (req.method === "DELETE" && req.url === "/sandboxes/sbx_b") {
+          res.statusCode = 409;
+          res.end(JSON.stringify({ ok: false, error: { code: "sandbox_busy", message: "busy" } }));
+        } else ok({ sandboxes: [], pageInfo: { hasMore: false } });
+      });
+    });
+    await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [server],
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: dir,
+        BOAT_API_KEY: KEY,
+        BOAT_API_BASE: base,
+        T3BOAT_STATE_DIR: dir,
+        T3BOAT_SKIP_LINK: "1",
+        T3BOAT_T3_VERSION: "0.0.0-test",
+        T3BOAT_T3_CLI: join(dir, "no-t3"),
+        T3BOAT_T3_HOME: join(dir, "t3home"),
+        T3BOAT_REAP_INTERVAL_SECONDS: "3600",
+      },
+      stderr: "ignore",
+    });
+    client = new Client({ name: "t3boat-test", version: "0.0.0" });
+    await client.connect(transport);
+  });
+
+  after(async () => {
+    await client?.close().catch(() => {});
+    await new Promise<void>((r) => http.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a bake whose source DELETE failed succeeds with bakeSandboxDeleted: false", async () => {
+    const r = await client.callTool({ name: "boat_bake", arguments: {} });
+    const out = textOf(r);
+    assert.notEqual(r.isError, true, out);
+    assert.ok(requests.includes("DELETE /sandboxes/sbx_b"), requests.join("\n"));
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.bakeSandboxDeleted, false);
+    assert.ok(!out.includes(KEY));
+  });
+});
