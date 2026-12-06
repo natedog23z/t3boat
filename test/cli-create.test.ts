@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+const FAKE_OAI = `sk-proj-${"Ab3Cd4".repeat(8)}`;
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
 let server: Server;
@@ -88,4 +89,13 @@ describe("compiled CLI create", { skip: !existsSync(cli) && "dist/cli.js missing
     assert.deepEqual(files.filter((f) => f.endsWith(".json")), []);
     assert.ok(files.includes("bx_aaaaaaaa.deleted"));
   });
+
+  for (const args of [[`--api-key=${FAKE_OAI}`], [`--${FAKE_OAI}`], ["list", "--size"], ["create", `--token`, FAKE_OAI]]) {
+    it(`argument errors are redacted (${args.join(" ").slice(0, 20)}…)`, async () => {
+      const r = await runCli(args);
+      assert.notEqual(r.code, 0);
+      assert.ok(!r.stderr.includes(FAKE_OAI) && !r.stdout.includes(FAKE_OAI), r.stderr);
+      assert.deepEqual(requests, []);
+    });
+  }
 });

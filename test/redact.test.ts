@@ -35,7 +35,6 @@ describe("redact", () => {
   const keep = [
     "git@github.com:natedog23z/t3boat.git",
     "https://github.com/natedog23z/t3boat.git",
-    "mail me at someone@example.com",
     "commit guard: sandbox HEAD is abc, expected def",
     "ghp_short",
     "natedog23z/t3boat",
@@ -138,4 +137,61 @@ describe("t3local subprocess errors", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe("redact: assignment values (QA round 2)", () => {
+  const cases: [string, string, string][] = [
+    ["backslash in an unquoted value", String.raw`DB_PASSWORD=abc\def`, `DB_PASSWORD=${MASK}`],
+    ["escaped space", String.raw`DB_PASSWORD=abc\ def tail`, `DB_PASSWORD=${MASK} tail`],
+    ["trailing backslash", "DB_PASSWORD=abc\\", `DB_PASSWORD=${MASK}`],
+    ["double-quoted with escapes", String.raw`DB_PASSWORD="a\"b\\c d" next`, `DB_PASSWORD=${MASK} next`],
+    ["single-quoted with spaces", "API_KEY='a b c' next", `API_KEY=${MASK} next`],
+    ["unterminated quote runs to end of line", 'DB_PASSWORD="abc def\nnext', `DB_PASSWORD=${MASK}\nnext`],
+    ["= inside the value", "DB_PASSWORD=a=b=c NODE_ENV=prod", `DB_PASSWORD=${MASK} NODE_ENV=prod`],
+    ["commas and semicolons", "DB_PASSWORD=a,b;c end", `DB_PASSWORD=${MASK} end`],
+    ["JSON-escaped quotes", String.raw`"x": "GH_TOKEN=\"abc\" y"`, String.raw`"x": "GH_TOKEN=*** y"`],
+    ["JSON value with escapes", String.raw`{"password":"a\"b\\c"}`, `{"password":"${MASK}"}`],
+  ];
+  for (const [name, input, want] of cases) it(`masks ${name}`, () => assert.equal(redact(input), want));
+});
+
+describe("redact: email addresses", () => {
+  it("masks emails in upstream error text", () => {
+    assert.equal(redact("boat 403: account owner@example.com may not do this"), `boat 403: account ${MASK} may not do this`);
+    assert.equal(redact("<first.last+tag@mail.example.co.uk>"), `<${MASK}>`);
+  });
+  for (const k of ["git@github.com:natedog23z/t3boat.git", "deploy@github.com:acme/x.git", "ssh://github.com/a/b", "a@b"]) {
+    it(`leaves ${JSON.stringify(k)}`, () => assert.equal(redact(k), k));
+  }
+});
+
+describe("redact: linear time", () => {
+  const N = 256 * 1024;
+  const rep = (s: string) => s.repeat(Math.ceil(N / s.length)).slice(0, N);
+  const rand = (n: number) => Array.from({ length: n }, () => String.fromCharCode(32 + Math.floor(Math.random() * 95))).join("");
+  const inputs: Record<string, string> = {
+    base64: Buffer.from(Array.from({ length: (N * 3) / 4 }, () => Math.floor(Math.random() * 256))).toString("base64"),
+    hex: Buffer.from(Array.from({ length: N / 2 }, () => Math.floor(Math.random() * 256))).toString("hex"),
+    printable: rand(N),
+    letters: rep("a"),
+    upper: rep("A"),
+    dotted: rep("a."),
+    equals: rep("=a"),
+    backslashes: rep("\\"),
+    quotes: rep('"'),
+    envNames: rep("A_TOKEN="),
+    jsonKeys: rep('"token": "'),
+    scp: rep(" a:b"),
+    emails: rep("a.b@c"),
+    headers: rep("Authorization: "),
+  };
+  for (const [name, text] of Object.entries(inputs)) {
+    it(`256 KiB of ${name} in under 500 ms`, () => {
+      const t = performance.now();
+      redact(text);
+      redactedText({ stdout: text });
+      const ms = performance.now() - t;
+      assert.ok(ms < 500, `${name}: ${ms.toFixed(0)} ms`);
+    });
+  }
 });

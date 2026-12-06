@@ -79,11 +79,18 @@ Without it the VM holds your real keys and sign-ins. `t3boat doctor` checks the 
 
 - `T3BOAT_FORWARD_ENV` is **removed**. If it is set, t3boat ignores it and logs one warning (the variable's name
   only, never values); `doctor` fails until you unset it.
-- A create request's `env` may not carry credential-like keys: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`,
-  `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `BOAT_API_KEY`, other
-  `ANTHROPIC_*`/`OPENAI_*` names, anything with `OAUTH`, and any name ending in `TOKEN`, `SECRET`, `PASSWORD`,
-  `API_KEY` or `_KEY`. Such a request is rejected before a VM exists (the error names the keys, not the values), and
-  the env file written to the VM is filtered again as a backstop. `CLAUDE_CODE_OAUTH_TOKEN` reaches the VM by no path.
+- A create request's `env` (`boat_sandbox_create`'s `env` input: plain `NAME: value` strings for the sandbox's T3
+  server) may not carry credentials, checked by name **and** by value:
+  - names: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_*`,
+    `GITHUB_TOKEN`, `GH_TOKEN`, `BOAT_API_KEY`, other `ANTHROPIC_*`/`OPENAI_*` names, anything with `OAUTH`, and any
+    name ending in `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `_KEY`;
+  - values, under any name: anything the redactor recognises as a secret (boat, Anthropic, OpenAI or GitHub token,
+    `Bearer`/`Authorization` value, pairing credential, URL credentials, a credential `NAME=value`).
+
+  Names must also be shell identifiers and values strings. Such a request is rejected, with an error that names
+  the keys and never the values, before any boat call (no pacing slot, no create). The boat create payload and the
+  env file written to the VM are filtered again on names and values as a backstop. `CLAUDE_CODE_OAUTH_TOKEN` reaches
+  the VM by no path.
 - Need a non-AI secret on the sandbox? Put it in the boat environment's secrets (`boat env set-var`), and pick that
   environment with `boatEnvironment`.
 
@@ -103,6 +110,11 @@ bill to). boat also proxies a sandbox when the *other* relevant switch is on (th
 the paying organization), so an "off" here can be a false alarm for an organization setup; turning on the switch
 `doctor` reads is always enough.
 
+Doctor reports status codes and fixed messages only (for example `boat answered HTTP 403 api_key_action_forbidden`),
+never upstream response bodies or subprocess output, which can carry account details. The MCP server starts without
+`BOAT_API_KEY`, so `boat_doctor` can report the missing key; every other tool then answers "BOAT_API_KEY is not set",
+and no reaper or GC runs.
+
 ## Tools
 
 | Tool | What it does |
@@ -112,7 +124,7 @@ the paying organization), so an "off" here can be a false alarm for an organizat
 | `boat_sandbox_destroy` | Unlink + permanently delete now (running or parked). A protected sandbox needs `force: true`. |
 | `boat_sandbox_configure` | Change `keepAlive`. (`idleMinutes` is accepted but deprecated: no effect.) |
 | `boat_sandbox_exec` | Run a shell command on the VM (debugging). |
-| `boat_doctor` | Setup check (see *Doctor*); returns an error result when something fails or the proxy state is unknown. |
+| `boat_doctor` | Setup check (see *Doctor*); returns an error result when something fails. An AI proxy state the key cannot read is a warning by default and an error with `strict: true` (or `T3BOAT_DOCTOR_STRICT=1`). Works without `BOAT_API_KEY`. |
 
 ## Agent skill
 
@@ -321,7 +333,7 @@ manage each other's sandboxes without overwriting each other's records:
 
 | Env var | Default |
 | - | - |
-| `BOAT_API_KEY` | required |
+| `BOAT_API_KEY` | required (without it the MCP server only answers `boat_doctor`) |
 | `BOAT_API_BASE` | `https://boat.dev/api/v1` |
 | `T3BOAT_T3_VERSION` | local `t3 --version`, so both ends match (installed with `t3.codes/install.sh`) |
 | `T3BOAT_T3_CLI` / `T3BOAT_T3_HOME` | `t3` on PATH, else `~/.t3/bin/t3` (desktop app shim) / the CLI's default `~/.t3` (`T3CODE_HOME`) |
@@ -358,19 +370,26 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   ssh can't be controlled client-side: an ssh URL follows GitHub renames/transfers. **https is recommended.**
 - **Redaction**: one redactor (`src/redact.ts`) runs on every string that leaves the process or is saved:
   stderr log lines, progress messages (also MCP progress notifications), errors, every MCP tool result (one
-  `redactedText` chokepoint, including `boat_sandbox_exec`, `boat_sandbox_list` and `boat_doctor`), CLI output,
-  errors from local `t3` subprocesses, and every state record. It strips userinfo from any `scheme://user[:pass]@host`
+  `redactedText` chokepoint, including `boat_sandbox_exec`, `boat_sandbox_list` and `boat_doctor`), the error results
+  the MCP SDK builds itself (input-validation errors, which quote the bad value; unknown tools; uncaught handler
+  errors), CLI output and CLI argument-parse errors, uncaught process errors, errors from local `t3` subprocesses,
+  and every state record. It strips userinfo from any `scheme://user[:pass]@host`
   in the text (whatever characters the password has) and masks:
   - `user:secret@host` scp forms and GitHub tokens (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`, `x-access-token:`);
   - boat API keys (`boat_…`, older `box_…`) and `Authorization: <scheme> …` / `Bearer …` values;
   - Anthropic keys and Claude OAuth tokens (`sk-ant-…`, the shape of `CLAUDE_CODE_OAUTH_TOKEN`) and OpenAI keys
     (`sk-…`, `sk-proj-…`);
   - `NAME=value` / `NAME: value` for credential-like env names (ending in `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`,
-    `_KEY`, …);
+    `_KEY`, …): the whole value, whether quoted (escapes included; an unterminated quote runs to the end of the
+    line) or unquoted (a backslash escapes the next character; `=`, `,` and `;` are part of the value);
   - T3 pairing credentials: `"credential"`/`"pairingCode"`/`"token"`-style JSON fields (the output of
     `t3 auth pairing create --json`), `--pairing-code` arguments, `code=`/`token=` URL parameters, and the literal
     pairing code in any error from a local `t3` subprocess;
-  - in structured values (tool JSON, state), the whole value of any credential-named key. Records written by an older version (a legacy `state.json` or a per-sandbox file) are
+  - email addresses (account identities in upstream errors); `git@host` and `user@host:path` ssh remotes are kept;
+  - in structured values (tool JSON, state), the whole value of any credential-named key.
+
+  Every pattern runs in linear time (bounded quantifiers, run-start anchors): 256 KiB of base64, hex or random
+  text redacts in milliseconds (tested). Records written by an older version (a legacy `state.json` or a per-sandbox file) are
   cleaned on load and rewritten; the legacy file is removed after migration.
 - **Cleanup**: when setup fails, the boat delete is the first thing that runs, before any state write, progress
   callback or unlink. Progress callbacks can't throw into create, state writes in cleanup are best effort, and a

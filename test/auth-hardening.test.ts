@@ -136,3 +136,52 @@ describe("park-gc outputs are redacted", () => {
     for (const secret of [OAUTH, BOAT_KEY, "PAIR-123456", GH]) assert.ok(!all.includes(secret), all);
   });
 });
+
+describe("secret-shaped env values (any name)", () => {
+  const BOAT_KEY = `boat_${"Wq2Er3".repeat(6)}`;
+  const values: [string, string][] = [
+    ["Claude OAuth token", OAUTH],
+    ["Anthropic key", ANTHROPIC],
+    ["OpenAI key", `sk-proj-${"Ty5Ui6".repeat(8)}`],
+    ["GitHub token", GH],
+    ["boat key", BOAT_KEY],
+    ["Bearer value", "Bearer abcdefgh12345678"],
+    ["pairing credential JSON", '{"credential":"Xk2P-9fQz-77Lm"}'],
+    ["URL with credentials", "https://user:pw@example.com/x"],
+  ];
+  for (const [what, value] of values) {
+    it(`a ${what} under FOO is rejected before any boat call`, async () => {
+      const { boat, manager } = setup();
+      await assert.rejects(
+        manager.create({ name: "t", env: { FOO: value } }),
+        (e: Error) => /secret-shaped values under: FOO/.test(e.message) && !e.message.includes(value),
+      );
+      assert.deepEqual(boat.calls, []);
+      assert.ok(!sentToBoat(boat).includes(value));
+    });
+  }
+
+  it("never reaches the create payload or the VM env file", async () => {
+    const { boat, manager } = setup();
+    await assert.rejects(manager.create({ name: "t", env: { FOO: OAUTH, BAR: "fine" } }));
+    assert.equal(boat.created.length, 0);
+    assert.deepEqual(envFileWrites(boat), []);
+    assert.ok(!sentToBoat(boat).includes(OAUTH));
+  });
+
+  it("rejects names that are not shell identifiers, and non-string values", async () => {
+    const { boat, manager } = setup();
+    await assert.rejects(manager.create({ name: "t", env: { "A B": "x" } }), /shell identifiers/);
+    await assert.rejects(manager.create({ name: "t", env: { "X$(id)": "x" } }), /shell identifiers/);
+    await assert.rejects(manager.create({ name: "t", env: { FOO: 1 as unknown as string } }), /values must be strings/);
+    assert.deepEqual(boat.calls, []);
+  });
+
+  it("isCredentialEnvEntry checks names and values", async () => {
+    const { isCredentialEnvEntry } = await import("../src/guards.ts");
+    assert.equal(isCredentialEnvEntry("FOO", OAUTH), true);
+    assert.equal(isCredentialEnvEntry("GH_TOKEN", "x"), true);
+    assert.equal(isCredentialEnvEntry("FOO", "bar"), false);
+    assert.equal(isCredentialEnvEntry("FOO", "someone@example.com"), false);
+  });
+});

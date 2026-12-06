@@ -19,7 +19,25 @@ function parseMinutes(flag: string, value: string | undefined): number | undefin
   return Number(value);
 }
 
-const { positionals, values } = parseArgs({
+// Node prints uncaught errors raw (message and stack can echo arguments): report them redacted instead.
+const die = (e: unknown) => {
+  process.stderr.write(`[t3boat] error: ${errorMessage(e)}\n`);
+  process.exit(1);
+};
+process.on("uncaughtException", die);
+process.on("unhandledRejection", die);
+
+/** parseArgs, with its errors (which quote the offending argument) redacted. */
+function parseCli() {
+  try {
+    return parseArgs(cliOptions);
+  } catch (e) {
+    process.stderr.write(`[t3boat] ${errorMessage(e)}\nusage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]\n`);
+    process.exit(2);
+  }
+}
+
+const cliOptions = {
   allowPositionals: true,
   options: {
     repo: { type: "string" },
@@ -34,7 +52,8 @@ const { positionals, values } = parseArgs({
     strict: { type: "boolean" },
     force: { type: "boolean" },
   },
-});
+} as const;
+const { positionals, values } = parseCli();
 const [cmd, ...rest] = positionals;
 // Everything printed goes through the redactor.
 const log = (m: string) => process.stderr.write(`[t3boat] ${redact(m)}\n`);

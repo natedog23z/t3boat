@@ -4,7 +4,7 @@
 import { type AiProxySettings, BoatError } from "./boat.ts";
 import { allowedOwners, maxSize } from "./guards.ts";
 import { type StartLimits, startLimitsFromEnv } from "./pacing.ts";
-import { errorMessage } from "./redact.ts";
+import { redact } from "./redact.ts";
 import {
   DEFAULT_GC_INTERVAL_MINUTES,
   DEFAULT_PARKED_GC_HOURS,
@@ -66,6 +66,20 @@ const envNumber = (v: string | undefined, fallback: number) => {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
 
+/**
+ * A fixed description of a failed call: the HTTP status and boat's error code (when it is a plain
+ * identifier), never upstream message text, which can carry account details such as an email address.
+ */
+function describeFailure(e: unknown): string {
+  if (e instanceof BoatError) {
+    const code = e.code && /^[A-Za-z0-9_.-]{1,64}$/.test(e.code) ? ` ${e.code}` : "";
+    return redact(`boat answered HTTP ${e.status}${code}`);
+  }
+  if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) return "the request timed out";
+  if (e instanceof TypeError) return "boat could not be reached (network error)";
+  return "boat sent an unexpected response";
+}
+
 const PROXY_FIX =
   "Turn on boat's AI credentials proxy: dashboard > Agents & Proxying > Proxying tab, or `boat ai proxy on` " +
   "(`boat --org <org> ai proxy on` for an organization wallet). Sandboxes then get placeholder AI keys, never real ones.";
@@ -90,7 +104,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
       add({
         name: "boatKeyAccepted",
         status: "fail",
-        detail: status === 401 ? "boat rejected the key (401)" : `could not check the key: ${errorMessage(e)}`,
+        detail: status === 401 ? "boat rejected the key (401)" : `could not check the key: ${describeFailure(e)}`,
         fix: status === 401 ? "Create a new key (`boat api-key create t3boat --preset ci`) and export it as BOAT_API_KEY." : "Check network access to boat (BOAT_API_BASE) and retry.",
       });
     }
@@ -113,7 +127,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
           detail:
             status === 403
               ? "AI credentials proxy state could not be verified: BOAT_API_KEY is a scoped key without account.admin, so boat refused GET /ai-proxy (403)"
-              : `AI credentials proxy state could not be verified: ${errorMessage(e)}`,
+              : `AI credentials proxy state could not be verified: ${describeFailure(e)}`,
           fix: `Check it with \`boat ai proxy\` (or the dashboard's Agents & Proxying page), or run doctor with an admin key (account.admin). ${PROXY_FIX}`,
         });
       }
@@ -143,7 +157,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
     add({
       name: "t3Cli",
       status: skipLink ? "info" : "fail",
-      detail: `t3 CLI not usable at ${deps.t3.cli}: ${errorMessage(e)}`,
+      detail: `t3 CLI not usable at ${deps.t3.cli} (it is missing or \`t3 --version\` failed)`,
       fix: "Install T3 Code (https://t3.codes) or set T3BOAT_T3_CLI to its `t3` binary.",
     });
   }
@@ -162,15 +176,15 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
     const links = await deps.t3.list();
     add({ name: "t3Links", status: "info", detail: `${links.length} linked environment(s)` });
   } catch (e) {
-    add({ name: "t3Links", status: "info", detail: `could not list linked environments: ${errorMessage(e)}` });
+    add({ name: "t3Links", status: "info", detail: "could not list linked environments (`t3 environment list` failed)" });
   }
 
   // 5. Effective limits.
   let size = "small";
   try {
     size = maxSize(env);
-  } catch (e) {
-    add({ name: "maxSize", status: "fail", detail: errorMessage(e), fix: "Set T3BOAT_MAX_SIZE to small, medium or large." });
+  } catch {
+        add({ name: "maxSize", status: "fail", detail: "T3BOAT_MAX_SIZE is not one of small, medium, large", fix: "Set T3BOAT_MAX_SIZE to small, medium or large." });
   }
   const settings = {
     allowedOwners: allowedOwners(env),

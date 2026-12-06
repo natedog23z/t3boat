@@ -40,7 +40,8 @@ import {
   DEFAULT_SIZE,
   type Size,
   displayRepo,
-  isCredentialEnvKey,
+  ENV_NAME_RE,
+  isCredentialEnvEntry,
   redactRepo,
   repoLabel,
   validateCreateInput,
@@ -452,9 +453,14 @@ export const FORWARD_ENV_WARNING =
   "Agents on a sandbox get AI credentials from boat's AI credentials proxy (dashboard: Agents & Proxying; `boat ai proxy on`) " +
   "or the boat environment. Unset T3BOAT_FORWARD_ENV; run `t3boat doctor` to check the setup.";
 
-/** `env` without credential-like keys (see `isCredentialEnvKey`). */
+/**
+ * `env` without credential-like names, secret-shaped values or invalid names (see `isCredentialEnvEntry`).
+ * A backstop: `validateCreateInput` already rejects such input before any boat call.
+ */
 function withoutCredentials(env: Record<string, string> | undefined): Record<string, string> {
-  return Object.fromEntries(Object.entries(env ?? {}).filter(([k]) => !isCredentialEnvKey(k)));
+  return Object.fromEntries(
+    Object.entries(env ?? {}).filter(([k, v]) => typeof v === "string" && ENV_NAME_RE.test(k) && !isCredentialEnvEntry(k, v)),
+  );
 }
 
 /**

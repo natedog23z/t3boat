@@ -9,17 +9,31 @@ import { REF_RE, SHA_RE, SIZES } from "./guards.ts";
 import { formatDoctor, runDoctor } from "./doctor.ts";
 import { errorMessage, redact, redactedText } from "./redact.ts";
 import { type ManagedSandbox, SandboxManager } from "./sandboxes.ts";
+import { LocalT3 } from "./t3local.ts";
 
 const log = (msg: string) => process.stderr.write(`[t3boat] ${redact(msg)}\n`);
 
-const apiKey = process.env.BOAT_API_KEY;
-if (!apiKey) {
-  log("BOAT_API_KEY is not set. Create one with `boat api-key create t3boat --preset ci`.");
+// Node prints uncaught errors raw: log them redacted, then exit as Node would have.
+const die = (e: unknown) => {
+  log(`fatal: ${errorMessage(e)}`);
   process.exit(1);
-}
+};
+process.on("uncaughtException", die);
+process.on("unhandledRejection", die);
+
+const NO_KEY = "BOAT_API_KEY is not set. Create one with `boat api-key create t3boat --preset ci` and restart t3boat; boat_doctor checks the setup.";
+const apiKey = process.env.BOAT_API_KEY;
 const intervalSeconds = Number(process.env.T3BOAT_REAP_INTERVAL_SECONDS ?? 60) || 60;
-const boatClient = new BoatClient(apiKey, process.env.BOAT_API_BASE);
-const manager = new SandboxManager(boatClient, { reapIntervalSeconds: intervalSeconds, warn: log });
+// Without a key the server still starts, so boat_doctor can report the missing key; every other tool
+// answers with NO_KEY, and no reaper or GC runs.
+const boatClient = apiKey ? new BoatClient(apiKey, process.env.BOAT_API_BASE) : undefined;
+const manager = boatClient ? new SandboxManager(boatClient, { reapIntervalSeconds: intervalSeconds, warn: log }) : undefined;
+if (!manager) log(NO_KEY);
+/** The manager, or a clear error when BOAT_API_KEY is missing. */
+function mgr(): SandboxManager {
+  if (!manager) throw new Error(NO_KEY);
+  return manager;
+}
 
 function currentRepoOrigin(): string | undefined {
   try {
@@ -79,6 +93,15 @@ const server = new McpServer(
   },
 );
 
+// The SDK builds error results itself for input-validation failures (zod messages echo the bad value),
+// unknown tools and uncaught handler errors, all through McpServer#createToolError. Route that through the
+// redactor too, so no tool result bypasses it.
+if (typeof (McpServer.prototype as unknown as Record<string, unknown>).createToolError !== "function") {
+  throw new Error("t3boat: this MCP SDK has no McpServer#createToolError; tool errors could bypass redaction");
+}
+const sdk = server as unknown as { createToolError: (message: string) => { content: { type: "text"; text: string }[]; isError: true } };
+sdk.createToolError = (message: string) => ({ content: [{ type: "text", text: redact(String(message)) }], isError: true });
+
 server.registerTool(
   "boat_sandbox_create",
   {
@@ -128,6 +151,12 @@ server.registerTool(
         .describe("Broadest runtime mode agents here may use there. Default full-access."),
       size: z.enum(SIZES).optional().describe("boat machine size, capped by T3BOAT_MAX_SIZE (default small)."),
       boatEnvironment: z.string().optional().describe("boat environment (repos/secrets/credentials preset). Default: the account's base."),
+      env: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe(
+          "Extra plain env vars for the sandbox's T3 server (shell identifiers). Credentials are rejected (by name or by value): agents get AI credentials from boat's AI credentials proxy.",
+        ),
       keepAlive: z.boolean().optional().describe("Renew the TTL even while idle, up to the ceiling (then it parks)."),
     },
   },
@@ -144,7 +173,7 @@ server.registerTool(
     };
     try {
       const repo = args.repo === "none" ? undefined : (args.repo ?? currentRepoOrigin());
-      const s = await manager.create({ ...args, repo }, progress);
+      const s = await mgr().create({ ...args, repo }, progress);
       return text({
         ...summary(s),
         next: `delegate_task with target.environmentId="${s.environmentId}". ${s.keepAlive ? "It is renewed until its ceiling" : "Once idle it parks at its TTL"}; parked sandboxes are deleted after the GC grace period.`,
@@ -165,9 +194,9 @@ server.registerTool(
   },
   async ({ refresh }) => {
     try {
-      const all = manager.list();
-      if (refresh !== false) await Promise.all(all.filter((s) => s.phase === "ready").map((s) => manager.refresh(s).catch(() => {})));
-      const orphans = await manager.orphans().catch(() => []);
+      const all = mgr().list();
+      if (refresh !== false) await Promise.all(all.filter((s) => s.phase === "ready").map((s) => mgr().refresh(s).catch(() => {})));
+      const orphans = await mgr().orphans().catch(() => []);
       return text({ sandboxes: all.map(summary), ...(orphans.length ? { untrackedBoatSandboxes: orphans } : {}) });
     } catch (e) {
       return fail(e);
@@ -190,7 +219,7 @@ server.registerTool(
   },
   async ({ id, force }) => {
     try {
-      const s = await manager.destroy(id, { force: force === true });
+      const s = await mgr().destroy(id, { force: force === true });
       return text(`Destroyed ${s.name} (${s.sandboxId}${s.environmentId ? `, environment ${s.environmentId}` : ""}).`);
     } catch (e) {
       return fail(e);
@@ -210,15 +239,20 @@ server.registerTool(
     },
   },
   async ({ id, ...patch }) => {
-    const s = manager.find(id);
-    if (!s) return fail(`no managed sandbox ${id}`);
-    manager.update(s, {
-      ...(patch.keepAlive !== undefined ? { keepAlive: patch.keepAlive } : {}),
-      ...(patch.idleMinutes !== undefined ? { idleMinutes: patch.idleMinutes } : {}),
-      lastBusyAt: new Date().toISOString(),
-    });
-    await manager.refresh(s).catch(() => {});
-    return text(summary(s));
+    try {
+      const m = mgr();
+      const s = m.find(id);
+      if (!s) return fail(`no managed sandbox ${id}`);
+      m.update(s, {
+        ...(patch.keepAlive !== undefined ? { keepAlive: patch.keepAlive } : {}),
+        ...(patch.idleMinutes !== undefined ? { idleMinutes: patch.idleMinutes } : {}),
+        lastBusyAt: new Date().toISOString(),
+      });
+      await m.refresh(s).catch(() => {});
+      return text(summary(s));
+    } catch (e) {
+      return fail(e);
+    }
   },
 );
 
@@ -235,7 +269,7 @@ server.registerTool(
   },
   async ({ id, command, timeoutSeconds }) => {
     try {
-      return text(await manager.exec(id, command, timeoutSeconds ?? 60));
+      return text(await mgr().exec(id, command, timeoutSeconds ?? 60));
     } catch (e) {
       return fail(e);
     }
@@ -259,7 +293,7 @@ server.registerTool(
     try {
       const report = await runDoctor({
         boat: boatClient,
-        t3: manager.t3,
+        t3: manager?.t3 ?? new LocalT3(),
         env: process.env,
         strict: strict === true || process.env.T3BOAT_DOCTOR_STRICT === "1",
       });
@@ -271,14 +305,16 @@ server.registerTool(
 );
 
 const intervalMs = intervalSeconds * 1000;
-const timer = setInterval(() => void manager.reap(log), intervalMs);
-timer.unref();
-void manager.reap(log);
-// The GC (deletes parked sandboxes after the grace period) runs on its own slow cadence; the state dir's
-// gc lock and gc.json stamp make it one pass per interval across every manager on this machine.
-const gcTimer = setInterval(() => void manager.gc(log).catch((e) => log(`GC failed: ${errorMessage(e)}`)), Math.min(manager.gcIntervalMinutes, 15) * 60_000);
-gcTimer.unref();
-void manager.gc(log).catch((e) => log(`GC failed: ${errorMessage(e)}`));
+if (manager) {
+  const timer = setInterval(() => void manager.reap(log), intervalMs);
+  timer.unref();
+  void manager.reap(log);
+  // The GC (deletes parked sandboxes after the grace period) runs on its own slow cadence; the state dir's
+  // gc lock and gc.json stamp make it one pass per interval across every manager on this machine.
+  const gcTimer = setInterval(() => void manager.gc(log).catch((e) => log(`GC failed: ${errorMessage(e)}`)), Math.min(manager.gcIntervalMinutes, 15) * 60_000);
+  gcTimer.unref();
+  void manager.gc(log).catch((e) => log(`GC failed: ${errorMessage(e)}`));
+}
 
 await server.connect(new StdioServerTransport());
-log(`ready; managing ${manager.list().length} sandbox(es), reaping every ${intervalMs / 1000}s`);
+log(manager ? `ready; managing ${manager.list().length} sandbox(es), reaping every ${intervalMs / 1000}s` : "ready without BOAT_API_KEY: only boat_doctor works");

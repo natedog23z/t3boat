@@ -112,6 +112,24 @@ describe("runDoctor", () => {
     assert.ok(!JSON.stringify(r).includes(KEY));
   });
 
+  it("reports status codes and fixed messages, never upstream text (emails, bodies)", async () => {
+    const email = "someone.private@example.com";
+    const r = await runDoctor({
+      boat: boat({
+        ping: async () => {},
+        proxy: async () => Promise.reject(new BoatError(500, "internal", `account ${email} is suspended: contact billing`, false)),
+      }),
+      t3: { ...new FakeT3(), cli: "fake-t3", home: "/x", linkedEnvironmentsEnabled: () => true, version: async () => Promise.reject(new Error(`t3 crashed for ${email}`)), list: async () => Promise.reject(new Error(`list failed ${email}`)) },
+      env: { T3BOAT_MAX_SIZE: `huge-${email}` },
+    });
+    const all = JSON.stringify(r) + formatDoctor(r);
+    assert.ok(!all.includes(email) && !all.includes("suspended") && !all.includes("crashed"), all);
+    assert.match(r.checks.find((c) => c.name === "aiProxy")!.detail, /boat answered HTTP 500 internal/);
+    const r2 = await runDoctor({ boat: boat({ ping: async () => Promise.reject(new BoatError(502, `weird ${email}`, "x", false)) }), t3: new FakeT3(), env: {} });
+    assert.match(r2.checks.find((c) => c.name === "boatKeyAccepted")!.detail, /boat answered HTTP 502$/);
+    assert.ok(!JSON.stringify(r2).includes(email));
+  });
+
   it("fails when BOAT_API_KEY is missing", async () => {
     const r = await runDoctor({ boat: undefined, t3: new FakeT3(), env: {} });
     assert.equal(r.ok, false);

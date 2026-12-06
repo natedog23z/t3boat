@@ -1,4 +1,4 @@
-import { redact } from "./redact.ts";
+import { looksLikeSecret, redact } from "./redact.ts";
 
 // Input guards for sandbox creation. Everything here runs before a VM is created,
 // so a rejected request costs nothing and leaks nothing.
@@ -184,13 +184,38 @@ export function isCredentialEnvKey(name: string): boolean {
   );
 }
 
-/** Throws (naming the keys, never their values) when `env` holds credential-like keys. */
+/** A POSIX shell identifier: the only env names written to the VM's env file. */
+export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+/** True when an env entry must never reach a sandbox: a credential-like name or a secret-shaped value. */
+export function isCredentialEnvEntry(name: string, value: unknown): boolean {
+  return isCredentialEnvKey(name) || (typeof value === "string" && looksLikeSecret(value));
+}
+
+/**
+ * Throws, naming the keys and never their values, when `env` holds a credential-like key, a value shaped like
+ * a secret (boat, Anthropic, OpenAI or GitHub token, Bearer value, pairing credential, URL credentials) under
+ * any name, an invalid name, or a non-string value.
+ */
 export function assertNoCredentialEnv(env: Record<string, unknown> | undefined): void {
-  if (!env) return;
-  const bad = Object.keys(env).filter(isCredentialEnvKey);
-  if (bad.length) {
+  if (env === undefined) return;
+  if (env === null || typeof env !== "object" || Array.isArray(env)) throw new Error("env must be an object of NAME: value strings");
+  const safeName = (k: string) => (ENV_NAME_RE.test(k) ? redact(k) : "<invalid name>");
+  const badName = Object.keys(env).filter((k) => !ENV_NAME_RE.test(k));
+  if (badName.length) {
+    throw new Error(`env names must be shell identifiers ([A-Za-z_][A-Za-z0-9_]*); ${badName.length} name(s) are not`);
+  }
+  const notString = Object.entries(env).filter(([, v]) => typeof v !== "string").map(([k]) => safeName(k));
+  if (notString.length) throw new Error(`env values must be strings (${notString.join(", ")})`);
+  const byName = Object.keys(env).filter(isCredentialEnvKey);
+  const byValue = Object.entries(env).filter(([k, v]) => !isCredentialEnvKey(k) && looksLikeSecret(String(v))).map(([k]) => k);
+  if (byName.length || byValue.length) {
+    const parts = [
+      ...(byName.length ? [`credential-like names: ${byName.map(safeName).join(", ")}`] : []),
+      ...(byValue.length ? [`secret-shaped values under: ${byValue.map(safeName).join(", ")}`] : []),
+    ];
     throw new Error(
-      `env must not carry credentials (${bad.map((k) => redact(k)).join(", ")}): t3boat never sends local credentials to a sandbox. ` +
+      `env must not carry credentials (${parts.join("; ")}): t3boat never sends local credentials to a sandbox. ` +
         "AI credentials come from boat's AI credentials proxy (dashboard: Agents & Proxying; `boat ai proxy on`) or the boat environment's secrets.",
     );
   }
