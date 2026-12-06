@@ -185,3 +185,30 @@ describe("secret-shaped env values (any name)", () => {
     assert.equal(isCredentialEnvEntry("FOO", "someone@example.com"), false);
   });
 });
+
+describe("auth-scheme credentials in env (QA round 3)", () => {
+  const BASIC = "Basic dXNlcjpwYXNz";
+  for (const k of ["HTTP_AUTHORIZATION", "MY_AUTH", "DB_CREDENTIAL", "SESSION_COOKIE", "user_session", "PRIVATE_URL", "TLS_CERT", "PASSPHRASE", "SMTP_PASS"]) {
+    it(`${k} is credential-like (substring rule)`, () => assert.equal(isCredentialEnvKey(k), true));
+  }
+
+  for (const [what, env] of [
+    ["HTTP_AUTHORIZATION=Basic …", { HTTP_AUTHORIZATION: BASIC }],
+    ["a Basic value under a neutral name", { FOO: BASIC }],
+    ["a lower-case bearer value under a neutral name", { UPSTREAM: "bearer abc" }],
+    ["a Digest value", { FOO: 'Digest username="u"' }],
+  ] as const) {
+    it(`${what} is rejected and never reaches the payload or the env file`, async () => {
+      const { boat, manager } = setup();
+      await assert.rejects(manager.create({ name: "t", env: { ...env, PLAIN: "ok" } }), (e: Error) => {
+        assert.match(e.message, /env must not carry credentials/);
+        assert.ok(!e.message.includes("dXNlcjpwYXNz") && !e.message.includes("abc"), e.message);
+        return true;
+      });
+      assert.deepEqual(boat.calls, []);
+      assert.equal(boat.created.length, 0);
+      assert.deepEqual(envFileWrites(boat), []);
+      assert.ok(!sentToBoat(boat).includes("dXNlcjpwYXNz"));
+    });
+  }
+});

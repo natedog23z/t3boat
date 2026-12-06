@@ -1,4 +1,4 @@
-import { looksLikeSecret, redact } from "./redact.ts";
+import { CREDENTIAL_NAMES, isCredentialName, looksLikeSecret, redact } from "./redact.ts";
 
 // Input guards for sandbox creation. Everything here runs before a VM is created,
 // so a rejected request costs nothing and leaks nothing.
@@ -160,29 +160,14 @@ export function validateCreateInput(input: GuardedInput, env: NodeJS.ProcessEnv 
  * Env names that hold local credentials. None of them may reach a sandbox by any path: AI credentials
  * come from boat's AI credentials proxy (placeholders) or the boat environment, never from this machine.
  */
-export const CREDENTIAL_ENV_NAMES = [
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "OPENAI_API_KEY",
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "BOAT_API_KEY",
-] as const;
-const CREDENTIAL_ENV_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|_KEY|CREDENTIALS?)$/i;
-/** Prefixes reserved for provider logins (Codex auth, Claude Code OAuth) and proxy routing. */
-const CREDENTIAL_ENV_PREFIX_RE = /^(CODEX_|CLAUDE_CODE_OAUTH|ANTHROPIC_|OPENAI_)/i;
+export const CREDENTIAL_ENV_NAMES = CREDENTIAL_NAMES;
 
-/** True when an env var name looks like it carries a credential. */
-export function isCredentialEnvKey(name: string): boolean {
-  const k = name.trim();
-  return (
-    (CREDENTIAL_ENV_NAMES as readonly string[]).includes(k.toUpperCase()) ||
-    CREDENTIAL_ENV_RE.test(k) ||
-    CREDENTIAL_ENV_PREFIX_RE.test(k) ||
-    /OAUTH|AUTH_TOKEN/i.test(k)
-  );
-}
+/**
+ * True when an env var name looks like it carries a credential: the shared rule in `isCredentialName` (exact
+ * provider names; endings TOKEN, SECRET, PASSWORD, API_KEY, _KEY; AUTH, CREDENTIAL, COOKIE, SESSION, PRIVATE,
+ * CERT or PASS anywhere; CODEX_/ANTHROPIC_/OPENAI_ prefixes).
+ */
+export const isCredentialEnvKey = (name: string): boolean => isCredentialName(name);
 
 /** A POSIX shell identifier: the only env names written to the VM's env file. */
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;

@@ -26,7 +26,7 @@ describe("redact", () => {
     ["a https://u:1@h.example/x b http://v:2@k.example c", "a https://h.example/x b http://k.example c"],
     ["remote: user:s3cret@github.com:acme/x.git", `remote: user:${MASK}@github.com:acme/x.git`],
     ["x-access-token:abc123@github.com", `x-access-token:${MASK}@github.com`],
-    [`Authorization: token ${GHP}`, `Authorization: token ${MASK}`],
+    [`Authorization: token ${GHP}`, `Authorization: ${MASK}`],
     [`pat=${PAT} end`, `pat=${MASK} end`],
     ["gho_abcdefghijklmnopqrstuvwx ghs_abcdefghijklmnopqrstuvwx ghu_abcdefghijklmnopqrstuvwx", `${MASK} ${MASK} ${MASK}`],
   ];
@@ -63,8 +63,8 @@ describe("redact: credential shapes (auth hardening)", () => {
   const masked: [string, string, string][] = [
     ["boat key", `boat 401 for key ${BOAT}`, `boat 401 for key ${MASK}`],
     ["legacy box key", `key=${BOX}`, `key=${MASK}`],
-    ["Authorization: Bearer", `Authorization: Bearer ${BOAT}`, `Authorization: Bearer ${MASK}`],
-    ["Authorization: Bearer opaque", "authorization: Bearer abc.def-ghi_jkl", `authorization: Bearer ${MASK}`],
+    ["Authorization: Bearer", `Authorization: Bearer ${BOAT}`, `Authorization: ${MASK}`],
+    ["Authorization: Bearer opaque", "authorization: Bearer abc.def-ghi_jkl", `authorization: ${MASK}`],
     ["bare Bearer", "sent Bearer abcdefgh12345678 to boat", `sent Bearer ${MASK} to boat`],
     ["Anthropic API key", `x ${ANT} y`, `x ${MASK} y`],
     ["Claude OAuth token", `token ${OAT}`, `token ${MASK}`],
@@ -74,9 +74,9 @@ describe("redact: credential shapes (auth hardening)", () => {
     ["quoted env line", "export ANTHROPIC_API_KEY='abc def'", `export ANTHROPIC_API_KEY=${MASK}`],
     ["GH_TOKEN env line", 'GH_TOKEN="abc"', `GH_TOKEN=${MASK}`],
     ["BOAT_API_KEY env line", "BOAT_API_KEY: abc123", `BOAT_API_KEY: ${MASK}`],
-    ["custom secret env line", "DB_PASSWORD=hunter2 NODE_ENV=prod", `DB_PASSWORD=${MASK} NODE_ENV=prod`],
-    ["pairing JSON", `{"id":"p_1","credential":"${PAIR}","expiresAt":"2026-12-06T00:00:00Z"}`, `{"id":"p_1","credential":"${MASK}","expiresAt":"2026-12-06T00:00:00Z"}`],
-    ["pairing JSON (pretty)", `{\n  "pairingCode": "${PAIR}",\n  "label": "t3boat x"\n}`, `{\n  "pairingCode": "${MASK}",\n  "label": "t3boat x"\n}`],
+    ["custom secret env line", "NODE_ENV=prod DB_PASSWORD=hunter2 NODE_ENV=prod", `NODE_ENV=prod DB_PASSWORD=${MASK}`],
+    ["pairing JSON", `{"id":"p_1","credential":"${PAIR}","expiresAt":"2026-12-06T00:00:00Z"}`, `{"id":"p_1","credential":${MASK}`],
+    ["pairing JSON (pretty)", `{\n  "pairingCode": "${PAIR}",\n  "label": "t3boat x"\n}`, `{\n  "pairingCode": ${MASK}\n  "label": "t3boat x"\n}`],
     ["pairing URL fragment", `open https://h.example/pair#token=${PAIR}`, `open https://h.example/pair#token=${MASK}`],
     ["pairing URL query", `https://h.example/pair?code=${PAIR}&x=1`, `https://h.example/pair?code=${MASK}&x=1`],
     ["--pairing-code arg", `t3 environment link https://h.example --pairing-code ${PAIR} --access auto`, `t3 environment link https://h.example --pairing-code ${MASK} --access auto`],
@@ -142,15 +142,15 @@ describe("t3local subprocess errors", () => {
 describe("redact: assignment values (QA round 2)", () => {
   const cases: [string, string, string][] = [
     ["backslash in an unquoted value", String.raw`DB_PASSWORD=abc\def`, `DB_PASSWORD=${MASK}`],
-    ["escaped space", String.raw`DB_PASSWORD=abc\ def tail`, `DB_PASSWORD=${MASK} tail`],
+    ["escaped space", String.raw`DB_PASSWORD=abc\ def tail`, `DB_PASSWORD=${MASK}`],
     ["trailing backslash", "DB_PASSWORD=abc\\", `DB_PASSWORD=${MASK}`],
-    ["double-quoted with escapes", String.raw`DB_PASSWORD="a\"b\\c d" next`, `DB_PASSWORD=${MASK} next`],
-    ["single-quoted with spaces", "API_KEY='a b c' next", `API_KEY=${MASK} next`],
+    ["double-quoted with escapes", String.raw`DB_PASSWORD="a\"b\\c d" next`, `DB_PASSWORD=${MASK}`],
+    ["single-quoted with spaces", "API_KEY='a b c' next", `API_KEY=${MASK}`],
     ["unterminated quote runs to end of line", 'DB_PASSWORD="abc def\nnext', `DB_PASSWORD=${MASK}\nnext`],
-    ["= inside the value", "DB_PASSWORD=a=b=c NODE_ENV=prod", `DB_PASSWORD=${MASK} NODE_ENV=prod`],
-    ["commas and semicolons", "DB_PASSWORD=a,b;c end", `DB_PASSWORD=${MASK} end`],
-    ["JSON-escaped quotes", String.raw`"x": "GH_TOKEN=\"abc\" y"`, String.raw`"x": "GH_TOKEN=*** y"`],
-    ["JSON value with escapes", String.raw`{"password":"a\"b\\c"}`, `{"password":"${MASK}"}`],
+    ["= inside the value", "DB_PASSWORD=a=b=c NODE_ENV=prod", `DB_PASSWORD=${MASK}`],
+    ["commas and semicolons", "DB_PASSWORD=a,b;c end", `DB_PASSWORD=${MASK}`],
+    ["JSON-escaped quotes", String.raw`"x": "GH_TOKEN=\"abc\" y"`, String.raw`"x": "GH_TOKEN=***`],
+    ["JSON value with escapes", String.raw`{"password":"a\"b\\c"}`, `{"password":${MASK}`],
   ];
   for (const [name, input, want] of cases) it(`masks ${name}`, () => assert.equal(redact(input), want));
 });
@@ -194,4 +194,50 @@ describe("redact: linear time", () => {
       assert.ok(ms < 500, `${name}: ${ms.toFixed(0)} ms`);
     });
   }
+});
+
+describe("redact: credential assignments are masked to the end of the line (QA round 3)", () => {
+  const cases: [string, string, string][] = [
+    ["apostrophe", "DB_PASSWORD=it's-secret", `DB_PASSWORD=${MASK}`],
+    ["space", "DB_PASSWORD=two words", `DB_PASSWORD=${MASK}`],
+    ["quotes and backslash mix", String.raw`API_KEY="a'b" 'c"d' e\f`, `API_KEY=${MASK}`],
+    ["trailing comment", "GH_TOKEN=abc # set by ci", `GH_TOKEN=${MASK}`],
+    ["PASSWORD=a b' c", "PASSWORD=a b' c", `PASSWORD=${MASK}`],
+    ["lower-case name with =", "db_password=x y", `db_password=${MASK}`],
+    ["YAML key at line start", "  password: hunter2 tail", `  password: ${MASK}`],
+    ["header name", "X-Api-Key: abc def", `X-Api-Key: ${MASK}`],
+    ["JSON key", '{"session": "a b", "x": 1}', `{"session": ${MASK}`],
+    ["only that line", "SESSION_ID=a b\nnext line", "SESSION_ID=***\nnext line"],
+    ["HTTP_AUTHORIZATION", "HTTP_AUTHORIZATION=Basic dXNlcjpwYXNz", `HTTP_AUTHORIZATION=${MASK}`],
+    ["COOKIE", "COOKIE=sid=abc; theme=dark", `COOKIE=${MASK}`],
+  ];
+  for (const [name, input, want] of cases) it(`masks ${name}`, () => assert.equal(redact(input.replace(/\\n/g, "\n")), want.replace(/\\n/g, "\n")));
+
+  it("PASSWORD=a b' c leaves neither b nor c", () => {
+    const out = redact("PASSWORD=a b' c");
+    assert.ok(!/\bb\b/.test(out.slice("PASSWORD=".length)) && !out.includes(" c"), out);
+  });
+
+  it("leaves neutral assignments and prose", () => {
+    for (const k of ["NODE_ENV=prod", "status: ok", "see https://example.com/a?x=1", "tests: 5 failed"]) assert.equal(redact(k), k);
+  });
+});
+
+describe("redact: HTTP auth schemes", () => {
+  const masked: [string, string][] = [
+    ["Basic dXNlcjpwYXNz", `Basic ${MASK}`],
+    ["got Bearer abcdefgh12345678 back", `got Bearer ${MASK} back`],
+    ["Token AbCdEfGhIjKl", `Token ${MASK}`],
+    ["Negotiate YIIGhgYJKoZIhvcSAQICAQ==", `Negotiate ${MASK}`],
+    ['Digest username="u", response="abc"', `Digest ${MASK}`],
+  ];
+  for (const [input, want] of masked) it(`masks ${JSON.stringify(input)}`, () => assert.equal(redact(input), want));
+  for (const k of ["token expired", "Basic authentication is off", "the bearer of bad news"]) {
+    it(`leaves ${JSON.stringify(k)}`, () => assert.equal(redact(k), k));
+  }
+  it("looksLikeSecret: any value starting with an auth scheme", async () => {
+    const { looksLikeSecret } = await import("../src/redact.ts");
+    for (const v of ["Basic dXNlcjpwYXNz", "bearer x", "Digest a=b", "Token t", "negotiate abc"]) assert.equal(looksLikeSecret(v), true, v);
+    assert.equal(looksLikeSecret("basically fine"), false);
+  });
 });

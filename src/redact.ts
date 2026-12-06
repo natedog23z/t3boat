@@ -34,32 +34,108 @@ const TOKENS: RegExp[] = [
 ];
 
 /** `Authorization: <scheme> <credential>` header lines. */
-const AUTH_HEADER = /\b(Authorization\s{0,8}:\s{0,8})(?:([A-Za-z]{1,32})(\s{1,8})(?=[^\s'",]))?([^\s'",]+)/gi;
-/** A bare `Bearer <token>`. */
-const BEARER = /\b(Bearer\s{1,8})(?!\*\*\*)[A-Za-z0-9._~+/=-]{8,}/gi;
+const AUTH_HEADER = /\b(Authorization\s{0,8}:\s{0,8})(?:([A-Za-z]{1,32})(\s{1,8})(?=[^\s'",\\]))?([^\s'",\\]+)/gi;
+/**
+ * HTTP auth schemes followed by a credential: `Basic dXNlcjpwYXNz`, `Bearer …`, `Token …`, `Negotiate …`. In free
+ * text the credential must look like one (a digit, a token68 symbol, or mixed case), so prose such as "token
+ * expired" or "Basic authentication" stays readable. `Digest k=v, …` parameters are masked to the end of the line.
+ */
+const AUTH_SCHEME = /\b(Basic|Bearer|Token|Negotiate)(\s{1,8})(?!\*\*\*)([A-Za-z0-9._~+/=-]{8,})/gi;
+const DIGEST = /\b(Digest\s{1,8})(?=[A-Za-z]{1,32}=)(?!\*\*\*)[^\n]*/gi;
+const credentialLike = (t: string) => /[0-9._~+/=-]/.test(t) || (/[a-z]/.test(t) && /[A-Z]/.test(t));
+/** A value that starts with an HTTP auth scheme and a credential (env guard: always a secret). */
+const AUTH_SCHEME_VALUE = /^\s*(?:Basic|Bearer|Digest|Token|Negotiate)\s+\S/i;
 /** `x-access-token:<token>@` (git credential URLs and helpers). */
 const X_ACCESS_TOKEN = /\bx-access-token:[^\s@]*@?/gi;
 
-const CREDENTIAL_SUFFIX = String.raw`(?:token|secret|password|passwd|credentials?|api[_-]?key|private[_-]?key|access[_-]?key|_key|pairing[_-]?code|authorization)`;
+// ---- credential-like names -----------------------------------------------------------------------
+// One rule for env guard names (src/guards.ts), object keys (redactDeep) and `NAME=value` text.
+
+/** Exact names that hold local credentials. */
+export const CREDENTIAL_NAMES = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "OPENAI_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "BOAT_API_KEY",
+] as const;
+/** Name endings that mark a credential. */
+const CREDENTIAL_SUFFIX_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|_KEY|PAIRING_?CODE)$/i;
+/** Substrings that mark a credential anywhere in a name (AUTH covers OAUTH/AUTHORIZATION, PASS covers PASSWORD). */
+const CREDENTIAL_SUBSTRING_RE = /AUTH|CREDENTIAL|COOKIE|SESSION|PRIVATE|CERT|PASS/i;
+/** Prefixes reserved for provider logins (Codex auth, Claude Code OAuth) and proxy routing. */
+const CREDENTIAL_PREFIX_RE = /^(CODEX_|CLAUDE_CODE_OAUTH|ANTHROPIC_|OPENAI_)/i;
+
+/** True when a name (env var, object key, header, `NAME=` in text) looks like it holds a credential. */
+export function isCredentialName(name: string): boolean {
+  const k = name.trim().replace(/[-.]/g, "_");
+  if (!k || k.length > 128) return false;
+  return (
+    (CREDENTIAL_NAMES as readonly string[]).includes(k.toUpperCase()) ||
+    CREDENTIAL_SUFFIX_RE.test(k) ||
+    CREDENTIAL_SUBSTRING_RE.test(k) ||
+    CREDENTIAL_PREFIX_RE.test(k)
+  );
+}
+
 /** Object keys whose (string) values are masked by `redactDeep`. */
-export const CREDENTIAL_KEY_RE = new RegExp(String.raw`^[A-Za-z0-9_.-]{0,128}?${CREDENTIAL_SUFFIX}$`, "i");
+export const CREDENTIAL_KEY_RE = { test: (k: string) => isCredentialName(k) };
 
 /**
- * A credential value after `=`/`:`: a complete double- or single-quoted string (escapes included), else an
- * unterminated quote to the end of the line, else an unquoted run where a backslash escapes the next character
- * (so `pa\ss` or `pa\"ss` is masked whole). A value that is already the mask is left alone.
+ * Candidate assignments in text: an optionally quoted name, then `=` or `:`. Names start a run (lookbehind) and
+ * are bounded, so the scan is linear. `maskAssignments` decides per match and masks to the end of the line.
  */
-const ASSIGNED_VALUE = String.raw`(?!\*\*\*)(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|["'][^\n]*|(?:[^\s"'\\]|\\[^\n]?)+)`;
-/** `NAME=value` / `NAME: value` for credential-like env names (upper case, as env vars are). */
-const ENV_ASSIGN = new RegExp(
-  String.raw`(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]{0,127}?(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|API_KEY|_KEY|PAIRING_CODE))(?![A-Za-z0-9_])(\s{0,8}[=:]\s{0,8})${ASSIGNED_VALUE}`,
-  "g",
-);
-/** `"credential": "value"` and the like in JSON or JS-ish text (e.g. `t3 auth pairing create --json`). */
-const JSON_ASSIGN = new RegExp(
-  String.raw`(["']?)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}?${CREDENTIAL_SUFFIX})\1(\s{0,8}:\s{0,8})(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|"[^\n]*)`,
-  "gi",
-);
+const ASSIGNMENT = /(?<![A-Za-z0-9_.-])(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,127})\1([ \t]{0,8})([=:])([ \t]{0,8})/g;
+
+/**
+ * Masks everything after `NAME=` / `NAME:` / `"name": ` to the end of the line, for credential-like names. No
+ * value parsing: quotes, apostrophes, spaces, backslashes and comments in the value are all masked (the rest of
+ * that line is over-masked on purpose). `=` always counts; `:` counts for quoted keys (JSON), upper-case env names,
+ * hyphenated header names, keys at the start of a line (YAML, headers), or when a quoted value follows.
+ * A value that is already the mask is left alone.
+ */
+function maskAssignments(text: string): string {
+  let out = "";
+  let last = 0;
+  ASSIGNMENT.lastIndex = 0;
+  for (let m = ASSIGNMENT.exec(text); m; m = ASSIGNMENT.exec(text)) {
+    const [whole, quote, name, , sep] = m;
+    const end = m.index + whole.length;
+    const skip = () => {
+      // Continue right after the name, so a later name on the same line is still seen.
+      ASSIGNMENT.lastIndex = m!.index + quote!.length + name!.length;
+    };
+    if (!isCredentialName(name!)) {
+      skip();
+      continue;
+    }
+    const rest = text.slice(end, end + 4);
+    if (sep === ":") {
+      let i = m.index - 1;
+      while (i >= 0 && (text[i] === " " || text[i] === "\t")) i--;
+      const atLineStart = i < 0 || text[i] === "\n";
+      const ok = quote !== "" || /^[A-Z][A-Z0-9_]*$/.test(name!) || name!.includes("-") || atLineStart || /^["']/.test(rest);
+      // `scheme://` is a URL, not an assignment.
+      if (!ok || rest.startsWith("//")) {
+        skip();
+        continue;
+      }
+    }
+    let eol = text.indexOf("\n", end);
+    if (eol < 0) eol = text.length;
+    if (eol === end || /^["']?\*\*\*/.test(rest)) {
+      skip();
+      continue;
+    }
+    out += text.slice(last, end) + MASK;
+    last = eol;
+    ASSIGNMENT.lastIndex = eol;
+  }
+  return out + text.slice(last);
+}
+
 /** `--pairing-code X`, `--token=X`, `--password X` style CLI flags. */
 const CLI_FLAG = /(--(?:pairing-code|token|password|secret|api-key|credential)(?:=|\s{1,8}))(?!\*\*\*)[^\s'"]+/gi;
 /** Secret-looking URL query/fragment params, e.g. a pairing URL `…#token=…` or `?code=…`. */
@@ -75,13 +151,13 @@ function redactSecrets(text: string): string {
   let out = text.replace(URL_USERINFO, "$1").replace(SCP_SECRET, `$1$2:${MASK}@`);
   out = out.replace(X_ACCESS_TOKEN, (m) => `x-access-token:${MASK}${m.endsWith("@") ? "@" : ""}`);
   for (const re of TOKENS) out = out.replace(re, MASK);
-  return out
-    .replace(JSON_ASSIGN, (_m, q: string, name: string, sep: string) => `${q}${name}${q}${sep}"${MASK}"`)
-    .replace(ENV_ASSIGN, `$1$2${MASK}`)
+  out = out
     .replace(CLI_FLAG, `$1${MASK}`)
     .replace(URL_PARAM, `$1${MASK}`)
     .replace(AUTH_HEADER, (_m, head: string, scheme = "", gap = "") => `${head}${scheme}${gap}${MASK}`)
-    .replace(BEARER, `$1${MASK}`);
+    .replace(DIGEST, `$1${MASK}`)
+    .replace(AUTH_SCHEME, (m, scheme: string, gap: string, cred: string) => (credentialLike(cred) ? `${scheme}${gap}${MASK}` : m));
+  return maskAssignments(out);
 }
 
 /** Removes URL credentials and masks token-shaped strings, credential values and email addresses in `text`. */
@@ -90,11 +166,12 @@ export function redact(text: string): string {
 }
 
 /**
- * True when `value` contains something shaped like a secret (boat, Anthropic, OpenAI or GitHub token, a
- * Bearer/Authorization value, URL credentials, a credential assignment or a pairing credential).
+ * True when `value` contains something shaped like a secret (boat, Anthropic, OpenAI or GitHub token, a value
+ * starting with an HTTP auth scheme such as `Basic …`, URL credentials, a credential assignment or a pairing
+ * credential).
  */
 export function looksLikeSecret(value: string): boolean {
-  return redactSecrets(value) !== value;
+  return AUTH_SCHEME_VALUE.test(value) || redactSecrets(value) !== value;
 }
 
 /** `text` with each literal secret replaced by MASK, then `redact`ed. For secrets of unknown shape (pairing codes). */

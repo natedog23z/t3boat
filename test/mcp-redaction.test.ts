@@ -112,7 +112,9 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
     assert.equal(r.isError, undefined, out);
     for (const s of allSecrets) assert.ok(!out.includes(s), `leaked ${s.slice(0, 12)}…: ${out}`);
     assert.match(out, /CLAUDE_CODE_OAUTH_TOKEN=\*\*\*/);
-    assert.match(out, /\\"credential\\":\\"\*\*\*\\"/);
+    assert.match(out, /\\"credential\\":\*\*\*/);
+    // JSON escaping survives redaction
+    assert.doesNotThrow(() => JSON.parse(out));
   });
 
   it("errors that echo input", async () => {
@@ -162,6 +164,8 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
     for (const [what, env] of [
       ["a credential name", { CLAUDE_CODE_OAUTH_TOKEN: OAT }],
       ["a secret-shaped value under an ordinary name", { FOO: OAT }],
+      ["HTTP_AUTHORIZATION with a Basic credential", { HTTP_AUTHORIZATION: `Basic ${OAT}` }],
+      ["a Basic credential under a neutral name", { UPSTREAM: "Basic dXNlcjpwYXNz" }],
     ] as const) {
       it(what, async () => {
         const before = creates(requests).length;
@@ -169,7 +173,7 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
         const out = textOf(r);
         assert.equal(r.isError, true, out);
         assert.match(out, /env must not carry credentials/);
-        assert.ok(!out.includes(OAT), out);
+        assert.ok(!out.includes(OAT) && !out.includes("dXNlcjpwYXNz"), out);
         assert.equal(creates(requests).length, before, "a sandbox create reached boat");
       });
     }

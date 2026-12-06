@@ -81,11 +81,14 @@ Without it the VM holds your real keys and sign-ins. `t3boat doctor` checks the 
   only, never values); `doctor` fails until you unset it.
 - A create request's `env` (`boat_sandbox_create`'s `env` input: plain `NAME: value` strings for the sandbox's T3
   server) may not carry credentials, checked by name **and** by value:
-  - names: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_*`,
-    `GITHUB_TOKEN`, `GH_TOKEN`, `BOAT_API_KEY`, other `ANTHROPIC_*`/`OPENAI_*` names, anything with `OAUTH`, and any
-    name ending in `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `_KEY`;
-  - values, under any name: anything the redactor recognises as a secret (boat, Anthropic, OpenAI or GitHub token,
-    `Bearer`/`Authorization` value, pairing credential, URL credentials, a credential `NAME=value`).
+  - names (one rule, `isCredentialName` in `src/redact.ts`, shared with the redactor): `CLAUDE_CODE_OAUTH_TOKEN`,
+    `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `BOAT_API_KEY`; any
+    `CODEX_*`/`ANTHROPIC_*`/`OPENAI_*` name; any name ending in `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `_KEY`;
+    and any name containing `AUTH`, `CREDENTIAL`, `COOKIE`, `SESSION`, `PRIVATE`, `CERT` or `PASS`
+    (case-insensitive);
+  - values, under any name: any value starting with an HTTP auth scheme (`Basic`, `Bearer`, `Digest`, `Token`,
+    `Negotiate`, any case), and anything the redactor recognises as a secret (boat, Anthropic, OpenAI or GitHub
+    token, pairing credential, URL credentials, a credential `NAME=value`).
 
   Names must also be shell identifiers and values strings. Such a request is rejected, with an error that names
   the keys and never the values, before any boat call (no pacing slot, no create). The boat create payload and the
@@ -376,12 +379,15 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   and every state record. It strips userinfo from any `scheme://user[:pass]@host`
   in the text (whatever characters the password has) and masks:
   - `user:secret@host` scp forms and GitHub tokens (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`, `x-access-token:`);
-  - boat API keys (`boat_…`, older `box_…`) and `Authorization: <scheme> …` / `Bearer …` values;
+  - boat API keys (`boat_…`, older `box_…`) and `Authorization: <scheme> …` values;
   - Anthropic keys and Claude OAuth tokens (`sk-ant-…`, the shape of `CLAUDE_CODE_OAUTH_TOKEN`) and OpenAI keys
     (`sk-…`, `sk-proj-…`);
-  - `NAME=value` / `NAME: value` for credential-like env names (ending in `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`,
-    `_KEY`, …): the whole value, whether quoted (escapes included; an unterminated quote runs to the end of the
-    line) or unquoted (a backslash escapes the next character; `=`, `,` and `;` are part of the value);
+  - credential assignments: for any name the env guard treats as a credential (same rule, any case), everything
+    after `NAME=`, `"name": ` (JSON), `NAME:` (upper-case env names, `X-Header-Names`, keys at the start of a line)
+    is masked **to the end of the line**. The value is not parsed, so quotes, apostrophes, spaces, backslashes and
+    comments can't leave a suffix visible; the rest of that line is over-masked on purpose;
+  - HTTP auth schemes with their credential: `Basic …`, `Bearer …`, `Token …`, `Negotiate …` (when the credential
+    looks like one, so prose such as "token expired" stays) and `Digest k=v, …` to the end of the line;
   - T3 pairing credentials: `"credential"`/`"pairingCode"`/`"token"`-style JSON fields (the output of
     `t3 auth pairing create --json`), `--pairing-code` arguments, `code=`/`token=` URL parameters, and the literal
     pairing code in any error from a local `t3` subprocess;
