@@ -439,10 +439,12 @@ describe("projectSetupCommand", () => {
     assert.match(cmd, new RegExp(`fetch --quiet origin '${SHA}'`));
     assert.match(cmd, /echo "T3BOAT_HEAD=\$\(git -C '\/home\/user\/t3boat' rev-parse HEAD\)"/);
   });
-  it("verifies effective origin in the fresh-clone path before and after cloning", () => {
+  it("disables system/global git config and verifies effective origin after cloning", () => {
     const cmd = projectSetupCommand(REPO, "main", "/home/user/t3boat", SHA);
     const cloneIdx = cmd.indexOf("clone --quiet");
     assert.ok(cloneIdx > 0);
+    const beforeClone = cmd.slice(0, cloneIdx);
+    assert.match(beforeClone, /GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=\/dev\/null/);
     const afterClone = cmd.slice(cloneIdx);
     assert.match(afterClone, /remote get-url origin.*remote get-url --push --all origin.*T3BOAT_GUARD=origin-mismatch/);
   });

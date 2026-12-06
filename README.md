@@ -176,8 +176,8 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   finds it held skips). The lock has live-owner semantics: it is taken over only when its holder's pid is dead
   (same host) or it has not been refreshed for 6 hours; the holder refreshes it before every sandbox and again
   immediately before each DELETE (checking both its token on disk and that the 6-hour stale window has not elapsed),
-  and re-checks after each await so a holder that detects it lost or expired its lock stops without forgetting,
-  logging or counting the deletion. **Known residual risk:** two narrow file-lock races remain, and both only matter
+  and re-checks after the boat reads, the DELETE, and the post-DELETE unlink so a holder that detects it lost or
+  expired its lock stops without forgetting, logging or counting the deletion. **Known residual risk:** two narrow file-lock races remain, and both only matter
   after a 6-hour stall: (1) a pause between `refresh()` and sending `DELETE` can let a replacement take over before
   `DELETE` lands, and (2) `refresh()`'s check-then-rename can race a concurrent takeover right at the 6-hour boundary.
   Both are accepted residual risk because the sandbox was already eligible and `DELETE` is idempotent. It decides

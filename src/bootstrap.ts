@@ -87,11 +87,11 @@ export const NO_REDIRECTS = "http.followRedirects=false";
  * Clones the repo (with the same origin URL as locally, so T3 matches the project by repository identity),
  * checks out `ref` and/or `expectedSha`, prints `T3BOAT_HEAD=<sha>` with the real HEAD, and registers the project.
  *
- * - An existing checkout at `dir` is reused only if its effective `origin` fetch and push URLs equal `repo`;
- *   otherwise the step fails with `T3BOAT_GUARD=origin-mismatch`.
- * - A fresh clone probes git's URL rewrite config (`url.*.insteadOf` / `pushInsteadOf`) before cloning and
- *   verifies the cloned checkout's effective `origin` fetch and push URLs afterward; any rewrite or mismatch
- *   fails closed with `T3BOAT_GUARD=origin-mismatch`.
+ * - Runs git with system, global and env git config disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+ *   with an empty `HOME`/`XDG_CONFIG_HOME` fallback for git < 2.32) so ambient `url.*.insteadOf`, `pushInsteadOf`,
+ *   `includeIf` or `init.templateDir` cannot rewrite or hijack clone/fetch.
+ * - Both reused checkouts and fresh clones verify that the checkout's effective `origin` fetch and push URLs
+ *   equal `repo`; any mismatch fails closed with `T3BOAT_GUARD=origin-mismatch`.
  * - `ref` is resolved to a commit with `rev-parse --verify --end-of-options <ref>^{commit}` (remote branch first,
  *   then any local ref/tag/sha, then a fetch), and only that resolved commit is checked out, so a ref can never
  *   be read as a pathspec.
@@ -109,26 +109,31 @@ export function projectSetupCommand(
   // allowlisted URL clone a repo now owned by someone else. A redirect fails the step instead.
   const fetch = `git -c ${NO_REDIRECTS} -C ${sh(dir)} fetch --quiet`;
   const verify = (rev: string) => `${git} rev-parse --verify --quiet --end-of-options ${sh(`${rev}^{commit}`)}`;
-  // Verify the effective fetch and push origin URLs (git applies url.*.insteadOf / pushInsteadOf here).
+  // Verify the effective fetch and push origin URLs (catches repo-local url.*.insteadOf / pushInsteadOf too).
   const checkOrigin = (target: string) =>
     `[ -d ${target}/.git ] &&` +
     ` [ "$(git -C ${target} remote get-url origin 2>/dev/null)" = ${sh(repo)} ] &&` +
     ` [ "$(git -C ${target} remote get-url --all origin 2>/dev/null)" = ${sh(repo)} ] &&` +
     ` [ "$(git -C ${target} remote get-url --push --all origin 2>/dev/null)" = ${sh(repo)} ]`;
-  // Probe git's active config before cloning so url.*.insteadOf / pushInsteadOf cannot rewrite the clone URL
-  // (e.g. https -> ssh or another owner) while keeping credential helpers intact for private https repos.
-  const preCloneCheck =
-    `{ t3b_p=$(mktemp -d) && {` +
-    ` git init -q "$t3b_p" 2>/dev/null &&` +
-    ` git -C "$t3b_p" remote add origin ${sh(repo)} 2>/dev/null &&` +
-    ` ${checkOrigin('"$t3b_p"')};` +
-    ` t3b_ok=$?; rm -rf "$t3b_p"; [ "$t3b_ok" = 0 ]; } ||` +
-    ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: git config rewrites the requested repo URL" >&2; false; }; }`;
+  // Switch off system, global and env git config so user/system url.*.insteadOf, pushInsteadOf,
+  // conditional includeIf or init.templateDir cannot load during clone or fetch. For git < 2.32
+  // (before GIT_CONFIG_GLOBAL existed), point HOME and XDG_CONFIG_HOME at an empty temp dir until
+  // `t3 project add` runs.
+  const noGitConfig =
+    `{ unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR;` +
+    ` export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null;` +
+    ` t3b_home="$HOME"; t3b_empty=;` +
+    ` t3b_gv=$(git --version 2>/dev/null | sed -n 's/^git version \\([0-9]*\\.[0-9]*\\).*/\\1/p');` +
+    ` t3b_gma=\${t3b_gv%%.*}; t3b_gmi=\${t3b_gv#*.}; t3b_gmi=\${t3b_gmi%%.*};` +
+    ` if ! { [ "\${t3b_gma:-0}" -gt 2 ] || { [ "\${t3b_gma:-0}" -eq 2 ] && [ "\${t3b_gmi:-0}" -ge 32 ]; }; }; then` +
+    ` t3b_empty=$(mktemp -d) || exit 1; trap 'rm -rf "$t3b_empty"' EXIT;` +
+    ` export HOME="$t3b_empty" XDG_CONFIG_HOME="$t3b_empty"; fi; }`;
   const postCloneCheck =
     `{ ${checkOrigin(sh(dir))} ||` +
     ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: cloned checkout origin does not match the requested repo" >&2; false; }; }`;
   const steps = [
     `export PATH="$HOME/.local/bin:$PATH"`,
+    noGitConfig,
     `{ if [ -e ${sh(dir)} ]; then` +
       ` ${checkOrigin(sh(dir))} ||` +
       ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: checkout dir exists and its origin is not the requested repo" >&2; false; };` +
@@ -138,7 +143,7 @@ export function projectSetupCommand(
         ? ` ${fetch} --prune --tags origin '+refs/heads/*:refs/remotes/origin/*' ||` +
           ` { echo "t3boat: fetching the restored checkout failed" >&2; false; };`
         : "") +
-      ` else ${preCloneCheck} && git -c ${NO_REDIRECTS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)} && ${postCloneCheck}; fi; }`,
+      ` else git -c ${NO_REDIRECTS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)} && ${postCloneCheck}; fi; }`,
   ];
   if (ref) {
     // A branch name gets a local branch at the remote tip; anything else is checked out detached.
@@ -172,7 +177,7 @@ export function projectSetupCommand(
     );
   }
   steps.push(
-    `echo "${HEAD_MARKER}$(${git} rev-parse HEAD)"`,
+    `{ HOME="$t3b_home"; echo "${HEAD_MARKER}$(${git} rev-parse HEAD)"; }`,
     // Prints "Added project <id> (<title>) at <path>."; an already-added path is not an error.
     `{ t3 project add ${sh(dir)} --base-dir "$HOME/.t3" 2>&1 || true; }`,
   );
