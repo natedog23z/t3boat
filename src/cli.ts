@@ -1,5 +1,6 @@
 // t3boat CLI: the same operations as the MCP tools, for testing and cron.
-//   t3boat create [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>] [--idle <min>] [--ttl <min>] [--access <mode>]
+//   t3boat create [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>] [--idle <min>] [--ttl <min>]
+//                 [--max-ttl <min>] [--access <mode>]
 //   t3boat list | destroy <id> | exec <id> <command> | reap | doctor
 import { parseArgs } from "node:util";
 import { BoatClient } from "./boat.ts";
@@ -16,6 +17,7 @@ const { positionals, values } = parseArgs({
     size: { type: "string" },
     idle: { type: "string" },
     ttl: { type: "string" },
+    "max-ttl": { type: "string" },
     access: { type: "string" },
     "keep-alive": { type: "boolean" },
   },
@@ -53,6 +55,7 @@ try {
             size: values.size as Size | undefined,
             idleMinutes: values.idle ? Number(values.idle) : undefined,
             ttlMinutes: values.ttl ? Number(values.ttl) : undefined,
+            maxTtlMinutes: values["max-ttl"] ? Number(values["max-ttl"]) : undefined,
             access: values.access as any,
             keepAlive: values["keep-alive"],
           },

@@ -162,7 +162,101 @@ export const threadListCommand = [
   `| jq -s "add | unique_by(.threadId)"`,
 ].join(" ");
 
+/**
+ * Run statuses that keep a sandbox alive. These are T3 Code's run statuses (`OrchestrationV2RunStatus`,
+ * T3 0.1.13). T3 reports "waiting" while a run has a pending user-input request (a structured question)
+ * or approval request, and while it holds for awaited background work such as subagents.
+ */
 export const BUSY_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+
+/**
+ * Status spellings other T3 versions or providers might use for "blocked on the user". Not seen in
+ * T3 0.1.13 (which reports these as "waiting", already in BUSY_STATUSES); matched defensively after
+ * normalising `_` to `-`.
+ */
+const AWAITING_INPUT_STATUSES = new Set([
+  "awaiting-input",
+  "awaiting-user-input",
+  "awaiting-approval",
+  "needs-input",
+  "needs-approval",
+  "input-required",
+  "requires-input",
+  "requires-action",
+  "pending-approval",
+  "pending-input",
+  "blocked",
+]);
+
+/** Boolean-ish fields a thread row might carry for a pending question/approval (defensive). */
+const AWAITING_INPUT_FLAGS = [
+  "hasPendingQuestion",
+  "pendingQuestion",
+  "pendingApproval",
+  "pendingUserInput",
+  "awaitingInput",
+  "awaitingUserInput",
+  "awaitingApproval",
+  "needsInput",
+  "needsUserInput",
+  "needsApproval",
+  "inputRequired",
+  "endedWithQuestion",
+] as const;
+
+/** Count fields that, when > 0, mean the thread waits on the user. `pendingRequestCount` is real (`t3 thread show`). */
+const AWAITING_INPUT_COUNTS = ["pendingRequestCount", "pendingQuestionCount", "pendingApprovalCount", "pendingUserInputCount"] as const;
+
+const normStatus = (s: unknown) => String(s ?? "").trim().toLowerCase().replace(/_/g, "-");
+
+/** True when a thread row (from `t3 thread list/show --json`) is running work. */
+export function isBusyThread(row: { status?: unknown }): boolean {
+  return BUSY_STATUSES.has(normStatus(row.status));
+}
+
+/**
+ * True when a thread waits on the user: a pending question, user-input or approval request.
+ * Such a thread is not idle. Unknown fields are ignored, so this is safe on any T3 version.
+ */
+export function isAwaitingInput(row: Record<string, unknown>): boolean {
+  if (row.settled === true) return false;
+  if (AWAITING_INPUT_STATUSES.has(normStatus(row.status))) return true;
+  for (const k of AWAITING_INPUT_FLAGS) if (row[k] === true) return true;
+  for (const k of AWAITING_INPUT_COUNTS) if (typeof row[k] === "number" && (row[k] as number) > 0) return true;
+  if (row.blockedOnThreadWait === true) return true;
+  return false;
+}
+
+/**
+ * A completed, unsettled thread whose turn may have ended with a plain-text question.
+ * T3 lists such a thread as "completed"; `threadAttentionCommand` checks its last message.
+ */
+export function mayEndWithQuestion(row: Record<string, unknown>): boolean {
+  return normStatus(row.status) === "completed" && row.settled !== true;
+}
+
+/** Cap on `t3 thread show` calls per sandbox per reaper tick. */
+export const MAX_ATTENTION_CHECKS = 5;
+
+const THREAD_ID_RE = /^[A-Za-z0-9:%._-]{1,300}$/;
+
+/**
+ * For each thread: whether its last message is an assistant message ending in a question mark, and its
+ * pending request count. The question test runs in jq on the VM, so message text never leaves it.
+ * Prints one JSON object per line: {threadId, pendingRequestCount, endedWithQuestion}.
+ */
+export const ATTENTION_JQ =
+  '(.messages // [] | last) as $m | {threadId: .thread.threadId, pendingRequestCount: (.thread.pendingRequestCount // 0),' +
+  ' endedWithQuestion: (($m.role // "") == "assistant" and (($m.text // "") | test("[?？][\\\\s*_`\\"\')\\\\]]*$")))}';
+
+export function threadAttentionCommand(threadIds: string[]): string {
+  const ids = threadIds.filter((id) => THREAD_ID_RE.test(id));
+  return [
+    `export PATH="$HOME/.local/bin:$PATH";`,
+    `for t in ${ids.map(sh).join(" ")}; do`,
+    `t3 thread show "$t" --json --messages 1 --base-dir "$HOME/.t3" 2>/dev/null | jq -c ${sh(ATTENTION_JQ)} 2>/dev/null; done; true`,
+  ].join(" ");
+}
 
 export function envFile(env: Record<string, string>): string {
   return Object.entries(env)

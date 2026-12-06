@@ -12,7 +12,8 @@ orchestrator thread ──boat_sandbox_create──▶ t3boat ──boat API─�
                                                     │                 git clone <repo> + t3 project add
                                                     └─local t3 CLI──▶ t3 environment link <url> --pairing-code …
 orchestrator ──delegate_task(target.environmentId)──▶ thread runs on the VM, wakes the parent when done
-t3boat reaper (every 60 s) ──t3 thread list on VM──▶ idle ≥ idleMinutes → t3 environment unlink + boat DELETE
+t3boat reaper (every 60 s) ──t3 thread list on VM──▶ busy → PATCH ttlSeconds (up to the ceiling)
+                                                    idle ≥ idleMinutes → t3 environment unlink + boat DELETE
 ```
 
 The link is one-way: your machine holds a token for the sandbox, the sandbox gets nothing for your machine.
@@ -90,13 +91,51 @@ npx @tanstack/intent@latest install
 
 ## Cleanup policy
 
-- **Idle reaper**: once a thread has run on the VM and no thread is busy (`preparing/queued/starting/running/waiting`)
-  for `idleMinutes` (default 10), the environment is unlinked and the sandbox deleted. A sandbox where no thread
-  ever started is reaped after `3 × idleMinutes`. A thread waiting on a question or approval counts as busy.
-- **Hard TTL**: boat auto-stops after `ttlMinutes` (default 120) even if t3boat is gone; the next reaper run deletes it.
-- **Crash-safe**: state lives in `~/.t3boat/state.json`; a restarted server keeps reaping. Sandboxes carry the boat
-  label `t3boat=1`; `boat_sandbox_list` reports labelled sandboxes it doesn't track.
+- **Idle reaper**: once a thread has run on the VM and no thread is busy or waiting on the user for `idleMinutes`
+  (default 10), the environment is unlinked and the sandbox deleted. A sandbox where no thread ever started is
+  reaped after `3 × idleMinutes`. `keepAlive` skips idle cleanup (the TTL and its ceiling still apply).
+- **Busy** means a run status of `preparing/queued/starting/running/waiting` (T3's run statuses; T3 reports
+  `waiting` while a run has a pending user-input request or approval, or holds for awaited subagents).
+- **A question is not idle**: a thread that waits on the user keeps the sandbox alive and counts as busy for TTL
+  extension. That covers a pending question/user-input/approval request (`waiting`), a turn that *ended* with a
+  plain-text question (T3 lists it as `completed`; the reaper runs `t3 thread show --json --messages 1` on up to 5
+  unsettled completed threads and checks, with jq on the VM, whether the last message is an assistant message
+  ending in `?`, so message text never leaves the VM), and `pendingRequestCount > 0`. Other spellings some T3
+  versions might use are matched defensively (statuses such as `awaiting-input`, `needs-input`, `input-required`,
+  `pending-approval`; booleans such as `hasPendingQuestion`, `pendingApproval`, `pendingUserInput`). A settled
+  thread is never waiting. Such a sandbox stays up until the question is answered, the thread is settled, the
+  sandbox is destroyed, or the lifetime ceiling is reached.
+- **TTL extension**: boat auto-stops a sandbox at its deadline even if t3boat is gone (initial `ttlMinutes`, default
+  120). While a sandbox is busy and less than `T3BOAT_TTL_EXTEND_MARGIN_MINUTES` is left, the reaper sends
+  `PATCH /sandboxes/{id}` with `{"ttlSeconds": n, "extendOnly": true}`; boat then sets the deadline to now + n, and
+  `extendOnly` means it only ever moves later (several servers extending one sandbox can't shorten it). n is
+  `T3BOAT_TTL_EXTEND_STEP_MINUTES`, cut so the deadline never passes `createdAt + maxTtlMinutes` (the hard ceiling:
+  `T3BOAT_TTL_HARD_CEILING_MINUTES`, default 480; a create may pass a lower `maxTtlMinutes`, never a higher one, and
+  the ceiling is never below the initial TTL). At the ceiling the reaper stops extending and logs it once; boat then
+  stops the sandbox even mid-task. A failed PATCH is logged (redacted) and retried on the next tick. The deadline
+  is read from boat's `archiveAfter` each tick (boat also pushes it out while its own agent works) and kept in the
+  record as `expiresAt`. Idle sandboxes are never extended.
+- **Crash-safe**: state survives restarts (see *State* below); a restarted server keeps reaping. Sandboxes carry the
+  boat label `t3boat=1`; `boat_sandbox_list` reports labelled sandboxes it doesn't track.
 - Order is unlink → delete, so T3's remote-delegation follower stops instead of retrying a dead peer.
+
+## State
+
+Every MCP server (T3 starts one per thread that uses it) and the CLI share one state dir, `T3BOAT_STATE_DIR`
+(default `~/.t3boat`). Each sandbox has its own record, `<stateDir>/sandboxes/<sandboxId>.json`, so servers see and
+reap each other's sandboxes without overwriting each other's records:
+
+- Writes go to a unique temp file and are renamed over the record (atomic).
+- Each change is a read-merge-write of that one record under a per-record lock file (`<id>.json.lock`, created with
+  `O_EXCL`; a lock older than 10 s is treated as left by a crashed process and removed). A record another server
+  deleted is not written back.
+- Before deleting a sandbox the reaper claims the record (`reapClaim`); another server skips it while the claim is
+  fresh (5 min). Deletes are idempotent anyway: boat's 404 counts as already gone, and an unknown link counts as
+  already unlinked.
+- A `state.json` from an older version is migrated once: one process claims it with an atomic rename, writes each
+  record (sanitized, see *Redaction*) unless a per-sandbox record already exists, and removes the legacy file. A
+  claim left by a crashed migration is picked up after a minute. An older t3boat still running against the same dir
+  would keep writing `state.json`; restart it.
 
 ## Configuration
 
@@ -108,6 +147,9 @@ npx @tanstack/intent@latest install
 | `T3BOAT_T3_CLI` / `T3BOAT_T3_HOME` | `t3` on PATH, else `~/.t3/bin/t3` (desktop app shim) / the CLI's default `~/.t3` (`T3CODE_HOME`) |
 | `T3BOAT_FORWARD_ENV` | comma-separated local env vars to inject into each sandbox |
 | `T3BOAT_REAP_INTERVAL_SECONDS` | `60` |
+| `T3BOAT_TTL_EXTEND_MARGIN_MINUTES` | `max(10, 2 × reap interval)`; extend a busy sandbox's TTL when less than this is left |
+| `T3BOAT_TTL_EXTEND_STEP_MINUTES` | `30`; each extension sets the deadline this far from now (at least margin + 1) |
+| `T3BOAT_TTL_HARD_CEILING_MINUTES` | `480`; no extension goes past `createdAt` + this (per-sandbox `maxTtlMinutes` may lower it) |
 | `T3BOAT_STATE_DIR` | `~/.t3boat` |
 | `T3BOAT_SKIP_LINK` | `1` = provision + pair the VM but don't link it locally (testing) |
 | `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (the reaper still deletes it) |
@@ -129,11 +171,11 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   fails the setup (a guard failure: the sandbox is deleted) instead of cloning a repo now owned by someone else.
   ssh can't be controlled client-side: an ssh URL follows GitHub renames/transfers. **https is recommended.**
 - **Redaction**: one redactor (`src/redact.ts`) runs on every string that leaves the process or is saved:
-  progress and log lines, errors, MCP tool and CLI output, `boat_sandbox_exec` output and `state.json`. It strips
+  progress and log lines, errors, MCP tool and CLI output, `boat_sandbox_exec` output and every state record. It strips
   userinfo from any `scheme://user[:pass]@host` in the text (whatever characters the password has) and masks
   `user:secret@host` scp forms and GitHub token shapes (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`,
-  `x-access-token:`). Records in a `state.json` written by an older version are cleaned on load and the file is
-  rewritten.
+  `x-access-token:`). Records written by an older version (a legacy `state.json` or a per-sandbox file) are
+  cleaned on load and rewritten; the legacy file is removed after migration.
 - **Cleanup**: when setup fails, the boat delete is the first thing that runs, before any state write, progress
   callback or unlink. Progress callbacks can't throw into create, state writes in cleanup are best effort, and a
   failing delete is appended to the original error instead of replacing it (the record is kept so the reaper
@@ -159,7 +201,7 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
 `npx t3code-boat` with no arguments starts the MCP server on stdio (installed globally, the command is also available as `t3boat`). With arguments it is a CLI over the same operations:
 
 ```
-npx t3code-boat create [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small] [--idle 10] [--ttl 120] [--access full-access]
+npx t3code-boat create [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small] [--idle 10] [--ttl 120] [--max-ttl 480] [--access full-access]
 npx t3code-boat list | destroy <id> | exec <id> <cmd> | reap | doctor
 ```
 
@@ -170,9 +212,12 @@ boat's TTL; run `npx t3code-boat reap` (or start the server) to delete them and 
 
 This is a proof of concept.
 
-- `ttlMinutes` is a hard limit, also for a task waiting on input. It is not extended while work is in progress.
+- The lifetime ceiling (`maxTtlMinutes`, default 480) is a hard limit, also for a task that is still running or
+  waiting on input. TTL extension needs a running t3boat server (or `t3boat reap` runs).
 - Idle sandboxes are deleted, not stopped: there is no resume or reuse, so a follow-up sent after cleanup is lost.
-  A task that ends its turn with a question counts as idle.
+- "Ended with a question" is a heuristic: the last assistant message ends in `?`. An agent that closes with an
+  optional offer ("Want me to also …?") keeps the sandbox up until the thread is settled, the sandbox is destroyed,
+  or the ceiling.
 - The idle check lists each project's threads, not their child threads.
 - `delegate_task` to a remote environment does not support `isolation: "worktree"`; pass `target.model` if the VM
   lacks the provider instance you use locally.

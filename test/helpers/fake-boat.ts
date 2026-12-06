@@ -19,6 +19,9 @@ export interface FakeBoatOptions {
   installExitCode?: number;
 }
 
+/** A thread row as `t3 thread list --json` prints it (only the fields t3boat reads, plus extras). */
+export type ThreadRow = Record<string, unknown> & { threadId: string; status: string };
+
 export const DEFAULT_HEAD = "0123456789abcdef0123456789abcdef01234567";
 
 export class FakeBoat implements BoatApi {
@@ -26,6 +29,16 @@ export class FakeBoat implements BoatApi {
   readonly created: Parameters<BoatApi["createSandbox"]>[0][] = [];
   readonly deleted: string[] = [];
   readonly commands: string[] = [];
+  /** PATCH /sandboxes/{id} calls, in order. */
+  readonly updates: { id: string; input: { ttlSeconds: number; extendOnly?: boolean } }[] = [];
+  /** Rows `t3 thread list --json` returns, per sandbox id (default: none). */
+  threads: Record<string, ThreadRow[]> = {};
+  /** stdout of the `t3 thread show` attention check, per sandbox id (one JSON object per line). */
+  attention: Record<string, string> = {};
+  /** Extra fields getSandbox returns, per sandbox id (e.g. archiveAfter, state). */
+  info: Record<string, Partial<BoatSandbox>> = {};
+  /** When set, updateSandbox throws it. */
+  updateError: Error | undefined;
   private next = 1;
 
   private readonly opts: FakeBoatOptions;
@@ -46,7 +59,7 @@ export class FakeBoat implements BoatApi {
 
   async getSandbox(id: string): Promise<BoatSandbox> {
     this.record("getSandbox", id);
-    return { id, state: "ready" };
+    return { id, state: "ready", ...this.info[id] };
   }
 
   async waitUntilReady(id: string): Promise<BoatSandbox> {
@@ -74,7 +87,8 @@ export class FakeBoat implements BoatApi {
       };
     }
     if (command.includes("auth pairing create")) return { exitCode: 0, stdout: '{"credential":"PAIRCODE"}', stderr: "" };
-    if (command.includes("thread list")) return { exitCode: 0, stdout: "[]", stderr: "" };
+    if (command.includes("thread list")) return { exitCode: 0, stdout: JSON.stringify(this.threads[id] ?? []), stderr: "" };
+    if (command.includes("thread show")) return { exitCode: 0, stdout: this.attention[id] ?? "", stderr: "" };
     return { exitCode: 0, stdout: "", stderr: "" };
   }
 
@@ -90,6 +104,13 @@ export class FakeBoat implements BoatApi {
   async host(id: string, port: number): Promise<string> {
     this.record("host", id, port);
     return `https://${id}-${port}.example.test/`;
+  }
+
+  async updateSandbox(id: string, input: { ttlSeconds: number; extendOnly?: boolean }): Promise<BoatSandbox> {
+    this.record("updateSandbox", id, input);
+    if (this.updateError) throw this.updateError;
+    this.updates.push({ id, input });
+    return { id, state: "ready", archiveAfter: new Date(Date.now() + input.ttlSeconds * 1000).toISOString() };
   }
 
   async listSandboxes(label: string): Promise<BoatSandbox[]> {

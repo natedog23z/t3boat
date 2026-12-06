@@ -197,6 +197,17 @@ export class BoatClient {
     }
   }
 
+  /**
+   * `PATCH /sandboxes/{id}`. boat sets the auto-stop deadline to now + `ttlSeconds`
+   * (https://docs.boat.dev/api/reference/sandboxes/update-sandbox.md). With `extendOnly` the deadline
+   * only moves later, so several managers extending one sandbox can never shorten it.
+   */
+  async updateSandbox(id: string, input: { ttlSeconds: number; extendOnly?: boolean }): Promise<BoatSandbox> {
+    // No retry loop: the reaper calls this every tick, so a failure is simply retried on the next one.
+    const res = await this.request("PATCH", `/sandboxes/${encodeURIComponent(id)}`, input);
+    return res.sandbox ?? res;
+  }
+
   /** Permanently deletes the sandbox and its snapshots. */
   async deleteSandbox(id: string): Promise<void> {
     try {
