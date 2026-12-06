@@ -33,12 +33,19 @@ export class FakeBoat implements BoatApi {
   readonly updates: { id: string; input: { ttlSeconds: number; extendOnly?: boolean } }[] = [];
   /** Rows `t3 thread list --json` returns, per sandbox id (default: none). */
   threads: Record<string, ThreadRow[]> = {};
-  /** stdout of the `t3 thread show` attention check, per sandbox id (one JSON object per line). */
+  /**
+   * stdout of the `t3 thread show` attention check, per sandbox id (one JSON object per line).
+   * Default: one "no question" line per requested thread.
+   */
   attention: Record<string, string> = {};
   /** Extra fields getSandbox returns, per sandbox id (e.g. archiveAfter, state). */
   info: Record<string, Partial<BoatSandbox>> = {};
   /** When set, updateSandbox throws it. */
   updateError: Error | undefined;
+  /** Per PATCH (in order): how long after the call boat applies the relative TTL. Default 0. */
+  applyDelaysMs: number[] = [];
+  /** Replaces the whole `t3 thread list` result, per sandbox id. */
+  listResult: Record<string, CommandResult> = {};
   private next = 1;
 
   private readonly opts: FakeBoatOptions;
@@ -87,8 +94,15 @@ export class FakeBoat implements BoatApi {
       };
     }
     if (command.includes("auth pairing create")) return { exitCode: 0, stdout: '{"credential":"PAIRCODE"}', stderr: "" };
+    if (command.includes("thread list") && this.listResult[id]) return this.listResult[id]!;
     if (command.includes("thread list")) return { exitCode: 0, stdout: JSON.stringify(this.threads[id] ?? []), stderr: "" };
-    if (command.includes("thread show")) return { exitCode: 0, stdout: this.attention[id] ?? "", stderr: "" };
+    if (command.includes("thread show")) {
+      if (this.attention[id] !== undefined) return { exitCode: 0, stdout: this.attention[id]!, stderr: "" };
+      // Default: every requested thread was read and did not end with a question.
+      const ids = [...(command.match(/for t in (.*?); do/)?.[1] ?? "").matchAll(/'([^']*)'/g)].map((m) => m[1]);
+      const stdout = ids.map((t) => JSON.stringify({ threadId: t, pendingRequestCount: 0, endedWithQuestion: false })).join("\n");
+      return { exitCode: 0, stdout, stderr: "" };
+    }
     return { exitCode: 0, stdout: "", stderr: "" };
   }
 
@@ -110,7 +124,8 @@ export class FakeBoat implements BoatApi {
     this.record("updateSandbox", id, input);
     if (this.updateError) throw this.updateError;
     this.updates.push({ id, input });
-    return { id, state: "ready", archiveAfter: new Date(Date.now() + input.ttlSeconds * 1000).toISOString() };
+    const delay = this.applyDelaysMs.shift() ?? 0;
+    return { id, state: "ready", archiveAfter: new Date(Date.now() + delay + input.ttlSeconds * 1000).toISOString() };
   }
 
   async listSandboxes(label: string): Promise<BoatSandbox[]> {

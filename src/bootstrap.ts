@@ -153,13 +153,23 @@ export function pairingCommand(label: string): string {
   return `export PATH="$HOME/.local/bin:$PATH" && t3 auth pairing create --base-dir "$HOME/.t3" --json --ttl 10m --label ${sh(label)}`;
 }
 
-/** Thread statuses on the VM; busy ones keep the sandbox alive. */
+/** Row `threadListCommand` emits when listing a project failed: the scan is then incomplete. */
+export const THREAD_LIST_ERROR = "t3boatListError";
+
+/**
+ * Thread statuses on the VM; busy ones keep the sandbox alive.
+ * `t3 thread list` is per project: try every checkout under $HOME (depth 1-2), merge, dedupe. A checkout
+ * that is not a T3 project is skipped (T3 says "No T3 Code project matches"); any other failure adds a
+ * `{"t3boatListError": true}` row, so a failed listing is never mistaken for "no threads". If jq fails,
+ * the command exits non-zero.
+ */
 export const threadListCommand = [
-  `export PATH="$HOME/.local/bin:$PATH";`,
-  // \`t3 thread list\` is per project: try every checkout under $HOME (depth 1-2), merge, dedupe.
+  `export PATH="$HOME/.local/bin:$PATH"; t3b_err=$(mktemp) || exit 1;`,
   `{ for d in $(find "$HOME" -mindepth 2 -maxdepth 3 -name .git -not -path "*/.*/*" -printf "%h\\n" 2>/dev/null | sort -u); do`,
-  `t3 thread list --json --project "$d" --base-dir "$HOME/.t3" 2>/dev/null; done; echo "[]"; }`,
-  `| jq -s "add | unique_by(.threadId)"`,
+  `if t3b_out=$(t3 thread list --json --project "$d" --base-dir "$HOME/.t3" 2>"$t3b_err"); then printf '%s\\n' "$t3b_out";`,
+  `elif grep -q "No T3 Code project matches" "$t3b_err"; then :;`,
+  `else echo '[{"${THREAD_LIST_ERROR}":true}]'; fi; done; echo "[]"; }`,
+  `| jq -s "add | unique_by(.threadId)"; t3b_rc=$?; rm -f "$t3b_err"; exit $t3b_rc`,
 ].join(" ");
 
 /**
@@ -235,15 +245,23 @@ export function mayEndWithQuestion(row: Record<string, unknown>): boolean {
   return normStatus(row.status) === "completed" && row.settled !== true;
 }
 
-/** Cap on `t3 thread show` calls per sandbox per reaper tick. */
-export const MAX_ATTENTION_CHECKS = 5;
+/**
+ * Most completed threads checked for a trailing question in one tick. With more candidates the scan is
+ * incomplete, so the sandbox is treated as busy (never deleted) rather than idle.
+ */
+export const MAX_ATTENTION_CHECKS = 100;
+
+/** Marker field in an attention row whose `t3 thread show` failed. */
+export const ATTENTION_ERROR = "t3boatError";
 
 const THREAD_ID_RE = /^[A-Za-z0-9:%._-]{1,300}$/;
 
 /**
  * For each thread: whether its last message is an assistant message ending in a question mark, and its
  * pending request count. The question test runs in jq on the VM, so message text never leaves it.
- * Prints one JSON object per line: {threadId, pendingRequestCount, endedWithQuestion}.
+ * Prints one JSON object per line: {threadId, pendingRequestCount, endedWithQuestion}, or
+ * {threadId, t3boatError: true} when that thread could not be read. Ids that fail validation get no line
+ * (the caller treats a missing line as an incomplete scan).
  */
 export const ATTENTION_JQ =
   '(.messages // [] | last) as $m | {threadId: .thread.threadId, pendingRequestCount: (.thread.pendingRequestCount // 0),' +
@@ -254,7 +272,9 @@ export function threadAttentionCommand(threadIds: string[]): string {
   return [
     `export PATH="$HOME/.local/bin:$PATH";`,
     `for t in ${ids.map(sh).join(" ")}; do`,
-    `t3 thread show "$t" --json --messages 1 --base-dir "$HOME/.t3" 2>/dev/null | jq -c ${sh(ATTENTION_JQ)} 2>/dev/null; done; true`,
+    `if t3b_o=$(t3 thread show "$t" --json --messages 1 --base-dir "$HOME/.t3" 2>/dev/null)`,
+    `&& t3b_r=$(printf '%s' "$t3b_o" | jq -c ${sh(ATTENTION_JQ)} 2>/dev/null) && [ -n "$t3b_r" ];`,
+    `then printf '%s\\n' "$t3b_r"; else printf '{"threadId":"%s","${ATTENTION_ERROR}":true}\\n' "$t"; fi; done; true`,
   ].join(" ");
 }
 

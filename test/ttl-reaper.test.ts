@@ -2,16 +2,16 @@
 // Boat is the in-process fake (or a 127.0.0.1 mock server for the real client); nothing leaves the machine.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BoatClient } from "../src/boat.ts";
-import { ATTENTION_JQ, isAwaitingInput, threadAttentionCommand } from "../src/bootstrap.ts";
-import { type ManagedSandbox, SandboxManager } from "../src/sandboxes.ts";
-import { StateStore } from "../src/state.ts";
+import { ATTENTION_JQ, isAwaitingInput, threadAttentionCommand, threadListCommand } from "../src/bootstrap.ts";
+import { type ManagedSandbox, SandboxManager, writeStateFile } from "../src/sandboxes.ts";
+import { StaleWriteError, StateStore } from "../src/state.ts";
 import { FakeBoat, FakeT3, type ThreadRow, tempStateDir } from "./helpers/fake-boat.ts";
 
 const MIN = 60_000;
@@ -124,10 +124,10 @@ describe("TTL extension", () => {
     boat.threads[s.sandboxId] = running;
     boat.info[s.sandboxId] = { archiveAfter: iso(Date.now() + 5 * MIN) };
     await m.reap();
-    // only 10 minutes left to the ceiling (created + 60 min), not the 30 min step
+    // only 10 minutes left to the ceiling (created + 60 min), minus the slack, not the 30 min step
     assert.equal(boat.updates.length, 1);
     const ttl = boat.updates[0]!.input.ttlSeconds;
-    assert.ok(ttl <= 10 * 60 && ttl >= 10 * 60 - 5, String(ttl));
+    assert.ok(ttl <= 9 * 60 && ttl >= 9 * 60 - 5, String(ttl));
 
     // At the ceiling: no PATCH, logged once across ticks.
     m.update(s, { createdAt: iso(Date.now() - 59.5 * MIN) });
@@ -140,12 +140,19 @@ describe("TTL extension", () => {
     assert.equal(records()[0]!.ttlCeilingReached, true);
   });
 
-  it("caps a per-sandbox maxTtlMinutes by the env ceiling, and never below the initial TTL", async () => {
+  it("caps a per-sandbox maxTtlMinutes by the env ceiling, and the initial TTL by the ceiling", async () => {
     const boat = new FakeBoat();
     const m = manager(boat, { T3BOAT_TTL_HARD_CEILING_MINUTES: "240" });
     assert.equal((await ready(m, {}, { ttlMinutes: 30, maxTtlMinutes: 45 })).maxTtlMinutes, 45);
     assert.equal((await ready(m, {}, { ttlMinutes: 30, maxTtlMinutes: 1000 })).maxTtlMinutes, 240);
-    assert.equal((await ready(m, {}, { ttlMinutes: 300 })).maxTtlMinutes, 300);
+    const big = await ready(m, {}, { ttlMinutes: 300 });
+    assert.equal(big.maxTtlMinutes, 240);
+    assert.equal(big.ttlMinutes, 240);
+    // gap 4: a 120 min initial TTL with a 30 min maxTtlMinutes asks boat for 30 min, not 120
+    const small = await ready(m, {}, { ttlMinutes: 120, maxTtlMinutes: 30 });
+    assert.equal(small.ttlMinutes, 30);
+    assert.equal(boat.created.at(-1)!.ttlSeconds, 30 * 60);
+    assert.equal(boat.created.find((c) => c.name === big.name)!.ttlSeconds, 240 * 60);
   });
 
   it("honours T3BOAT_TTL_EXTEND_MARGIN_MINUTES and keeps the step above the margin", async () => {
@@ -386,15 +393,16 @@ describe("several managers on one state dir", () => {
   });
 
   it("separate processes: locked read-modify-write loses no updates", async () => {
-    const store = new StateStore<{ sandboxId: string; n: number }>(state.dir);
-    store.put({ sandboxId: "sbx_c", n: 0 });
+    const store = new StateStore<{ sandboxId: string; n: number; version?: number }>(state.dir);
+    store.mutate("sbx_c", () => ({ sandboxId: "sbx_c", n: 0 }));
     const script = `
       const { StateStore } = await import(${JSON.stringify(stateModule)});
       const s = new StateStore(process.argv[1]);
-      for (let i = 0; i < 40; i++) s.withLock("sbx_c", () => { const r = s.read("sbx_c"); r.n++; s.put(r); });
+      for (let i = 0; i < 40; i++) s.mutate("sbx_c", (r) => ({ ...r, n: r.n + 1 }));
     `;
     await Promise.all(Array.from({ length: 4 }, () => runNode(script, [state.dir])));
     assert.equal(store.read("sbx_c")!.n, 160);
+    assert.equal(store.read("sbx_c")!.version, 161);
     assert.deepEqual(readdirSync(join(state.dir, "sandboxes")), ["sbx_c.json"]);
   });
 
@@ -402,7 +410,7 @@ describe("several managers on one state dir", () => {
     const script = `
       const { StateStore } = await import(${JSON.stringify(stateModule)});
       const s = new StateStore(process.argv[1]);
-      for (let i = 0; i < 25; i++) s.withLock(process.argv[2] + i, () => s.put({ sandboxId: process.argv[2] + i }));
+      for (let i = 0; i < 25; i++) s.mutate(process.argv[2] + i, () => ({ sandboxId: process.argv[2] + i }));
     `;
     await Promise.all(["p", "q", "r"].map((p) => runNode(script, [state.dir, p])));
     assert.equal(new StateStore(state.dir).readAll().length, 75);
@@ -520,5 +528,309 @@ describe("BoatClient.updateSandbox (127.0.0.1 mock)", () => {
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
     }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Regression tests for the QA findings on e624a4f (one block per gap).
+
+describe("gap 2: deleting needs a complete scan", () => {
+  const old = () => ({ sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+  const completed = (n: number): ThreadRow[] =>
+    Array.from({ length: n }, (_, i) => ({ threadId: `t${i + 1}`, status: "completed", settled: false, updatedAt: iso(Date.now() - i * 1000) }));
+
+  it("a question on the sixth-newest completed thread keeps the sandbox", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, old());
+    boat.threads[s.sandboxId] = completed(7);
+    boat.attention[s.sandboxId] = completed(7)
+      .map((t) => JSON.stringify({ threadId: t.threadId, pendingRequestCount: 0, endedWithQuestion: t.threadId === "t6" }))
+      .join("\n");
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+    assert.equal(records()[0]!.threads!.find((t) => t.threadId === "t6")!.awaitingInput, true);
+  });
+
+  it("a question check that throws (transport error) never deletes", async () => {
+    const boat = new FakeBoat();
+    const exec = boat.exec.bind(boat);
+    boat.exec = async (id, command, t) => {
+      if (command.includes("thread show")) throw new Error("boat 502: bad gateway");
+      return exec(id, command, t);
+    };
+    const m = manager(boat);
+    const s = await ready(m, old());
+    boat.threads[s.sandboxId] = completed(1);
+    const { logs, log } = collect();
+    await m.reap(log);
+    assert.deepEqual(boat.deleted, []);
+    assert.ok(logs.some((l) => /incomplete, treating it as busy/.test(l)), logs.join("\n"));
+  });
+
+  for (const [what, out] of [
+    ["an error marker for the thread", JSON.stringify({ threadId: "t1", t3boatError: true })],
+    ["no line for one of the threads", JSON.stringify({ threadId: "t1", pendingRequestCount: 0, endedWithQuestion: false })],
+    ["garbage output", "not json"],
+  ] as const) {
+    it(`a question check with ${what} never deletes`, async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m, old());
+      boat.threads[s.sandboxId] = completed(2);
+      boat.attention[s.sandboxId] = out;
+      await m.reap();
+      assert.deepEqual(boat.deleted, []);
+    });
+  }
+
+  it("more candidates than one tick checks is treated as busy (no cap-based idle)", async () => {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    const s = await ready(m, old());
+    boat.threads[s.sandboxId] = completed(101);
+    await m.reap();
+    assert.deepEqual(boat.deleted, []);
+    assert.ok(!boat.commands.some((c) => c.includes("thread show")));
+  });
+
+  for (const [what, result] of [
+    ["a failed project listing (error row)", { exitCode: 0, stdout: JSON.stringify([{ t3boatListError: true }]), stderr: "" }],
+    ["a non-zero exit", { exitCode: 1, stdout: "", stderr: "jq: error" }],
+    ["empty output", { exitCode: 0, stdout: "", stderr: "" }],
+    ["a non-array", { exitCode: 0, stdout: "{}", stderr: "" }],
+    ["a malformed row", { exitCode: 0, stdout: JSON.stringify([{ title: "no id" }]), stderr: "" }],
+  ] as const) {
+    it(`a thread list with ${what} never deletes (and counts as busy for the TTL)`, async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m, old());
+      boat.listResult[s.sandboxId] = result;
+      boat.info[s.sandboxId] = { archiveAfter: iso(Date.now() + 5 * MIN) };
+      await m.reap();
+      assert.deepEqual(boat.deleted, []);
+      assert.equal(boat.updates.length, 1);
+    });
+  }
+
+  it("the attention command reports a thread it could not read (bash + jq + stub t3)", { skip: !hasJq() && "jq not installed" }, () => {
+    const home = join(state.dir, "home");
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    const stub = join(home, ".local", "bin", "t3");
+    writeFileSync(
+      stub,
+      `#!/usr/bin/env bash\ncase "$3" in\n  good) echo '{"thread":{"threadId":"good","pendingRequestCount":0},"messages":[{"role":"assistant","text":"Shall I?"}]}' ;;\n  *) echo "boom" >&2; exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const out = execFileSync("bash", ["-c", threadAttentionCommand(["good", "bad"])], { env: { HOME: home, PATH: process.env.PATH } }).toString();
+    const rows = out.trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(rows, [
+      { threadId: "good", pendingRequestCount: 0, endedWithQuestion: true },
+      { threadId: "bad", t3boatError: true },
+    ]);
+  });
+
+  it("the thread list command marks a failed project listing (GNU find + bash + jq + stub t3)", { skip: !hasGnuFind() && "needs GNU find and jq" }, () => {
+    const home = join(state.dir, "home2");
+    for (const d of ["proj/.git", "notproj/.git", "broken/.git", ".local/bin"]) mkdirSync(join(home, d), { recursive: true });
+    writeFileSync(
+      join(home, ".local", "bin", "t3"),
+      `#!/usr/bin/env bash\ncase "$5" in\n  */proj) echo '[{"threadId":"a","status":"running"}]' ;;\n  */notproj) echo "No T3 Code project matches '$5'." >&2; exit 1 ;;\n  *) echo "database locked" >&2; exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const out = execFileSync("bash", ["-c", threadListCommand], { env: { HOME: home, PATH: process.env.PATH } }).toString();
+    const rows = JSON.parse(out);
+    assert.ok(rows.some((r: any) => r.threadId === "a"));
+    assert.ok(rows.some((r: any) => r.t3boatListError === true), out);
+  });
+});
+
+function hasGnuFind() {
+  try {
+    execFileSync("find", [".", "-maxdepth", "0", "-printf", "x"], { stdio: "ignore" });
+    return hasJq();
+  } catch {
+    return false;
+  }
+}
+
+describe("gap 3: a delete re-checks the record it was decided on", () => {
+  it("another manager recording activity between the idle scan and the delete aborts the delete", async () => {
+    const boat = new FakeBoat();
+    const m2 = manager(boat);
+    let interleaved = 0;
+    const m1 = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test" },
+      hooks: {
+        beforeClaim: (s) => {
+          // Manager B sees a running thread right now and records it.
+          interleaved++;
+          m2.update(m2.find(s.sandboxId)!, { lastBusyAt: iso(Date.now()), threads: [{ threadId: "t1", status: "running" }] });
+        },
+      },
+    });
+    const s = await ready(m1, { sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+    boat.threads[s.sandboxId] = done;
+    await m1.reap();
+    assert.equal(interleaved, 1);
+    assert.deepEqual(boat.deleted, []);
+    const rec = records()[0]!;
+    assert.equal(rec.phase, "ready");
+    assert.equal(rec.reapClaim, undefined);
+    // Next tick A sees B's fresh activity: still not idle.
+    await m2.reap();
+    assert.deepEqual(boat.deleted, []);
+  });
+
+  it("every write bumps the record version", async () => {
+    const m = manager(new FakeBoat());
+    const s = await ready(m);
+    const v = records()[0]!.version!;
+    m.update(s, { keepAlive: true });
+    assert.equal(records()[0]!.version, v + 1);
+  });
+});
+
+describe("gap 4: the ceiling holds when boat applies the TTL late", () => {
+  async function nearCeiling(delays: number[]) {
+    const boat = new FakeBoat();
+    boat.applyDelaysMs = delays;
+    const m = manager(boat, { T3BOAT_TTL_HARD_CEILING_MINUTES: "60" });
+    const s = await ready(m, { createdAt: iso(Date.now() - 50 * MIN) }, { ttlMinutes: 30 });
+    boat.threads[s.sandboxId] = running;
+    boat.info[s.sandboxId] = { archiveAfter: iso(Date.now() + 5 * MIN) };
+    await m.reap();
+    const ceilingAt = Date.parse(records()[0]!.createdAt) + 60 * MIN;
+    return { boat, ceilingAt, rec: records()[0]! };
+  }
+
+  it("a PATCH applied 2 s late stays below the ceiling", async () => {
+    const { boat, ceilingAt, rec } = await nearCeiling([2_000]);
+    assert.equal(boat.updates.length, 1);
+    assert.ok(Date.parse(rec.expiresAt!) <= ceilingAt, `${rec.expiresAt} > ${iso(ceilingAt)}`);
+  });
+
+  it("a deadline boat reports past the ceiling is pulled back (without extendOnly)", async () => {
+    const { boat, ceilingAt, rec } = await nearCeiling([120_000, 0]);
+    assert.equal(boat.updates.length, 2);
+    assert.equal(boat.updates[1]!.input.extendOnly, undefined);
+    assert.ok(Date.parse(rec.expiresAt!) <= ceilingAt, `${rec.expiresAt} > ${iso(ceilingAt)}`);
+  });
+});
+
+describe("gap 1: bad minute values are rejected before any VM exists", () => {
+  for (const opts of [{ ttlMinutes: Number.NaN }, { ttlMinutes: 2 }, { ttlMinutes: 99999 }, { maxTtlMinutes: 0 }, { idleMinutes: -1 }, { ttlMinutes: "30m" as unknown as number }]) {
+    it(`rejects ${JSON.stringify(opts, (_k, v) => (Number.isNaN(v) ? "NaN" : v))}`, async () => {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      await assert.rejects(m.create({ name: "x", ...opts }), /invalid (ttl|maxTtl|idle)Minutes/);
+      assert.deepEqual(boat.created, []);
+    });
+  }
+});
+
+describe("gap 5: lock takeover and compare-and-swap", () => {
+  it("never takes a lock from a live holder before ALIVE_LOCK_STEAL_MS", () => {
+    const store = new StateStore<{ sandboxId: string; n: number; version?: number }>(state.dir);
+    store.mutate("sbx_l", () => ({ sandboxId: "sbx_l", n: 0 }));
+    const lock = `${store.fileFor("sbx_l")}.lock`;
+    // Held by this (alive) process for 30 s: well past the old 10 s stale threshold.
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "holder", at: Date.now() - 30_000 }));
+    store.lockTimeoutMs = 200;
+    assert.throws(() => store.mutate("sbx_l", (r) => ({ ...r!, n: 1 })), /busy/);
+    assert.equal(store.read("sbx_l")!.n, 0);
+    assert.equal(JSON.parse(readFileSync(lock, "utf8")).token, "holder");
+  });
+
+  it("takes over a lock whose holder process is gone", async () => {
+    const child = spawn(process.execPath, ["-e", ""]);
+    const pid = child.pid!;
+    await new Promise((r) => child.on("close", r));
+    const store = new StateStore<{ sandboxId: string; n: number; version?: number }>(state.dir);
+    store.mutate("sbx_d", () => ({ sandboxId: "sbx_d", n: 0 }));
+    writeFileSync(`${store.fileFor("sbx_d")}.lock`, JSON.stringify({ pid, token: "dead", at: Date.now() }));
+    store.lockTimeoutMs = 2_000;
+    store.mutate("sbx_d", (r) => ({ ...r!, n: 1 }));
+    assert.equal(store.read("sbx_d")!.n, 1);
+    assert.equal(existsSync(`${store.fileFor("sbx_d")}.lock`), false);
+  });
+
+  it("a deposed lock holder's late write fails instead of overwriting, and it never removes a lock it lost", () => {
+    const a = new StateStore<{ sandboxId: string; who: string; version?: number }>(state.dir);
+    const b = new StateStore<{ sandboxId: string; who: string; version?: number }>(state.dir);
+    a.mutate("sbx_s", () => ({ sandboxId: "sbx_s", who: "init" }));
+    const lock = `${a.fileFor("sbx_s")}.lock`;
+    a.beforeCommit = () => {
+      a.beforeCommit = undefined;
+      // A is paused while holding the lock; B takes it over and writes.
+      rmSync(lock);
+      b.mutate("sbx_s", (r) => ({ ...r!, who: "b" }));
+      // C holds the lock now.
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "c", at: Date.now() }));
+    };
+    assert.throws(() => a.mutate("sbx_s", (r) => ({ ...r!, who: "a" })), StaleWriteError);
+    assert.equal(a.read("sbx_s")!.who, "b");
+    assert.equal(a.read("sbx_s")!.version, 2);
+    assert.equal(JSON.parse(readFileSync(lock, "utf8")).token, "c");
+  });
+});
+
+describe("gap 6: deletions are never undone", () => {
+  it("a failed write in one manager never re-creates a record another manager deleted", async () => {
+    const boat = new FakeBoat();
+    const m1 = manager(boat);
+    let fail = false;
+    const m2 = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test" },
+      writeState: (file, json) => {
+        if (fail) throw new Error("EIO");
+        writeStateFile(file, json);
+      },
+    });
+    const a = await m1.create({ name: "a" });
+    const stale = m2.find("a")!;
+    fail = true;
+    assert.throws(() => m2.update(stale, { keepAlive: true }), /EIO/);
+    fail = false;
+    await m1.destroy("a");
+    m2.update(stale, { keepAlive: true });
+    m2.list();
+    await m2.reap();
+    assert.deepEqual(records(), []);
+    assert.ok(existsSync(join(state.dir, "sandboxes", `${a.sandboxId}.deleted`)));
+    assert.equal(m2.find("a"), undefined);
+  });
+
+  it("legacy migration skips tombstoned ids", () => {
+    mkdirSync(join(state.dir, "sandboxes"), { recursive: true });
+    writeFileSync(join(state.dir, "sandboxes", "sbx_2.deleted"), "{}");
+    writeFileSync(join(state.dir, "state.json"), JSON.stringify(["sbx_1", "sbx_2"].map((id) => ({ sandboxId: id, name: id }))));
+    const store = new StateStore<{ sandboxId: string; name: string; version?: number }>(state.dir);
+    assert.equal(store.migrateLegacy((r) => r), 1);
+    assert.deepEqual(store.readAll().map((r) => r.sandboxId), ["sbx_1"]);
+    // idempotent: running it again changes nothing
+    assert.equal(store.migrateLegacy((r) => r), 0);
+  });
+
+  it("a partial migration retries only the rows it did not write, and never revives a deleted one", () => {
+    writeFileSync(join(state.dir, "state.json"), JSON.stringify(["sbx_1", "sbx_2"].map((id) => ({ sandboxId: id, name: id }))));
+    let failOn: string | undefined = "sbx_2";
+    const write = (file: string, json: string) => {
+      if (failOn && file.includes(failOn)) throw new Error("ENOSPC");
+      writeStateFile(file, json);
+    };
+    const store = new StateStore<{ sandboxId: string; name: string; version?: number }>(state.dir, write);
+    assert.throws(() => store.migrateLegacy((r) => r), /ENOSPC/);
+    assert.deepEqual(store.readAll().map((r) => r.sandboxId), ["sbx_1"]);
+    assert.deepEqual(JSON.parse(readFileSync(join(state.dir, "state.json"), "utf8")).map((r: any) => r.sandboxId), ["sbx_2"]);
+    // sbx_1 is deleted before the retry
+    store.remove("sbx_1");
+    failOn = undefined;
+    assert.equal(store.migrateLegacy((r) => r), 1);
+    assert.deepEqual(store.readAll().map((r) => r.sandboxId), ["sbx_2"]);
   });
 });

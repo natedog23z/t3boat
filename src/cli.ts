@@ -6,7 +6,14 @@ import { parseArgs } from "node:util";
 import { BoatClient } from "./boat.ts";
 import type { Size } from "./guards.ts";
 import { errorMessage, redact, redactDeep } from "./redact.ts";
-import { SandboxManager } from "./sandboxes.ts";
+import { SandboxManager, validateMinutes } from "./sandboxes.ts";
+
+/** A plain number of minutes ("30", "90.5"); anything else ("30m", "", "1e3") is rejected. */
+function parseMinutes(flag: string, value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^\d+(\.\d+)?$/.test(value.trim())) throw new Error(`invalid --${flag} ${JSON.stringify(redact(value))}: give a number of minutes, e.g. 120`);
+  return Number(value);
+}
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
@@ -45,7 +52,14 @@ try {
       print(out);
       break;
     }
-    case "create":
+    case "create": {
+      // Parsed and range-checked before any VM is created.
+      const minutes = {
+        idleMinutes: parseMinutes("idle", values.idle),
+        ttlMinutes: parseMinutes("ttl", values.ttl),
+        maxTtlMinutes: parseMinutes("max-ttl", values["max-ttl"]),
+      };
+      validateMinutes(minutes);
       print(
         await m.create(
           {
@@ -53,9 +67,7 @@ try {
             ref: values.ref,
             expectedSha: values["expected-sha"],
             size: values.size as Size | undefined,
-            idleMinutes: values.idle ? Number(values.idle) : undefined,
-            ttlMinutes: values.ttl ? Number(values.ttl) : undefined,
-            maxTtlMinutes: values["max-ttl"] ? Number(values["max-ttl"]) : undefined,
+            ...minutes,
             access: values.access as any,
             keepAlive: values["keep-alive"],
           },
@@ -63,6 +75,7 @@ try {
         ),
       );
       break;
+    }
     case "list":
       await Promise.all(m.list().filter((s) => s.phase === "ready").map((s) => m.refresh(s).catch(() => {})));
       print({ sandboxes: m.list(), untracked: await m.orphans().catch(() => []) });

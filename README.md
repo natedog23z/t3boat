@@ -94,27 +94,38 @@ npx @tanstack/intent@latest install
 - **Idle reaper**: once a thread has run on the VM and no thread is busy or waiting on the user for `idleMinutes`
   (default 10), the environment is unlinked and the sandbox deleted. A sandbox where no thread ever started is
   reaped after `3 × idleMinutes`. `keepAlive` skips idle cleanup (the TTL and its ceiling still apply).
+- **Deleting needs proof of idleness.** If any part of the thread scan fails or is incomplete (the exec fails or
+  times out, output doesn't parse, a project's `t3 thread list` fails for a reason other than "not a T3
+  project", a question check fails or returns no row for a thread, or more than 100 completed threads need a
+  question check), the sandbox is treated as busy: never deleted on that tick, and its TTL is extended. Right
+  before deleting, the reaper re-checks under the record's lock that the record is still the version it decided
+  on; if another server recorded activity or changed it meanwhile, the delete waits for the next tick.
 - **Busy** means a run status of `preparing/queued/starting/running/waiting` (T3's run statuses; T3 reports
   `waiting` while a run has a pending user-input request or approval, or holds for awaited subagents).
 - **A question is not idle**: a thread that waits on the user keeps the sandbox alive and counts as busy for TTL
   extension. That covers a pending question/user-input/approval request (`waiting`), a turn that *ended* with a
-  plain-text question (T3 lists it as `completed`; the reaper runs `t3 thread show --json --messages 1` on up to 5
-  unsettled completed threads and checks, with jq on the VM, whether the last message is an assistant message
+  plain-text question (T3 lists it as `completed`; the reaper runs `t3 thread show --json --messages 1` on every
+  unsettled completed thread and checks, with jq on the VM, whether the last message is an assistant message
   ending in `?`, so message text never leaves the VM), and `pendingRequestCount > 0`. Other spellings some T3
   versions might use are matched defensively (statuses such as `awaiting-input`, `needs-input`, `input-required`,
   `pending-approval`; booleans such as `hasPendingQuestion`, `pendingApproval`, `pendingUserInput`). A settled
   thread is never waiting. Such a sandbox stays up until the question is answered, the thread is settled, the
   sandbox is destroyed, or the lifetime ceiling is reached.
 - **TTL extension**: boat auto-stops a sandbox at its deadline even if t3boat is gone (initial `ttlMinutes`, default
-  120). While a sandbox is busy and less than `T3BOAT_TTL_EXTEND_MARGIN_MINUTES` is left, the reaper sends
-  `PATCH /sandboxes/{id}` with `{"ttlSeconds": n, "extendOnly": true}`; boat then sets the deadline to now + n, and
-  `extendOnly` means it only ever moves later (several servers extending one sandbox can't shorten it). n is
-  `T3BOAT_TTL_EXTEND_STEP_MINUTES`, cut so the deadline never passes `createdAt + maxTtlMinutes` (the hard ceiling:
-  `T3BOAT_TTL_HARD_CEILING_MINUTES`, default 480; a create may pass a lower `maxTtlMinutes`, never a higher one, and
-  the ceiling is never below the initial TTL). At the ceiling the reaper stops extending and logs it once; boat then
-  stops the sandbox even mid-task. A failed PATCH is logged (redacted) and retried on the next tick. The deadline
-  is read from boat's `archiveAfter` each tick (boat also pushes it out while its own agent works) and kept in the
-  record as `expiresAt`. Idle sandboxes are never extended.
+  120). The lifetime ceiling is `maxTtlMinutes` from creation: `T3BOAT_TTL_HARD_CEILING_MINUTES` (default 480), or
+  a lower per-sandbox `maxTtlMinutes` (a higher one is capped). The initial TTL is clamped to the ceiling too, and
+  creation time is taken just before the create call. While a sandbox is busy and less than
+  `T3BOAT_TTL_EXTEND_MARGIN_MINUTES` is left, the reaper sends `PATCH /sandboxes/{id}` with
+  `{"ttlSeconds": n, "extendOnly": true}`; boat sets the deadline to now + n, and `extendOnly` means it only ever
+  moves later (several servers extending one sandbox can't shorten it). n is computed right before the PATCH:
+  `T3BOAT_TTL_EXTEND_STEP_MINUTES`, or the time left to the ceiling minus 60 s (boat applies the relative TTL a
+  little after we send it), whichever is less. If boat still reports a deadline past the ceiling, a second PATCH
+  (without `extendOnly`) pulls it back. At the ceiling the reaper stops extending and logs it once; boat then stops
+  the sandbox even mid-task. A failed PATCH is logged (redacted) and retried on the next tick. The deadline is read
+  from boat's `archiveAfter` each tick and kept in the record as `expiresAt`. Idle sandboxes are never extended.
+- **Input checks**: `ttlMinutes` (5–1440), `maxTtlMinutes` (5–1440) and `idleMinutes` (1–240) are validated
+  before any VM is created. The CLI accepts plain numbers of minutes only (`--ttl 30`, not `--ttl 30m`). Any failure
+  after the VM exists goes through the delete-first cleanup.
 - **Crash-safe**: state survives restarts (see *State* below); a restarted server keeps reaping. Sandboxes carry the
   boat label `t3boat=1`; `boat_sandbox_list` reports labelled sandboxes it doesn't track.
 - Order is unlink → delete, so T3's remote-delegation follower stops instead of retrying a dead peer.
@@ -125,17 +136,27 @@ Every MCP server (T3 starts one per thread that uses it) and the CLI share one s
 (default `~/.t3boat`). Each sandbox has its own record, `<stateDir>/sandboxes/<sandboxId>.json`, so servers see and
 reap each other's sandboxes without overwriting each other's records:
 
-- Writes go to a unique temp file and are renamed over the record (atomic).
-- Each change is a read-merge-write of that one record under a per-record lock file (`<id>.json.lock`, created with
-  `O_EXCL`; a lock older than 10 s is treated as left by a crashed process and removed). A record another server
-  deleted is not written back.
-- Before deleting a sandbox the reaper claims the record (`reapClaim`); another server skips it while the claim is
-  fresh (5 min). Deletes are idempotent anyway: boat's 404 counts as already gone, and an unknown link counts as
-  already unlinked.
-- A `state.json` from an older version is migrated once: one process claims it with an atomic rename, writes each
-  record (sanitized, see *Redaction*) unless a per-sandbox record already exists, and removes the legacy file. A
-  claim left by a crashed migration is picked up after a minute. An older t3boat still running against the same dir
-  would keep writing `state.json`; restart it.
+- **Versioned compare-and-swap.** Each record has a `version` that every write bumps. A write takes the record's
+  lock, reads the current record, merges its change into it, and writes (unique temp file, then rename) only if
+  the version on disk is still the one it read; the check is repeated right before the rename. A writer that lost
+  its lock therefore fails instead of overwriting a newer record.
+- **Tombstones.** Deleting a record writes `<id>.deleted` first and then removes the record. Nothing writes a
+  tombstoned id again: not a late update, not a retry after a failed write, not a legacy migration. A failed
+  write never queues a retry, except the very first write of a sandbox this process just created (kept in
+  memory so this process still cleans it up).
+- **Locks.** `<id>.json.lock` is created with `O_EXCL` and holds `{pid, token, at}`. It is taken over only when its
+  holder process no longer exists (the state dir is assumed to be local to one machine), or after 10 minutes
+  (critical sections are synchronous and take microseconds; only a stopped process holds a lock that long, and
+  compare-and-swap stops its late write). A takeover moves the lock aside atomically and checks it moved the
+  lock it judged; a process only removes a lock that still holds its own token.
+- **Reap claims.** The delete is claimed in the same compare-and-swap that re-checks the record (`reapClaim`,
+  `phase: "destroying"`); another server skips it while the claim is fresh (5 min). Deletes are idempotent:
+  boat's 404 counts as already gone, and an unknown link counts as already unlinked.
+- **Legacy migration.** A `state.json` from an older version is migrated once: one process claims it with an
+  atomic rename, writes each record (sanitized, see *Redaction*) unless the id already has a record or a
+  tombstone, and removes the legacy file. If a write fails, only the rows not yet written are put back for a
+  later retry. A claim left by a crashed migration is picked up after a minute. An older t3boat still running
+  against the same dir would keep writing `state.json`; restart it.
 
 ## Configuration
 

@@ -8,8 +8,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BoatClient, BoatSandbox } from "./boat.ts";
 import {
+  ATTENTION_ERROR,
   MAX_ATTENTION_CHECKS,
   SCRIPT_DIR,
+  THREAD_LIST_ERROR,
   T3_PORT,
   envFile,
   healthCommand,
@@ -36,7 +38,7 @@ import {
   validateCreateInput,
 } from "./guards.ts";
 import { errorMessage, redact, redactDeep } from "./redact.ts";
-import { StateStore, writeStateFile } from "./state.ts";
+import { StaleWriteError, StateStore, writeStateFile } from "./state.ts";
 import { type LinkAccess, LocalT3 } from "./t3local.ts";
 
 export { writeStateFile } from "./state.ts";
@@ -79,6 +81,34 @@ export interface ManagedSandbox {
   ttlCeilingReached?: boolean;
   /** Which manager is deleting this sandbox, so two reapers don't race on it. */
   reapClaim?: { by: string; at: string };
+  /** Set by the state store; bumped on every write (compare-and-swap). */
+  version?: number;
+}
+
+/** What one look at a sandbox's threads found. */
+export interface ActivityScan {
+  /** A thread is running or waits on the user. */
+  busy: boolean;
+  /** False when any part of the scan failed or was incomplete: then nothing proves the sandbox idle. */
+  known: boolean;
+}
+
+/** Bounds (minutes) for create inputs, checked before any VM exists. */
+export const MINUTE_BOUNDS = {
+  ttlMinutes: [5, 24 * 60],
+  maxTtlMinutes: [5, 24 * 60],
+  idleMinutes: [1, 240],
+} as const;
+
+/** Throws unless every given minute value is a finite number within its bounds. */
+export function validateMinutes(opts: Partial<Record<keyof typeof MINUTE_BOUNDS, unknown>>): void {
+  for (const [k, [min, max]] of Object.entries(MINUTE_BOUNDS) as [keyof typeof MINUTE_BOUNDS, readonly [number, number]][]) {
+    const v = opts[k];
+    if (v === undefined) continue;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) {
+      throw new Error(`invalid ${k} ${JSON.stringify(redact(String(v)))}: must be a number of minutes from ${min} to ${max}`);
+    }
+  }
 }
 
 export interface ThreadInfo {
@@ -138,11 +168,23 @@ export interface ManagerOptions {
   writeState?: (file: string, json: string) => void;
   /** Reaper interval; sets the default TTL extension margin. Default $T3BOAT_REAP_INTERVAL_SECONDS, else 60. */
   reapIntervalSeconds?: number;
+  /** Test hooks. */
+  hooks?: ManagerHooks;
+}
+
+export interface ManagerHooks {
+  /** Called right before the reaper claims a sandbox for deletion (to interleave another manager). */
+  beforeClaim?: (s: ManagedSandbox) => void;
 }
 
 const LABEL = "t3boat";
 /** A reap claim older than this is abandoned (its manager died); another manager may take over. */
 const CLAIM_MINUTES = 5;
+/**
+ * boat applies a relative TTL when it handles the PATCH, a little after we send it. Extensions capped by
+ * the ceiling aim this much below it, and a deadline boat reports past the ceiling is pulled back.
+ */
+export const CEILING_SLACK_MS = 60_000;
 export const DEFAULT_TTL_MINUTES = 120;
 export const DEFAULT_TTL_CEILING_MINUTES = 480;
 export const DEFAULT_TTL_STEP_MINUTES = 30;
@@ -183,9 +225,14 @@ export class SandboxManager {
   /** Identifies this manager in reap claims. */
   private readonly instanceId = `${process.pid}-${randomUUID().slice(0, 8)}`;
   private sandboxes = new Map<string, ManagedSandbox>();
-  /** Records whose last write failed: kept in memory so this process still cleans them up. */
-  private readonly unsaved = new Set<string>();
+  /**
+   * Sandboxes this process created whose first state write failed: kept in memory so this process still
+   * cleans them up. Only a record that was never on disk can be retried; a failed write never re-creates
+   * a record that was deleted (tombstoned) or that exists elsewhere.
+   */
+  private readonly pendingCreate = new Set<string>();
   private reaping = false;
+  private readonly hooks: ManagerHooks;
   /** Extend the TTL when less than this is left. */
   readonly ttlMarginMinutes: number;
   /** How far one extension pushes the deadline (from now). */
@@ -200,6 +247,7 @@ export class SandboxManager {
     const stateDir = opts.stateDir ?? this.env.T3BOAT_STATE_DIR ?? join(homedir(), ".t3boat");
     this.store = new StateStore<ManagedSandbox>(stateDir, opts.writeState ?? writeStateFile);
     this.skipLink = opts.skipLink ?? this.env.T3BOAT_SKIP_LINK === "1";
+    this.hooks = opts.hooks ?? {};
     const intervalSeconds = opts.reapIntervalSeconds ?? envNumber(this.env.T3BOAT_REAP_INTERVAL_SECONDS) ?? 60;
     this.ttlMarginMinutes = envNumber(this.env.T3BOAT_TTL_EXTEND_MARGIN_MINUTES) ?? Math.max(10, (2 * intervalSeconds) / 60);
     // A step no larger than the margin would extend on every tick.
@@ -221,10 +269,11 @@ export class SandboxManager {
   private reload() {
     const next = new Map<string, ManagedSandbox>();
     for (const raw of this.store.readAll()) {
-      const clean = sanitizeRecord(raw);
+      let clean = sanitizeRecord(raw);
       if (JSON.stringify(clean) !== JSON.stringify(raw)) {
         try {
-          this.store.withLock(clean.sandboxId, () => this.store.put(clean));
+          const r = this.store.mutate(clean.sandboxId, (cur) => (cur ? sanitizeRecord(cur) : undefined));
+          if (r.record) clean = r.record;
         } catch (e) {
           warn(`could not rewrite state for ${clean.sandboxId}: ${errorMessage(e)}`);
         }
@@ -232,48 +281,48 @@ export class SandboxManager {
       const mine = this.sandboxes.get(clean.sandboxId);
       next.set(clean.sandboxId, mine ? Object.assign(mine, clean) : clean);
     }
-    for (const id of this.unsaved) {
+    for (const id of this.pendingCreate) {
       const mine = this.sandboxes.get(id);
-      if (mine && !next.has(id)) next.set(id, mine);
+      if (!mine || next.has(id)) continue;
+      if (this.store.isDeleted(id)) this.pendingCreate.delete(id);
+      else next.set(id, mine);
     }
     this.sandboxes = next;
   }
 
   /**
-   * Merges `patch` (redacted) into the record on disk under its lock and writes it. A record that another
-   * manager deleted is not brought back (it is dropped here too) unless `create` is set.
-   * Throws on state write errors; `s` is updated in memory either way.
+   * Merges `patch` (redacted) into the current record on disk (compare-and-swap under its lock).
+   * The record on disk wins over this process's older copy; `patch` wins over both. A record that is gone
+   * or tombstoned is never written back (it is dropped here too), except the first write of a sandbox this
+   * process created. Throws on write errors and StaleWriteError; `s` holds the patch in memory either way.
    */
   private persist(s: ManagedSandbox, patch: Partial<ManagedSandbox>, create = false) {
     const clean = redactDeep(patch);
     const id = s.sandboxId;
-    let writeError: unknown;
+    Object.assign(s, clean);
+    let r;
     try {
-      this.store.withLock(id, () => {
-        const cur = this.store.read(id);
-        if (!cur && !create && !this.unsaved.has(id)) {
-          Object.assign(s, clean);
-          this.sandboxes.delete(id); // removed by another manager
-          return;
-        }
-        const merged = redactDeep({ ...s, ...cur, ...clean });
-        Object.assign(s, merged);
-        this.sandboxes.set(id, s);
-        try {
-          this.store.put(merged);
-          this.unsaved.delete(id);
-        } catch (e) {
-          this.unsaved.add(id);
-          writeError = e;
-        }
+      r = this.store.mutate(id, (cur) => {
+        if (!cur && !create && !this.pendingCreate.has(id)) return undefined;
+        const { version: _v, ...mine } = s;
+        return sanitizeRecord({ ...mine, ...cur, ...clean } as ManagedSandbox);
       });
     } catch (e) {
-      // lock trouble: keep the change in memory
-      Object.assign(s, clean);
-      this.unsaved.add(id);
-      writeError = e;
+      if (create && !(e instanceof StaleWriteError)) {
+        this.pendingCreate.add(id);
+        this.sandboxes.set(id, s);
+      }
+      throw e;
     }
-    if (writeError !== undefined) throw writeError;
+    if (r.written) {
+      this.pendingCreate.delete(id);
+      Object.assign(s, r.record);
+      this.sandboxes.set(id, s);
+    } else if (r.deleted || !r.record) {
+      // deleted by another manager: forget it here as well
+      this.pendingCreate.delete(id);
+      this.sandboxes.delete(id);
+    }
   }
 
   /** Applies `patch` (redacted) and saves. Throws on state write errors. */
@@ -290,43 +339,45 @@ export class SandboxManager {
     }
   }
 
-  /** Forgets a record here and on disk. Never throws (cleanup paths). */
+  /** Deletes a record for good (tombstone, so nothing re-creates it). Never throws (cleanup paths). */
   private forget(s: ManagedSandbox) {
     this.sandboxes.delete(s.sandboxId);
-    this.unsaved.delete(s.sandboxId);
+    this.pendingCreate.delete(s.sandboxId);
     try {
-      this.store.withLock(s.sandboxId, () => this.store.remove(s.sandboxId));
-    } catch {
-      try {
-        this.store.remove(s.sandboxId);
-      } catch (e) {
-        warn(`could not remove state for ${s.sandboxId}: ${errorMessage(e)}`);
-      }
+      this.store.remove(s.sandboxId);
+    } catch (e) {
+      warn(`could not remove state for ${s.sandboxId}: ${errorMessage(e)}`);
     }
   }
 
   /**
-   * Takes the right to delete `s` (one reaper at a time). False when the record is gone (another manager
-   * already deleted it) or another live manager holds a fresh claim. State trouble never blocks cleanup.
+   * Takes the right to delete `s`, atomically with a last check: the record must still be at
+   * `expectedVersion` (nobody recorded activity or changed it since we decided) and no other live manager
+   * may hold a fresh claim. The claim write also sets phase "destroying". Returns false when any check
+   * fails or the record is gone; state trouble (other than a changed record) does not block cleanup of a
+   * record this process never managed to save.
    */
-  private claim(s: ManagedSandbox): boolean {
+  private claim(s: ManagedSandbox, expectedVersion: number | undefined): boolean {
     try {
-      return this.store.withLock(s.sandboxId, () => {
-        const cur = this.store.read(s.sandboxId);
-        if (!cur) {
-          if (this.unsaved.has(s.sandboxId)) return true;
-          this.sandboxes.delete(s.sandboxId);
-          return false;
-        }
+      const r = this.store.mutate(s.sandboxId, (cur) => {
+        if (!cur) return undefined;
+        if (cur.version !== expectedVersion) return undefined;
         const c = cur.reapClaim;
-        if (c && c.by !== this.instanceId && minutesSince(c.at) < CLAIM_MINUTES) return false;
-        const merged = { ...cur, reapClaim: { by: this.instanceId, at: new Date().toISOString() } };
-        this.store.put(merged);
-        Object.assign(s, merged);
-        return true;
+        if (c && c.by !== this.instanceId && minutesSince(c.at) < CLAIM_MINUTES) return undefined;
+        return { ...cur, phase: "destroying", reapClaim: { by: this.instanceId, at: new Date().toISOString() } };
       });
-    } catch {
-      return true;
+      if (r.written) {
+        Object.assign(s, r.record);
+        return true;
+      }
+      if (!r.record && !r.deleted && this.pendingCreate.has(s.sandboxId)) return true;
+      if (!r.record) this.sandboxes.delete(s.sandboxId);
+      return false;
+    } catch (e) {
+      // A claim we could not record (other managers can't see it) or a record that changed under us:
+      // don't delete; the next tick decides again.
+      warn(`could not claim ${s.sandboxId} for deletion: ${errorMessage(e)}`);
+      return false;
     }
   }
 
@@ -341,10 +392,10 @@ export class SandboxManager {
     return this.sandboxes.get(idOrEnv) ?? all.find((s) => s.environmentId === idOrEnv || s.name === idOrEnv);
   }
 
-  /** Lifetime ceiling for `s` in minutes from createdAt (never below its initial TTL). */
-  ceilingMinutes(s: ManagedSandbox): number {
+  /** Lifetime ceiling for `s` in minutes from createdAt: its maxTtlMinutes, capped by the env ceiling. */
+  ceilingMinutes(s: Pick<ManagedSandbox, "maxTtlMinutes">): number {
     const own = Number.isFinite(s.maxTtlMinutes) && s.maxTtlMinutes! > 0 ? s.maxTtlMinutes! : this.ttlCeilingMinutes;
-    return Math.max(Number(s.ttlMinutes) || 0, Math.min(own, this.ttlCeilingMinutes));
+    return Math.min(own, this.ttlCeilingMinutes);
   }
 
   async preflight(): Promise<void> {
@@ -365,14 +416,20 @@ export class SandboxManager {
         // ignore
       }
     };
-    // Owner allowlist, ref/sha syntax and size cap: all checked before any VM exists.
+    // Owner allowlist, ref/sha syntax, size cap and minute values: all checked before any VM exists.
     validateCreateInput(opts, this.env);
+    validateMinutes(opts);
     if (opts.expectedSha) opts = { ...opts, expectedSha: opts.expectedSha.toLowerCase() };
     await this.preflight();
     // Match the local client's version so both ends speak the same protocol.
     const t3Version = this.env.T3BOAT_T3_VERSION ?? (await this.t3.version());
-    const ttlMinutes = opts.ttlMinutes ?? DEFAULT_TTL_MINUTES;
+    const ceiling = this.ceilingMinutes({ maxTtlMinutes: opts.maxTtlMinutes });
+    // The initial TTL never exceeds the ceiling either.
+    const ttlMinutes = Math.min(opts.ttlMinutes ?? DEFAULT_TTL_MINUTES, ceiling);
     const name = opts.name ?? `t3boat-${randomUUID().slice(0, 8)}`;
+    if (opts.ttlMinutes !== undefined && ttlMinutes < opts.ttlMinutes) {
+      progress(`ttlMinutes ${opts.ttlMinutes} exceeds the ${ceiling} min ceiling; using ${ttlMinutes}`);
+    }
 
     progress(`creating boat sandbox ${name}`);
     const forwarded = Object.fromEntries(
@@ -383,20 +440,10 @@ export class SandboxManager {
         .map((k) => [k, this.env[k]!]),
     );
     const env = { ...forwarded, ...opts.env };
-    const created = await this.boat.createSandbox({
-      name,
-      ttlSeconds: ttlMinutes * 60,
-      labels: { [LABEL]: "1", t3boatName: name },
-      idempotencyKey: randomUUID(),
-      ...(Object.keys(env).length ? { env } : {}),
-      // Always explicit, so the size cap never depends on boat's default machine type.
-      type: opts.size ?? DEFAULT_SIZE,
-      ...(opts.boatEnvironment ? { environment: opts.boatEnvironment } : {}),
-    });
-
+    // Everything that can fail is computed before the VM exists. The lifetime is measured from just
+    // before the create call, so boat's own creation time is never earlier than createdAt.
     const createdMs = Date.now();
-    const s: ManagedSandbox = {
-      sandboxId: created.id,
+    const base: Omit<ManagedSandbox, "sandboxId"> = {
       name,
       phase: "creating",
       createdAt: new Date(createdMs).toISOString(),
@@ -407,14 +454,24 @@ export class SandboxManager {
       access: opts.access ?? "full-access",
       idleMinutes: opts.idleMinutes ?? 10,
       ttlMinutes,
-      ...(Number.isFinite(opts.maxTtlMinutes) && opts.maxTtlMinutes! > 0 ? { maxTtlMinutes: opts.maxTtlMinutes } : {}),
+      maxTtlMinutes: ceiling,
       keepAlive: opts.keepAlive ?? false,
       sawThread: false,
     };
-    s.maxTtlMinutes = this.ceilingMinutes(s);
+    const created = await this.boat.createSandbox({
+      name,
+      ttlSeconds: Math.floor(ttlMinutes * 60),
+      labels: { [LABEL]: "1", t3boatName: name },
+      idempotencyKey: randomUUID(),
+      ...(Object.keys(env).length ? { env } : {}),
+      // Always explicit, so the size cap never depends on boat's default machine type.
+      type: opts.size ?? DEFAULT_SIZE,
+      ...(opts.boatEnvironment ? { environment: opts.boatEnvironment } : {}),
+    });
+    const s: ManagedSandbox = { ...base, sandboxId: created.id };
     // From here on a VM exists: every failure (including state writes) goes through cleanup below.
-    this.sandboxes.set(s.sandboxId, s);
     try {
+      this.sandboxes.set(s.sandboxId, s);
       this.persist(s, {}, true);
       await this.provision(s, { ...opts, env }, t3Version, progress);
       return s;
@@ -582,6 +639,11 @@ export class SandboxManager {
     if (!s) throw new Error(`no managed sandbox ${idOrEnv}`);
     // State writes are best effort here: nothing may stand between us and the delete call.
     this.tryUpdate(s, { phase: "destroying" });
+    return this.finishDestroy(s);
+  }
+
+  /** Unlink, then delete the VM (404 = already gone), then tombstone the record. */
+  private async finishDestroy(s: ManagedSandbox): Promise<ManagedSandbox> {
     let unlinkError: unknown;
     if (s.environmentId) {
       try {
@@ -607,15 +669,26 @@ export class SandboxManager {
   }
 
   /**
-   * Reads thread statuses on the VM and records activity. Returns true when the sandbox is in use: a thread
-   * is running, or waits on the user (pending question, user input or approval). Waiting on the user is
-   * not idle: it refreshes lastBusyAt and counts as busy for TTL extension.
+   * Reads thread statuses on the VM and records activity. `busy`: a thread is running or waits on the user
+   * (pending question, user input or approval); waiting on the user is not idle, refreshes lastBusyAt and
+   * counts for TTL extension. `known` is false when any part of the scan failed or was incomplete (a project
+   * listing failed, a row was malformed, a question check failed or was skipped): callers must then treat
+   * the sandbox as busy. Throws on transport errors and unparseable output (also "not known").
    */
-  async refresh(s: ManagedSandbox): Promise<boolean> {
+  async refresh(s: ManagedSandbox): Promise<ActivityScan> {
     const r = await this.boat.exec(s.sandboxId, threadListCommand, 30);
-    if (r.exitCode !== 0) throw new Error(r.stderr || r.stdout);
-    const parsed = JSON.parse(r.stdout || "[]");
-    const rows: Record<string, unknown>[] = (Array.isArray(parsed) ? parsed : []).filter((t) => t && typeof t === "object");
+    if (r.exitCode !== 0) throw new Error(`thread list failed (exit ${r.exitCode}): ${r.stderr || r.stdout}`);
+    const parsed: unknown = JSON.parse(r.stdout);
+    if (!Array.isArray(parsed)) throw new Error("thread list did not return a JSON array");
+    let known = true;
+    const rows: Record<string, unknown>[] = [];
+    for (const t of parsed) {
+      if (!t || typeof t !== "object" || (t as any)[THREAD_LIST_ERROR] === true || typeof (t as any).threadId !== "string" || (t as any).status == null) {
+        known = false;
+        continue;
+      }
+      rows.push(t as Record<string, unknown>);
+    }
     const threads: ThreadInfo[] = rows.map((t) => ({
       threadId: String(t.threadId),
       ...(typeof t.title === "string" ? { title: t.title } : {}),
@@ -623,39 +696,51 @@ export class SandboxManager {
       ...(isAwaitingInput(t) ? { awaitingInput: true } : {}),
     }));
     // A turn that ended with a plain-text question is listed as "completed": check its last message.
-    const candidates = rows
-      .filter((t) => !isBusyThread(t) && !isAwaitingInput(t) && mayEndWithQuestion(t))
-      .sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")))
-      .slice(0, MAX_ATTENTION_CHECKS)
-      .map((t) => String(t.threadId));
-    if (candidates.length) {
-      const a = await this.boat.exec(s.sandboxId, threadAttentionCommand(candidates), 60).catch(() => undefined);
-      for (const line of a?.stdout.split("\n") ?? []) {
-        let row: any;
-        try {
-          row = JSON.parse(line);
-        } catch {
-          continue;
+    // Every candidate must be checked successfully, or the scan is incomplete.
+    const candidates = rows.filter((t) => !isBusyThread(t) && !isAwaitingInput(t) && mayEndWithQuestion(t)).map((t) => String(t.threadId));
+    if (candidates.length > MAX_ATTENTION_CHECKS) {
+      known = false;
+    } else if (candidates.length) {
+      const timeout = Math.min(600, 30 + 3 * candidates.length);
+      const a = await this.boat.exec(s.sandboxId, threadAttentionCommand(candidates), timeout).catch(() => undefined);
+      if (!a || a.exitCode !== 0) {
+        known = false;
+      } else {
+        const checked = new Set<string>();
+        for (const line of a.stdout.split("\n")) {
+          if (!line.trim()) continue;
+          let row: any;
+          try {
+            row = JSON.parse(line);
+          } catch {
+            known = false;
+            continue;
+          }
+          if (typeof row?.threadId !== "string" || row[ATTENTION_ERROR] === true) continue;
+          checked.add(row.threadId);
+          if (row.endedWithQuestion !== true && !(Number(row.pendingRequestCount) > 0)) continue;
+          const t = threads.find((x) => x.threadId === row.threadId);
+          if (t) t.awaitingInput = true;
         }
-        if (row?.endedWithQuestion !== true && !(Number(row?.pendingRequestCount) > 0)) continue;
-        const t = threads.find((x) => x.threadId === String(row.threadId));
-        if (t) t.awaitingInput = true;
+        if (candidates.some((c) => !checked.has(c))) known = false;
       }
     }
     const busy = threads.some((t) => isBusyThread(t) || t.awaitingInput === true);
-    this.update(s, {
-      threads,
-      sawThread: s.sawThread || threads.length > 0,
-      ...(busy ? { lastBusyAt: new Date().toISOString() } : {}),
-    });
-    return busy;
+    const sawThread = s.sawThread || threads.length > 0;
+    // Skip no-op writes: every write bumps the version, which makes other managers re-check.
+    if (busy || sawThread !== s.sawThread || JSON.stringify(threads) !== JSON.stringify(s.threads ?? [])) {
+      this.update(s, { threads, sawThread, ...(busy ? { lastBusyAt: new Date().toISOString() } : {}) });
+    }
+    return { busy, known };
   }
 
   /**
    * Keeps a busy sandbox from hitting boat's auto-stop mid-task: when less than ttlMarginMinutes is left,
    * PATCHes the TTL so the deadline is ttlStepMinutes from now, but never past the ceiling (createdAt +
-   * ceilingMinutes). At the ceiling it stops extending and logs once. A failed PATCH is logged and retried
-   * on the next tick; it never throws.
+   * ceilingMinutes). ttlSeconds is computed right before the PATCH from the absolute ceiling, minus
+   * CEILING_SLACK_MS for the time boat takes to apply it; a deadline boat reports past the ceiling is pulled
+   * back with a second PATCH. At the ceiling it stops extending and logs once. A failed PATCH is logged and
+   * retried on the next tick; this never throws.
    */
   async extendTtl(s: ManagedSandbox, boatInfo: BoatSandbox | undefined, log: (msg: string) => void): Promise<void> {
     const now = Date.now();
@@ -673,9 +758,8 @@ export class SandboxManager {
     }
     const ceilingMin = this.ceilingMinutes(s);
     const ceilingAt = Date.parse(s.createdAt) + ceilingMin * 60_000;
-    const target = Math.min(now + this.ttlStepMinutes * 60_000, ceilingAt);
-    const ttlSeconds = Math.floor((target - now) / 1000);
-    if (target - expires < 60_000 || ttlSeconds < 60) {
+    const limit = ceilingAt - CEILING_SLACK_MS;
+    const atCeiling = () => {
       if (!s.ttlCeilingReached) {
         log(
           `${s.name} reached its ${ceilingMin} min lifetime ceiling; not extending the TTL further ` +
@@ -683,34 +767,60 @@ export class SandboxManager {
         );
         this.tryUpdate(s, { ttlCeilingReached: true, expiresAt: new Date(expires).toISOString() });
       }
-      return;
-    }
+    };
+    if (Math.min(now + this.ttlStepMinutes * 60_000, limit) - expires < 60_000) return atCeiling();
+    // Computed at send time from the absolute ceiling.
+    const sendAt = Date.now();
+    const ttlSeconds = Math.floor((Math.min(sendAt + this.ttlStepMinutes * 60_000, limit) - sendAt) / 1000);
+    if (ttlSeconds < 60) return atCeiling();
+    let res: BoatSandbox | undefined;
     try {
-      await this.boat.updateSandbox(s.sandboxId, { ttlSeconds, extendOnly: true });
+      res = await this.boat.updateSandbox(s.sandboxId, { ttlSeconds, extendOnly: true });
     } catch (e) {
       log(`could not extend the TTL of ${s.name} (retrying next tick): ${errorMessage(e)}`);
       return;
     }
-    const expiresAt = new Date(now + ttlSeconds * 1000).toISOString();
-    this.tryUpdate(s, { expiresAt, ttlExtendedAt: new Date(now).toISOString() });
+    let deadline = Date.parse(String(res?.archiveAfter ?? ""));
+    if (!Number.isFinite(deadline)) deadline = sendAt + ttlSeconds * 1000;
+    if (deadline > ceilingAt) {
+      // boat applied the TTL later than allowed for: pull the deadline back to the ceiling.
+      const back = Math.floor((ceilingAt - Date.now()) / 1000) - 5;
+      if (back >= 1) {
+        try {
+          const r2 = await this.boat.updateSandbox(s.sandboxId, { ttlSeconds: back });
+          const d2 = Date.parse(String(r2?.archiveAfter ?? ""));
+          deadline = Number.isFinite(d2) ? d2 : Date.now() + back * 1000;
+        } catch (e) {
+          log(`could not pull the TTL of ${s.name} back to its ceiling: ${errorMessage(e)}`);
+        }
+      }
+    }
+    const expiresAt = new Date(deadline).toISOString();
+    this.tryUpdate(s, { expiresAt, ttlExtendedAt: new Date(sendAt).toISOString() });
     log(`extended ${s.name} TTL to ${expiresAt} (busy; ceiling ${new Date(ceilingAt).toISOString()})`);
   }
 
-  /** Destroys `s` unless another manager is already on it or it is gone. Returns whether it ran. */
-  private async reapOne(s: ManagedSandbox): Promise<boolean> {
-    if (!this.claim(s)) return false;
-    await this.destroy(s.sandboxId);
+  /**
+   * Destroys `s` if the record is still at `expectedVersion` (the version the decision was made on) and
+   * no other manager is on it. Returns whether it ran.
+   */
+  private async reapOne(s: ManagedSandbox, expectedVersion: number | undefined): Promise<boolean> {
+    this.hooks.beforeClaim?.(s);
+    if (!this.claim(s, expectedVersion)) return false;
+    await this.finishDestroy(s);
     return true;
   }
 
   /**
-   * Auto-cleanup. A ready sandbox is destroyed when:
-   *  - it ran at least one thread, none is busy or waiting on the user now, and the last activity was
-   *    idleMinutes ago; or
-   *  - no thread ever started within idleMinutes * 3 of becoming ready (forgotten sandbox).
-   * keepAlive skips idle cleanup. While busy, the TTL is extended up to the lifetime ceiling.
-   * Sandboxes that failed or were abandoned mid-setup are deleted too. boat's own TTL is the backstop.
-   * Several managers may reap one state dir: deletes are claimed per record and idempotent.
+   * Auto-cleanup. Deleting needs positive proof:
+   *  - a ready sandbox that ran at least one thread, where a complete scan shows no thread busy or waiting on
+   *    the user, and the last activity was idleMinutes ago; or
+   *  - a ready sandbox where no thread ever started within idleMinutes * 3 (forgotten), on a complete scan;
+   *  - records that failed, are being destroyed, were stuck mid-setup for 30 min, or that boat already
+   *    archived or deleted.
+   * A failed, incomplete or unparseable scan counts as busy: never deleted, and its TTL is extended.
+   * keepAlive skips idle cleanup. The delete is claimed atomically with a re-check that the record did not
+   * change since the decision (another manager may have recorded activity); otherwise it waits a tick.
    */
   async reap(log: (msg: string) => void = () => {}): Promise<void> {
     if (this.reaping) return;
@@ -726,13 +836,14 @@ export class SandboxManager {
       for (const s of this.list()) {
         try {
           if (s.phase === "failed" || s.phase === "destroying") {
-            if (await this.reapOne(s)) say(`reaped ${s.name} (${s.phase})`);
+            if (await this.reapOne(s, s.version)) say(`reaped ${s.name} (${s.phase})`);
             continue;
           }
           if (s.phase !== "ready") {
-            if (minutesSince(s.createdAt) > 30 && (await this.reapOne(s))) say(`reaped ${s.name} (stuck in ${s.phase})`);
+            if (minutesSince(s.createdAt) > 30 && (await this.reapOne(s, s.version))) say(`reaped ${s.name} (stuck in ${s.phase})`);
             continue;
           }
+          const seen = s.version;
           let info: BoatSandbox | undefined;
           let boatState: string;
           try {
@@ -742,19 +853,26 @@ export class SandboxManager {
             boatState = e?.status === 404 ? "gone" : "unknown";
           }
           if (boatState === "gone" || boatState === "archived" || boatState === "archiving") {
-            if (await this.reapOne(s)) say(`reaped ${s.name} (boat state ${boatState}, probably TTL)`);
+            if (await this.reapOne(s, seen)) say(`reaped ${s.name} (boat state ${boatState}, probably TTL)`);
             continue;
           }
-          const busy = await this.refresh(s);
+          let scan: ActivityScan;
+          try {
+            scan = await this.refresh(s);
+          } catch (e) {
+            say(`could not read threads on ${s.name}, treating it as busy: ${errorMessage(e)}`);
+            scan = { busy: true, known: false };
+          }
           if (!this.sandboxes.has(s.sandboxId)) continue; // deleted by another manager meanwhile
-          if (busy) {
+          if (!scan.known && !scan.busy) say(`thread scan on ${s.name} was incomplete, treating it as busy`);
+          if (scan.busy || !scan.known) {
             await this.extendTtl(s, info, say);
             continue;
           }
           if (s.keepAlive) continue;
           const idleFor = minutesSince(s.lastBusyAt ?? s.createdAt);
           const limit = s.sawThread ? s.idleMinutes : s.idleMinutes * 3;
-          if (idleFor >= limit && (await this.reapOne(s))) say(`reaped ${s.name}: idle ${idleFor.toFixed(1)} min`);
+          if (idleFor >= limit && (await this.reapOne(s, s.version))) say(`reaped ${s.name}: idle ${idleFor.toFixed(1)} min`);
         } catch (e) {
           say(`reap check failed for ${s.name}: ${errorMessage(e)}`);
         }
