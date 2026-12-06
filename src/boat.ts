@@ -30,6 +30,17 @@ export interface AiProxySettings {
   proxyUrl?: string;
 }
 
+/** A boat saved snapshot (https://docs.boat.dev/snapshots/templates.md). */
+export interface SavedSnapshot {
+  name: string;
+  status: "saving" | "ready" | "failed" | string;
+  snapshotId?: string;
+  sourceSandboxId?: string;
+  error?: string;
+  createdAt?: string;
+  [key: string]: unknown;
+}
+
 export class BoatError extends Error {
   readonly status: number;
   readonly code: string | undefined;
@@ -135,6 +146,8 @@ export class BoatClient {
     labels?: Record<string, string>;
     env?: Record<string, string>;
     environment?: string;
+    /** Start from this saved snapshot (`POST /saved-snapshots` name). */
+    from?: string;
     idempotencyKey: string;
   }): Promise<BoatSandbox> {
     const { idempotencyKey, ...body } = input;
@@ -245,6 +258,41 @@ export class BoatClient {
       ...(body.enabledAt !== undefined ? { enabledAt: body.enabledAt } : {}),
       ...(typeof body.proxyUrl === "string" ? { proxyUrl: body.proxyUrl } : {}),
     };
+  }
+
+  /**
+   * `POST /sandboxes/{id}/resume` (https://docs.boat.dev/api/reference/sandboxes/resume-sandbox.md): starts a
+   * stopped sandbox from its newest snapshot. Counts against boat's start limits. `ttlSeconds` sets the new
+   * auto-stop. Retried while boat reports a retryable state (e.g. still stopping).
+   */
+  async resumeSandbox(id: string, input: { ttlSeconds?: number } = {}): Promise<BoatSandbox> {
+    const res = await this.withRetry(() => this.request("POST", `/sandboxes/${encodeURIComponent(id)}/resume`, input));
+    return res.sandbox ?? res;
+  }
+
+  /**
+   * `POST /saved-snapshots` (https://docs.boat.dev/api/reference/snapshots/save-saved-snapshot.md): freezes the
+   * sandbox's current disk under `name`. Answers at once with status `saving`; poll `getSavedSnapshot`.
+   */
+  async saveSnapshot(sandboxId: string, name: string): Promise<SavedSnapshot> {
+    const res = await this.withRetry(() => this.request("POST", "/saved-snapshots", { sandboxId, name }));
+    return res.snapshot ?? res;
+  }
+
+  /** `GET /saved-snapshots/{name}`. Throws BoatError (404 `snapshot_not_found` when it does not exist). */
+  async getSavedSnapshot(name: string): Promise<SavedSnapshot> {
+    const res = await this.request("GET", `/saved-snapshots/${encodeURIComponent(name)}`, undefined, {}, 30_000);
+    return res.snapshot ?? res;
+  }
+
+  /** `DELETE /saved-snapshots/{name}`. A 404 (already gone) is success. */
+  async deleteSavedSnapshot(name: string): Promise<void> {
+    try {
+      await this.request("DELETE", `/saved-snapshots/${encodeURIComponent(name)}`);
+    } catch (e) {
+      if (e instanceof BoatError && e.status === 404) return;
+      throw e;
+    }
   }
 
   /** Permanently deletes the sandbox and its snapshots. */

@@ -99,6 +99,7 @@ export function projectSetupCommand(
   ref: string | undefined,
   dir: string,
   expectedSha?: string,
+  opts: { refresh?: boolean } = {},
 ): string {
   const git = `git -C ${sh(dir)}`;
   // Never follow HTTP redirects: GitHub redirects transferred/renamed repos, which would let an
@@ -110,6 +111,12 @@ export function projectSetupCommand(
     `{ if [ -e ${sh(dir)} ]; then` +
       ` [ -d ${sh(dir)}/.git ] && [ "$(${git} remote get-url origin 2>/dev/null)" = ${sh(repo)} ] ||` +
       ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: checkout dir exists and its origin is not the requested repo" >&2; false; };` +
+      // A checkout restored from a snapshot is as old as the bake: fetch every branch and tag first, so a
+      // branch ref resolves to today's remote tip (not the baked one) and a newer pinned commit is present.
+      (opts.refresh
+        ? ` ${fetch} --prune --tags origin '+refs/heads/*:refs/remotes/origin/*' ||` +
+          ` { echo "t3boat: fetching the restored checkout failed" >&2; false; };`
+        : "") +
       ` else git -c ${NO_REDIRECTS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)}; fi; }`,
   ];
   if (ref) {
@@ -138,6 +145,57 @@ export function projectSetupCommand(
   );
   return steps.join(" && ");
 }
+
+/** Marker line `lockfileCommand` prints: `T3BOAT_LOCK=<file>:<sha256>` or `T3BOAT_LOCK=none`. */
+export const LOCK_MARKER = "T3BOAT_LOCK=";
+
+/** Lockfiles t3boat knows, in the order they are looked for, with the command that installs from each. */
+export const LOCKFILES: Record<string, string> = {
+  "pnpm-lock.yaml": `{ command -v pnpm >/dev/null || corepack enable --install-directory "$HOME/.local/bin" pnpm; } && pnpm install --frozen-lockfile`,
+  "yarn.lock": `{ command -v yarn >/dev/null || corepack enable --install-directory "$HOME/.local/bin" yarn; } && { yarn install --immutable || yarn install --frozen-lockfile; }`,
+  "bun.lock": "bun install --frozen-lockfile",
+  "bun.lockb": "bun install --frozen-lockfile",
+  "package-lock.json": "npm ci --no-fund --no-audit",
+};
+
+/** Prints the lockfile in `dir` and its sha256 (`LOCK_MARKER` line). Exits non-zero only if hashing fails. */
+export function lockfileCommand(dir: string): string {
+  const files = Object.keys(LOCKFILES).map(sh).join(" ");
+  return (
+    `cd ${sh(dir)} && for f in ${files}; do if [ -f "$f" ]; then` +
+    ` h=$(sha256sum -- "$f" | cut -d' ' -f1) && [ -n "$h" ] && echo "${LOCK_MARKER}$f:$h" && exit 0; exit 1; fi; done;` +
+    ` echo "${LOCK_MARKER}none"`
+  );
+}
+
+/** The lockfile `lockfileCommand` reported: undefined when unparseable, null when the repo has none. */
+export function parseLockfile(stdout: string): { lockfile: string; hash: string } | null | undefined {
+  if (/^T3BOAT_LOCK=none\s*$/m.test(stdout)) return null;
+  const m = stdout.match(/^T3BOAT_LOCK=([A-Za-z0-9._-]+):([0-9a-f]{64})\s*$/m);
+  if (!m || !(m[1]! in LOCKFILES)) return undefined;
+  return { lockfile: m[1]!, hash: m[2]! };
+}
+
+/** Installs the repo's dependencies from `lockfile` (one of LOCKFILES), with the VM's node on PATH. */
+export function depsInstallCommand(dir: string, lockfile: string): string {
+  const install = LOCKFILES[lockfile];
+  if (!install) throw new Error(`unknown lockfile ${JSON.stringify(lockfile)}`);
+  return `export PATH="$HOME/.local/bin:$HOME/.t3boat/node/bin:$PATH" && cd ${sh(dir)} && ${install} 2>&1 | tail -40; exit \${PIPESTATUS[0]}`;
+}
+
+/**
+ * Run on a bake sandbox right before its snapshot is saved: stops any T3 server and removes per-machine
+ * state, so sandboxes started from the snapshot never share a T3 identity, pairing state, project registry,
+ * logs or env file. Keeps the installed binaries, provider CLIs, settings.json, serve.sh and the checkout.
+ */
+export const bakeScrubCommand = [
+  // Bracketed patterns, so pkill never matches the shell running this very command line.
+  `pkill -f '[.]t3boat/serve[.]sh' 2>/dev/null || true;`,
+  `pkill -f '[t]3 serve' 2>/dev/null || true;`,
+  `find "$HOME/.t3/userdata" -mindepth 1 -maxdepth 1 ! -name settings.json -exec rm -rf {} + 2>/dev/null || true;`,
+  `rm -rf "$HOME/.t3boat/env" "$HOME/.t3boat/serve.log" "$HOME/.t3boat/serve.lock" "$HOME/.bash_history" 2>/dev/null || true;`,
+  `echo "[t3boat] scrubbed"`,
+].join(" ");
 
 /** The commit `projectSetupCommand` reported, or undefined. */
 export function parseHeadSha(stdout: string): string | undefined {

@@ -1,4 +1,4 @@
-// Client-side pacing of sandbox starts (create now; resume once it exists), so a burst of creates queues
+// Client-side pacing of sandbox starts (create, bake and resume), so a burst of creates queues
 // here instead of failing on boat's start limits (429 rate_limited). boat counts starts per minute, hour
 // and day (https://docs.boat.dev/limits.md); the defaults are the $20 plan's 12 / 60 / 200.
 //
@@ -75,7 +75,8 @@ export function startWait(starts: number[], now: number, limits: StartLimits): {
   return { waitMs: Math.max(0, Math.ceil(waitMs)), ...(window ? { window } : {}) };
 }
 
-export type StartKind = "create" | "resume";
+/** What a start is for (all three count against the same budget): a create, a bake, or a resume. */
+export type StartKind = "create" | "bake" | "resume";
 
 /** The shared start log is unusable: no start may go out (nothing was created). */
 export class StartPacingError extends Error {}

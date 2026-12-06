@@ -122,8 +122,10 @@ and no reaper or GC runs.
 
 | Tool | What it does |
 | - | - |
-| `boat_sandbox_create` | Boots and links a sandbox. Returns `environmentId` and `projectId` for `delegate_task`'s `target`. 1–4 min. |
-| `boat_sandbox_list` | Managed sandboxes, their remote threads and statuses. |
+| `boat_sandbox_create` | Boots and links a sandbox, from the newest matching baked snapshot when there is one (see *Golden boot*). Returns `environmentId` and `projectId` for `delegate_task`'s `target`, plus `bootPath` (`snapshot` or `cold`), `snapshot` / `coldReason` and per-phase `boot.timing`. `snapshot: false` always boots cold. 1–4 min cold. |
+| `boat_bake` | Bakes a golden snapshot (T3 at the local version, Claude Code and Codex CLIs, optionally a repo's dependencies) on a protected sandbox. |
+| `boat_sandbox_resume` | Resumes a parked sandbox and re-inits T3 in it (restarts `t3 serve`, new pairing, re-link; a new `environmentId` may be returned). |
+| `boat_sandbox_list` | Managed sandboxes, their remote threads and statuses, and the snapshot catalogue. |
 | `boat_sandbox_destroy` | Unlink + permanently delete now (running or parked). A protected sandbox needs `force: true`. |
 | `boat_sandbox_configure` | Change `keepAlive`. (`idleMinutes` is accepted but deprecated: no effect.) |
 | `boat_sandbox_exec` | Run a shell command on the VM (debugging). |
@@ -297,6 +299,133 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   follower stops instead of retrying a dead peer. The GC deletes first and unlinks after, so nothing is awaited
   between its last boat read and the DELETE; a failed unlink is retried on the next pass (boat's 404).
 
+## Golden boot: bake, snapshot boot, resume
+
+A cold create installs T3 Code, node and the provider CLIs on a fresh VM (1–4 min). A **bake** does that once and
+saves the result as a boat [saved snapshot](https://docs.boat.dev/snapshots/templates.md); later creates start
+from it and only check out the commit, start `t3 serve` and link. The target (under ~40 s from create to linked)
+is measured in the live pilot, not in tests.
+
+### Bake
+
+`boat_bake` / `t3boat bake [--repo <url|none>] [--ref <ref>] [--expected-sha <40-hex>] [--size small]`:
+
+1. Boots a sandbox (counts against start pacing, kind `bake`) carrying the **protected** marker (record field and
+   boat label `t3boatProtected=1`) and the label `t3boatBake=1`. The GC never deletes it, the reaper never renews
+   or scans it (it is never idle-for-deletion), and it cannot be resumed.
+2. Installs the **local** T3 version (`T3BOAT_T3_VERSION`, else `t3 --version`: the version the server links to),
+   node, and the Claude Code and Codex CLIs (the same `install.sh` as a cold boot).
+3. With `repo` (default: none, a *base* snapshot): clones it through the slice-1 guarded checkout (owner
+   allowlist, ref validation, `expectedSha` checked against `headSha`, no redirects), hashes its lockfile
+   (`pnpm-lock.yaml`, `yarn.lock`, `bun.lock(b)` or `package-lock.json`, sha256) and installs the dependencies
+   from it (`pnpm install --frozen-lockfile`, `yarn install --immutable`, `bun install --frozen-lockfile`,
+   `npm ci`). A failed install fails the bake.
+4. Scrubs per-machine T3 state (stops `t3 serve`; removes `~/.t3/userdata` except `settings.json`, the env file,
+   logs and shell history), so sandboxes started from the snapshot never share a T3 identity, pairing or project
+   registry. Installed binaries, settings, `serve.sh` and the checkout stay.
+5. Saves the snapshot (`t3b-<repo hash>-<yyyymmddhhmmss>-<rand>`) and waits until boat reports it `ready`
+   (30 min max), then catalogues it in `<stateDir>/snapshots.json` with its T3 version, repo (`owner/name` and a
+   hash of the exact clone URL, never the URL), lockfile and its hash, commit and date. boat's saved snapshots
+   carry only a name, so this catalogue is where the labels live; it is written under a lock and redacted.
+6. Shortens the bake sandbox's TTL to 5 min, so boat parks it soon (it stays protected; the snapshot does not
+   depend on it), and **prunes** (below).
+
+A failed bake goes through the slice-1 delete-first cleanup (boat DELETE first; a commit-guard failure always
+deletes, even with `T3BOAT_KEEP_FAILED=1`; a failed DELETE leaves a *forced* destroy the GC finishes). It never
+deletes or replaces an existing snapshot: every bake saves under a new name, and a save that failed or timed out
+is queued for deletion at the next prune.
+
+### Create from a snapshot
+
+`boat_sandbox_create` (and `t3boat create`) looks up the catalogue:
+
+- the newest snapshot with **the same T3 version**, first among those baked for this repo at the same clone URL,
+  else among base snapshots;
+- it is leased (so no prune removes it while this create runs) and checked on boat (`GET /saved-snapshots/{name}`
+  must say `ready`);
+- the sandbox is created with `from: <name>` (start pacing, kind `create`); no install runs;
+- the shared post-boot T3 init runs: start `t3 serve`, then the guarded checkout **with a fetch first** (a restored
+  checkout is as old as the bake, so branches and tags are fetched and `ref` resolves to today's tip; the exact
+  commit is checked out and `expectedSha`/`headSha` are enforced as in slice 1, delete on mismatch), then the
+  dependency step, then expose, pair and link;
+- dependencies are reinstalled **only when the lockfile hash changed** since the bake (or a lockfile appeared). A
+  base snapshot has no baked dependencies, so a repo create on it installs none, as on a cold boot. A failed
+  refresh is a warning (the baked dependencies stay), not a failed create.
+
+The result says which path was used: `bootPath: "snapshot"` with `snapshot` (and `boot.snapshotId`), or
+`bootPath: "cold"` with `coldReason`.
+
+### Fallback to a cold boot
+
+Cold (today's path, unchanged) when: there is no snapshot (`no base snapshot`, `no snapshot for <repo> or a base
+snapshot`); only snapshots of another T3 version exist (`T3 version mismatch: … has t3 X, local t3 is Y`); the
+catalogue is unreadable; boat no longer has the snapshot (it is dropped from the catalogue) or does not report it
+ready; it was pruned meanwhile; or the create passed `snapshot: false` (`--no-snapshot`). The reason is in the
+result (`coldReason`) and the log.
+
+### Staleness
+
+A snapshot older than `T3BOAT_SNAPSHOT_MAX_AGE_DAYS` (default **7**: T3 Code and dependencies move weekly or faster,
+and an older snapshot mostly reinstalls anyway) is stale. `T3BOAT_SNAPSHOT_STALE` decides:
+
+- `warn` (default): boot cold, with a `WARNING:` in the log and in `boot.warnings`;
+- `rebake`: bake a fresh snapshot for the same key first (same repo, ref and `expectedSha`), then boot from it
+  (`boot.rebaked: true`). If the rebake fails, boot cold with a warning.
+
+### Pruning
+
+After a **successful** bake only, t3boat keeps the `T3BOAT_SNAPSHOT_KEEP` (default **2**) newest snapshots per key
+and deletes the older ones on boat. The key is the repo at its clone URL, or "base": a bake for a new T3 version or
+a changed lockfile supersedes older ones of the same repo. A snapshot is never pruned while a running create uses
+it: a live lease (its process is alive; a lease that can't be read counts as live) or a sandbox record still in
+setup that booted from it. If any sandbox record is unreadable, nothing is pruned (it can't tell). A boat delete
+that fails is retried after the next bake.
+
+### Timing
+
+Every create (and resume and bake) records `boot.timing` in its state record and result: `startedAt`, `totalMs`
+(create start, before any pacing wait, to linked) and `phases` in ms: `pacing`, `snapshotRestore` or `coldCreate`
+(boat create until ready) or `resume`, `install` (cold and bake), `t3Serve`, `checkout`, `deps`, `link` (expose,
+pairing, link) and `snapshotSave` (bake). Like every record field it is written through the redactor.
+
+### Resume
+
+`boat_sandbox_resume` / `t3boat resume <id>` brings a parked sandbox back:
+
+1. Reads boat (404, malformed answers and `archiving` are refused) and claims the record with a compare-and-swap
+   to `starting`: if the GC decided a delete (`destroying`) or changed the record meanwhile, the resume is refused;
+   once claimed, a GC decision made on the old version is stale and the GC does not delete.
+2. `POST /sandboxes/{id}/resume` with the sandbox's TTL (start pacing, kind `resume`), then waits until ready. A
+   sandbox boat already reports running (resumed outside t3boat) skips this step.
+3. Runs the **same post-boot T3 init** as a snapshot boot: restart `t3 serve`, expose the port again, create a
+   fresh pairing code, drop the old link and link again (the `environmentId` may change).
+4. Marks it `ready` and live (park fields cleared, `lastBoatState: "live"`), so the TTL tick and the GC treat it
+   like any running sandbox. Its lifetime ceiling and UNKNOWN ceiling count from `resumedAt`. While a resume is in
+   progress the TTL tick leaves the record alone even if boat still reports it archived.
+
+A failed resume never deletes the sandbox: the error is recorded and it goes back to normal management (it parks
+again at its TTL when idle).
+
+### Live-pilot assumptions
+
+No boat account was used to build this; the client follows boat's public API reference, and these shapes are
+assumed until the live pilot confirms them:
+
+- `POST /saved-snapshots` `{ sandboxId, name }` answers `202` with `{ snapshot: { name, status: "saving" } }`;
+  `GET /saved-snapshots/{name}` returns `{ snapshot: { name, status: "saving" | "ready" | "failed", snapshotId?,
+  error? } }`, `404 snapshot_not_found` when missing; `DELETE /saved-snapshots/{name}` deletes it (404 = gone).
+  Names match `^[a-z0-9][a-z0-9-]{0,62}$`. Saved snapshots have no labels, hence the local catalogue.
+- `POST /sandboxes` accepts `from: <saved snapshot name>` together with an explicit `type`, `labels`, `env`,
+  `ttlSeconds` and `environment`, and the new sandbox is independent of the bake sandbox.
+- `POST /sandboxes/{id}/resume` `{ ttlSeconds }` answers `202` (`{ sandbox: { state: "provisioning" } }`), counts
+  as a start, and the sandbox reaches `ready`/`idle`/`running` (polled with `GET`). `409` codes such as
+  `sandbox_stopping` are reported, not retried (only boat's retryable answers are).
+- A saved snapshot of a sandbox restores its home directory (installed tools under `~/.local`, `~/.t3boat`,
+  `~/.t3/userdata/settings.json`, the checkout and `node_modules`), and a restore is a reboot: no process survives,
+  so `t3 serve` is always started by the T3 init.
+- `PATCH /sandboxes/{id}` `{ ttlSeconds }` without `extendOnly` sets the auto-stop to now + ttlSeconds (used to park
+  a finished bake sandbox early).
+
 ## State
 
 Every MCP server (T3 starts one per thread that uses it) and the CLI share one state dir, `T3BOAT_STATE_DIR`
@@ -356,6 +485,9 @@ manage each other's sandboxes without overwriting each other's records:
 | `T3BOAT_ALLOWED_OWNERS` | `natedog23z`; comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
 | `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request |
 | `T3BOAT_DOCTOR_STRICT` | `1` = `doctor` / `boat_doctor` treat an unverifiable AI proxy state as a failure |
+| `T3BOAT_SNAPSHOT_MAX_AGE_DAYS` | `7`; a snapshot older than this is stale (see *Golden boot*) |
+| `T3BOAT_SNAPSHOT_STALE` | `warn`; what a create does with a stale snapshot: `warn` (boot cold with a warning) or `rebake` (bake a fresh one first) |
+| `T3BOAT_SNAPSHOT_KEEP` | `2`; snapshots kept per key after a successful bake (older ones are pruned, never one in use) |
 
 ## Safety guards
 
@@ -429,7 +561,9 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
 `npx t3code-boat` with no arguments starts the MCP server on stdio (installed globally, the command is also available as `t3boat`). With arguments it is a CLI over the same operations:
 
 ```
-npx t3code-boat create [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small] [--ttl 30] [--max-ttl 480] [--access full-access]
+npx t3code-boat create [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small] [--ttl 30] [--max-ttl 480] [--access full-access] [--no-snapshot]
+npx t3code-boat bake [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small]
+npx t3code-boat resume <id> | snapshots
 npx t3code-boat doctor [--strict]
 npx t3code-boat list | destroy <id> [--force] | exec <id> <cmd> | reap | gc
 ```
@@ -445,9 +579,12 @@ This is a proof of concept.
 - The lifetime ceiling (`maxTtlMinutes`, default 480) applies also to a task that is still running or waiting on
   input (it is best effort: boat may park it a little after). TTL renewal needs a running t3boat server (or
   `t3boat reap` runs).
-- Idle sandboxes are parked, not resumed: there is no automatic resume or reuse yet (slice 4), so a follow-up sent
-  to a parked sandbox goes nowhere. Within the grace period (24 h by default) a parked VM can be brought back by
-  hand (`boat resume`), but its processes are dead and T3 is not re-initialised on it.
+- Idle sandboxes are parked, not resumed automatically: a follow-up sent to a parked sandbox goes nowhere until
+  someone runs `boat_sandbox_resume` (or `t3boat resume`) within the grace period (24 h by default), which restarts
+  T3 in it and re-links it. A VM resumed by hand with `boat resume` is seen as live again, but its T3 server is
+  only restarted by a t3boat resume.
+- Snapshot boot reuses only snapshots baked by this machine's state dir (the catalogue is local), and the boot-time
+  target (~40 s) is unmeasured until the live pilot.
 - "Ended with a question" is a heuristic: the last assistant message ends in `?`. An agent that closes with an
   optional offer ("Want me to also …?") keeps the sandbox up until the thread is settled, the sandbox is destroyed,
   or the ceiling.

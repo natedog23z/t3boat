@@ -1,6 +1,9 @@
 // t3boat CLI: the same operations as the MCP tools, for testing and cron.
 //   t3boat create [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>] [--idle <min>] [--ttl <min>]
 //                 [--max-ttl <min>] [--access <mode>]   (--idle is deprecated: accepted, no effect)
+//                 [--no-snapshot]   (boot cold even when a matching baked snapshot exists)
+//   t3boat bake [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>]
+//   t3boat resume <id> | snapshots
 //   t3boat list | destroy <id> [--force] | exec <id> <command> | reap | gc | doctor [--strict]
 // `reap` runs one TTL/park tick and then the GC (which skips itself when it ran within its interval);
 // `gc` runs the GC now, ignoring the interval (still one at a time under its lock).
@@ -27,12 +30,14 @@ const die = (e: unknown) => {
 process.on("uncaughtException", die);
 process.on("unhandledRejection", die);
 
+const USAGE = "t3boat create [--no-snapshot]|bake|resume <id>|snapshots|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]";
+
 /** parseArgs, with its errors (which quote the offending argument) redacted. */
 function parseCli() {
   try {
     return parseArgs(cliOptions);
   } catch (e) {
-    process.stderr.write(`[t3boat] ${errorMessage(e)}\nusage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]\n`);
+    process.stderr.write(`[t3boat] ${errorMessage(e)}\nusage: ${USAGE}\n`);
     process.exit(2);
   }
 }
@@ -51,6 +56,7 @@ const cliOptions = {
     "keep-alive": { type: "boolean" },
     strict: { type: "boolean" },
     force: { type: "boolean" },
+    "no-snapshot": { type: "boolean" },
   },
 } as const;
 const { positionals, values } = parseCli();
@@ -103,14 +109,35 @@ try {
             ...minutes,
             access: values.access as any,
             keepAlive: values["keep-alive"],
+            ...(values["no-snapshot"] ? { snapshot: false } : {}),
           },
           log,
         ),
       );
       break;
     }
+    case "bake":
+      print(
+        await m.bake(
+          {
+            repo: values.repo === "none" ? undefined : values.repo,
+            ref: values.ref,
+            expectedSha: values["expected-sha"],
+            size: values.size as Size | undefined,
+          },
+          log,
+        ),
+      );
+      break;
+    case "resume":
+      if (!rest[0]) throw new Error("usage: t3boat resume <id>");
+      print(await m.resume(rest[0], log));
+      break;
+    case "snapshots":
+      print({ snapshots: m.snapshotList() });
+      break;
     case "list":
-      await Promise.all(m.list().filter((s) => s.phase === "ready").map((s) => m.refresh(s).catch(() => {})));
+      await Promise.all(m.list().filter((s) => s.phase === "ready" && !s.bake).map((s) => m.refresh(s).catch(() => {})));
       print({ sandboxes: m.list(), untracked: await m.orphans().catch(() => []) });
       break;
     case "destroy":
@@ -129,7 +156,7 @@ try {
       break;
     }
     default:
-      log("usage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]");
+      log(`usage: ${USAGE}`);
       process.exit(2);
   }
 } catch (e) {
