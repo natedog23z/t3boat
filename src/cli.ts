@@ -1,7 +1,9 @@
 // t3boat CLI: the same operations as the MCP tools, for testing and cron.
 //   t3boat create [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>] [--idle <min>] [--ttl <min>]
-//                 [--max-ttl <min>] [--access <mode>]
-//   t3boat list | destroy <id> | exec <id> <command> | reap | doctor
+//                 [--max-ttl <min>] [--access <mode>]   (--idle is deprecated: accepted, no effect)
+//   t3boat list | destroy <id> [--force] | exec <id> <command> | reap | gc | doctor
+// `reap` runs one TTL/park tick and then the GC (which skips itself when it ran within its interval);
+// `gc` runs the GC now, ignoring the interval (still one at a time under its lock).
 import { parseArgs } from "node:util";
 import { BoatClient } from "./boat.ts";
 import type { Size } from "./guards.ts";
@@ -27,6 +29,7 @@ const { positionals, values } = parseArgs({
     "max-ttl": { type: "string" },
     access: { type: "string" },
     "keep-alive": { type: "boolean" },
+    force: { type: "boolean" },
   },
 });
 const [cmd, ...rest] = positionals;
@@ -81,16 +84,22 @@ try {
       print({ sandboxes: m.list(), untracked: await m.orphans().catch(() => []) });
       break;
     case "destroy":
-      print(await m.destroy(rest[0]!));
+      print(await m.destroy(rest[0]!, { force: values.force === true }));
       break;
     case "exec":
       print(await m.exec(rest[0]!, rest.slice(1).join(" "), 600));
       break;
     case "reap":
       await m.reap(log);
+      await m.gc(log);
       break;
+    case "gc": {
+      const deleted = await m.gc(log, { force: true });
+      log(deleted === undefined ? "GC is running in another process; skipped" : `GC deleted ${deleted} sandbox(es)`);
+      break;
+    }
     default:
-      log("usage: t3boat create|list|destroy <id>|exec <id> <cmd>|reap|doctor");
+      log("usage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor");
       process.exit(2);
   }
 } catch (e) {

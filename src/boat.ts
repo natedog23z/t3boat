@@ -209,7 +209,7 @@ export class BoatClient {
    * only moves later, so several managers extending one sandbox can never shorten it.
    */
   async updateSandbox(id: string, input: { ttlSeconds: number; extendOnly?: boolean }): Promise<BoatSandbox> {
-    // No retry loop: the reaper calls this every tick, so a failure is simply retried on the next one.
+    // No retry loop: the TTL tick calls this every minute, so a failure is simply retried on the next one.
     const res = await this.request("PATCH", `/sandboxes/${encodeURIComponent(id)}`, input);
     return res.sandbox ?? res;
   }

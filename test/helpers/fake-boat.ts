@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BoatSandbox, CommandResult } from "../../src/boat.ts";
-import { FINAL_SCAN, HEAD_MARKER, mayEndWithQuestion } from "../../src/bootstrap.ts";
+import { HEAD_MARKER } from "../../src/bootstrap.ts";
 import type { BoatApi, LocalT3Api } from "../../src/sandboxes.ts";
 
 export interface FakeBoatOptions {
@@ -48,13 +48,8 @@ export class FakeBoat implements BoatApi {
   projects: Record<string, number> = {};
   /** Replaces the whole `t3 thread list` result, per sandbox id. */
   listResult: Record<string, CommandResult> = {};
-  /** Replaces the whole final-scan (`finalScanCommand`) result, per sandbox id. */
-  finalScanResult: Record<string, CommandResult> = {};
-  /**
-   * Runs inside the final scan, after its first listing and before its question checks and second
-   * listing (e.g. add a thread, or stall the scan by returning a promise).
-   */
-  duringFinalScan: ((id: string) => void | Promise<void>) | undefined;
+  /** Sandbox ids getSandbox answers with 404 (boat no longer knows them). */
+  readonly gone = new Set<string>();
   private next = 1;
 
   private readonly opts: FakeBoatOptions;
@@ -75,7 +70,9 @@ export class FakeBoat implements BoatApi {
 
   async getSandbox(id: string): Promise<BoatSandbox> {
     this.record("getSandbox", id);
-    return { id, state: "ready", ...this.info[id] };
+    if (this.gone.has(id)) throw Object.assign(new Error(`boat 404 not_found: ${id}`), { status: 404 });
+    // Like boat: a sandbox always carries a labels object (empty when none were set).
+    return { id, state: "ready", labels: {}, ...this.info[id] };
   }
 
   async waitUntilReady(id: string): Promise<BoatSandbox> {
@@ -103,7 +100,6 @@ export class FakeBoat implements BoatApi {
       };
     }
     if (command.includes("auth pairing create")) return { exitCode: 0, stdout: '{"credential":"PAIRCODE"}', stderr: "" };
-    if (command.includes(FINAL_SCAN.first)) return this.finalScan(id);
     if (command.includes("thread list") && this.listResult[id]) return this.listResult[id]!;
     if (command.includes("thread list")) {
       // Like the real command: thread rows, then how many projects were listed (one checkout).
@@ -122,30 +118,6 @@ export class FakeBoat implements BoatApi {
       return { exitCode: 0, stdout, stderr: "" };
     }
     return { exitCode: 0, stdout: "", stderr: "" };
-  }
-
-  /** Like the real `finalScanCommand`: list, (hook), question checks on the first listing, list again. */
-  private async finalScan(id: string): Promise<CommandResult> {
-    if (this.finalScanResult[id]) return this.finalScanResult[id]!;
-    const list = () => JSON.stringify([...(this.threads[id] ?? []), { t3boatProjectsScanned: this.projects[id] ?? 1 }]);
-    const first = list();
-    await this.duringFinalScan?.(id);
-    const ids = (JSON.parse(first) as Record<string, unknown>[])
-      .filter((r) => typeof r.threadId === "string" && mayEndWithQuestion(r))
-      .map((r) => String(r.threadId));
-    const attention =
-      this.attention[id] !== undefined
-        ? this.attention[id]!.split("\n").filter((l) => l.trim())
-        : ids.map((t) => {
-            const row = (this.threads[id] ?? []).find((r) => r.threadId === t);
-            return JSON.stringify({ ...this.showRow(row), threadId: t, pendingRequestCount: 0, endedWithQuestion: false });
-          });
-    const stdout = [
-      `${FINAL_SCAN.first}${first}`,
-      ...attention.map((l) => `${FINAL_SCAN.attention}${l}`),
-      `${FINAL_SCAN.second}${list()}`,
-    ].join("\n");
-    return { exitCode: 0, stdout, stderr: "" };
   }
 
   /** The fields `t3 thread show` reports for a listed thread (as the attention check echoes them). */
