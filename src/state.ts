@@ -81,6 +81,15 @@ function readLock(path: string): LockInfo | undefined {
   return undefined;
 }
 
+/** A held named lock (see `StateStore.tryLock`). */
+export interface LockHandle {
+  release(): void;
+  /** Re-stamps the lock's age, while it is still ours. Long holders call this so a live owner is never robbed. */
+  refresh(): boolean;
+  /** Whether the lock on disk is still ours. */
+  held(): boolean;
+}
+
 export interface RecordLike {
   sandboxId: string;
   version?: number;
@@ -246,14 +255,31 @@ export class StateStore<T extends RecordLike> {
    * release, or undefined while another live process holds it. For long, async owners such as the GC pass:
    * one holder at a time across every process sharing the state dir.
    */
-  tryLock(name: string): (() => void) | undefined {
-    return this.acquire(join(this.dir, `${name}.lock`));
+  tryLock(name: string, opts: { aliveStealMs?: number } = {}): LockHandle | undefined {
+    const path = join(this.dir, `${name}.lock`);
+    const steal = opts.aliveStealMs ?? ALIVE_LOCK_STEAL_MS;
+    const token = randomUUID();
+    const release = this.acquire(path, steal, token);
+    if (!release) return undefined;
+    return {
+      release,
+      refresh: () => {
+        // Rewrite `at` only while the lock is still ours (atomic rename over it).
+        if (readLock(path)?.token !== token) return false;
+        try {
+          writeStateFile(path, JSON.stringify({ pid: process.pid, token, at: Date.now() }));
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      held: () => readLock(path)?.token === token,
+    };
   }
 
   /** One attempt at `path`: create it exclusively (after taking over a dead holder's lock). */
-  private acquire(path: string): (() => void) | undefined {
+  private acquire(path: string, aliveStealMs = ALIVE_LOCK_STEAL_MS, token = randomUUID()): (() => void) | undefined {
     mkdirSync(dirname(path), { recursive: true });
-    const token = randomUUID();
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const fd = openSync(path, "wx");
@@ -269,13 +295,13 @@ export class StateStore<T extends RecordLike> {
       } catch (e: any) {
         if (e?.code !== "EEXIST") throw e;
       }
-      if (attempt === 0) this.tryTakeOver(path);
+      if (attempt === 0) this.tryTakeOver(path, aliveStealMs);
     }
     return undefined;
   }
 
   /** Removes `path` if its holder is gone. Safe when several processes try this at once. */
-  private tryTakeOver(path: string) {
+  private tryTakeOver(path: string, aliveStealMs = ALIVE_LOCK_STEAL_MS) {
     const info = readLock(path);
     let age: number;
     try {
@@ -284,7 +310,7 @@ export class StateStore<T extends RecordLike> {
       return; // released meanwhile
     }
     const dead = info ? !pidAlive(info.pid) : age > 1_000; // unreadable for a second: a crashed half-write
-    if (!dead && age < ALIVE_LOCK_STEAL_MS) return;
+    if (!dead && age < aliveStealMs) return;
     // Move it aside atomically, then make sure we moved the lock we judged (not a fresh one).
     const aside = `${path}.stale.${process.pid}.${randomUUID().slice(0, 8)}`;
     try {

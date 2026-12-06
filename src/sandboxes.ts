@@ -46,7 +46,7 @@ import {
 } from "./guards.ts";
 import { errorMessage, redact, redactDeep } from "./redact.ts";
 import { type Clock, StartPacer, realClock, startLimitsFromEnv } from "./pacing.ts";
-import { StaleWriteError, StateStore, writeStateFile } from "./state.ts";
+import { type LockHandle, StaleWriteError, StateStore, writeStateFile } from "./state.ts";
 import { type LinkAccess, LocalT3 } from "./t3local.ts";
 
 export { writeStateFile } from "./state.ts";
@@ -103,6 +103,8 @@ export interface ManagedSandbox {
   protected?: boolean;
   /** An explicit, forced destroy of a protected sandbox is in progress (the GC may retry it). */
   forceDestroy?: boolean;
+  /** When a GC pass committed to deleting this record (its compare-and-swap). */
+  gcDeleteAt?: string;
   /** Set by the state store; bumped on every write (compare-and-swap). */
   version?: number;
 }
@@ -213,6 +215,27 @@ export const DEFAULT_GC_INTERVAL_MINUTES = 15;
 const PARKED_STATES = new Set(["archived", "archiving"]);
 /** boat states of a live, usable sandbox (a parked record seeing one was resumed outside t3boat). */
 const LIVE_STATES = new Set(["ready", "idle", "running"]);
+/**
+ * How long a live GC holder keeps its lock without refreshing it before another process may take it over:
+ * far longer than one sandbox's GC step (one GET, one unlink, one DELETE), and the holder refreshes the
+ * lock after every sandbox.
+ */
+export const GC_LOCK_STALE_MS = 6 * 60 * 60_000;
+
+/**
+ * When the current park began: boat's `stoppedAt` (when the sandbox last stopped, by any cause) if it is a
+ * sane time, else now.
+ */
+function parkStart(info: BoatSandbox | undefined): number {
+  return boatStoppedAt(info) ?? Date.now();
+}
+
+/** boat's `stoppedAt` when it is a sane (parseable, not future) time. */
+function boatStoppedAt(info: BoatSandbox | undefined): number | undefined {
+  const t = Date.parse(String(info?.stoppedAt ?? ""));
+  return Number.isFinite(t) && t <= Date.now() ? t : undefined;
+}
+
 /** A record still mid-setup after this long has lost its creator. */
 const STUCK_SETUP_MS = 30 * 60_000;
 
@@ -786,19 +809,40 @@ export class SandboxManager {
   async destroy(idOrEnv: string, opts: { force?: boolean } = {}): Promise<ManagedSandbox> {
     const s = this.find(idOrEnv);
     if (!s) throw new Error(`no managed sandbox ${idOrEnv}`);
-    if (!opts.force && (await this.isProtected(s))) {
-      throw new Error(`${s.name} (${s.sandboxId}) is protected (it may hold snapshots); pass force to destroy it anyway`);
+    if (!opts.force) {
+      const p = await this.protection(s);
+      if (p === "protected") {
+        throw new Error(`${s.name} (${s.sandboxId}) is protected (it may hold snapshots); pass force to destroy it anyway`);
+      }
+      if (p === "unknown") {
+        throw new Error(
+          `could not verify that ${s.name} (${s.sandboxId}) is not protected (boat did not answer); ` +
+            `retry, or pass force to destroy it anyway`,
+        );
+      }
     }
     // State writes are best effort here: nothing may stand between us and the delete call.
     this.tryUpdate(s, { phase: "destroying", ...(opts.force ? { forceDestroy: true } : {}) });
     return this.finishDestroy(s);
   }
 
-  /** The record's marker, or boat's protected label (when boat answers; a failed read is not protection). */
-  private async isProtected(s: ManagedSandbox, info?: BoatSandbox): Promise<boolean> {
-    if (s.protected) return true;
-    const labels = (info ?? (await this.boat.getSandbox(s.sandboxId).catch(() => undefined)))?.labels;
-    return labels?.[PROTECTED_LABEL] === "1";
+  /**
+   * Whether `s` is protected: the record's marker, or boat's protected label. "unknown" when the label
+   * cannot be read (boat did not answer); every caller treats that as protected (fail closed).
+   */
+  private async protection(s: ManagedSandbox, info?: BoatSandbox): Promise<"protected" | "unprotected" | "unknown"> {
+    if (s.protected) return "protected";
+    let got = info;
+    if (!got) {
+      try {
+        got = await this.boat.getSandbox(s.sandboxId);
+      } catch (e: any) {
+        // A sandbox boat no longer has holds nothing to protect.
+        return e?.status === 404 ? "unprotected" : "unknown";
+      }
+    }
+    if (!got || typeof got !== "object") return "unknown";
+    return got.labels?.[PROTECTED_LABEL] === "1" ? "protected" : "unprotected";
   }
 
   /** Unlink, then delete the VM (404 = already gone), then tombstone the record. */
@@ -1008,15 +1052,17 @@ export class SandboxManager {
       }
       if (PARKED_STATES.has(view.state)) {
         if (s.phase !== "parked" && s.phase !== "destroying") {
-          this.tryUpdate(s, { phase: "parked", parkedAt: new Date().toISOString() });
+          // A fresh park: its own start time (never an earlier park's).
+          this.tryUpdate(s, { phase: "parked", parkedAt: new Date(parkStart(view.info)).toISOString() });
           say(`${s.name} is parked (boat state ${view.state}): stopped, disk kept; the GC deletes it after ${this.parkedGcHours} h`);
         }
         return view;
       }
-      if (s.phase === "parked" && LIVE_STATES.has(view.state)) {
-        // Resumed outside t3boat (e.g. `boat resume`): live again, so never GC it as parked.
-        this.tryUpdate(s, { phase: "ready", parkedAt: undefined });
-        say(`${s.name} is running again (boat state ${view.state}); back to ready`);
+      if (LIVE_STATES.has(view.state) && (s.phase === "parked" || s.parkedAt !== undefined)) {
+        // Resumed outside t3boat (e.g. `boat resume`): live again, so never GC it as parked; the next park
+        // starts its own grace period.
+        this.tryUpdate(s, { ...(s.phase === "parked" ? { phase: "ready" as Phase } : {}), parkedAt: undefined });
+        say(`${s.name} is running again (boat state ${view.state}); not parked`);
       }
       if (s.phase !== "ready") return view;
       const reason = this.renewReason(s);
@@ -1111,14 +1157,15 @@ export class SandboxManager {
         // ignore
       }
     };
-    let release: (() => void) | undefined;
+    let lock: LockHandle | undefined;
     try {
-      release = this.store.tryLock("gc");
+      // A live holder keeps the lock (refreshed after every sandbox); only a dead or long-wedged one loses it.
+      lock = this.store.tryLock("gc", { aliveStealMs: GC_LOCK_STALE_MS });
     } catch (e) {
       say(`GC skipped, could not take its lock: ${errorMessage(e)}`);
       return undefined;
     }
-    if (!release) return undefined; // another manager is running the GC
+    if (!lock) return undefined; // another manager is running the GC
     try {
       const stamp = join(this.store.dir, "gc.json");
       if (!opts.force) {
@@ -1137,67 +1184,105 @@ export class SandboxManager {
       }
       let deleted = 0;
       for (const s of this.list()) {
+        if (!lock.refresh()) {
+          say("GC lock was lost; stopping this pass");
+          break;
+        }
         try {
-          if (await this.gcOne(s, say)) deleted++;
+          if (await this.gcOne(s, lock, say)) deleted++;
         } catch (e) {
           say(`GC of ${s.name} failed (retrying next pass): ${errorMessage(e)}`);
         }
       }
       return deleted;
     } finally {
-      release();
+      lock.release();
     }
   }
 
-  private async gcOne(s: ManagedSandbox, say: (m: string) => void): Promise<boolean> {
-    if (s.phase === "destroying") {
-      if (s.protected && !s.forceDestroy) {
-        say(`not deleting ${s.name}: it is protected and its destroy was not forced`);
+  /**
+   * One record's GC step. Deletes only when boat reports the sandbox `archived` right now, and only after a
+   * compare-and-swap on the record version (and park time) the decision was made on, snapshotted before any
+   * await. A live sandbox (resumed by hand, or a decided delete that never went through) is never deleted
+   * here: its destroy intent and park are cleared and it goes back to normal management. Protection is
+   * checked on the record marker and boat's label, failing closed when the label can't be read; only a
+   * forced explicit destroy skips it.
+   */
+  private async gcOne(s: ManagedSandbox, lock: LockHandle, say: (m: string) => void): Promise<boolean> {
+    if (s.phase !== "destroying" && s.phase !== "parked") return false;
+    const seen = { version: s.version, phase: s.phase, parkedAt: s.parkedAt };
+    const grace = this.parkedGcHours * 3_600_000;
+    if (seen.phase === "parked") {
+      const parkedAt = Date.parse(seen.parkedAt ?? "");
+      if (!Number.isFinite(parkedAt)) {
+        this.tryUpdate(s, { parkedAt: new Date().toISOString() }); // start the grace period now
         return false;
       }
-      await this.finishDestroy(s);
-      say(`deleted ${s.name} (retried a decided delete)`);
-      return true;
-    }
-    if (s.phase !== "parked") return false;
-    const parkedAt = Date.parse(s.parkedAt ?? "");
-    if (Number.isFinite(parkedAt) && Date.now() - parkedAt < this.parkedGcHours * 3_600_000) return false;
-    if (!Number.isFinite(parkedAt)) {
-      this.tryUpdate(s, { parkedAt: new Date().toISOString() }); // start the grace period now
-      return false;
+      if (Date.now() - parkedAt < grace) return false;
     }
     const view = await this.boatView(s.sandboxId);
     if (view.state === "gone") {
       await this.dropGone(s, say);
       return false;
     }
-    if (view.state !== "archived") {
-      if (LIVE_STATES.has(view.state)) {
-        this.tryUpdate(s, { phase: "ready", parkedAt: undefined });
-        say(`${s.name} is running again (boat state ${view.state}); not deleting it`);
+    if (LIVE_STATES.has(view.state)) {
+      const back: Phase = seen.phase === "destroying" && s.error ? "failed" : "ready";
+      try {
+        const r = this.store.mutate(s.sandboxId, (cur) => {
+          if (!cur || cur.version !== seen.version) return undefined;
+          const { parkedAt: _p, forceDestroy: _f, gcDeleteAt: _g, ...rest } = cur;
+          return { ...rest, phase: back } as ManagedSandbox;
+        });
+        if (r.written) replaceContents(s, r.record!);
+      } catch (e) {
+        say(`could not return ${s.name} to ${back}: ${errorMessage(e)}`);
       }
-      return false; // archiving, error, or boat did not answer: next pass
-    }
-    if (await this.isProtected(s, view.info)) {
-      say(`not deleting ${s.name}: parked but protected`);
+      say(`${s.name} is running (boat state ${view.state}); the GC never deletes a live sandbox, back to ${back}`);
       return false;
     }
-    // Commit under the record's lock: still parked, still the record we decided on.
-    const seen = s.version;
+    if (view.state !== "archived") return false; // archiving, error, or boat did not answer: next pass
+    let parkedMs = NaN;
+    if (seen.phase === "parked") {
+      // Grace counts from the current park: boat's stoppedAt wins if it is later (a resume + repark we missed).
+      const start = Math.max(Date.parse(seen.parkedAt!), boatStoppedAt(view.info) ?? -Infinity);
+      parkedMs = Date.now() - start;
+      if (parkedMs < grace) {
+        this.tryUpdate(s, { parkedAt: new Date(start).toISOString() });
+        return false;
+      }
+    }
+    const forced = seen.phase === "destroying" && s.forceDestroy === true;
+    if (!forced) {
+      const p = await this.protection(s, view.info);
+      if (p !== "unprotected") {
+        say(`not deleting ${s.name}: ${p === "protected" ? "it is protected" : "its protection could not be verified"}`);
+        return false;
+      }
+    }
+    // The decision holds only for the exact record it was made on.
     let committed = false;
     try {
       const r = this.store.mutate(s.sandboxId, (cur) =>
-        cur && cur.version === seen && cur.phase === "parked" && !cur.protected ? { ...cur, phase: "destroying" } : undefined,
+        cur &&
+        cur.version === seen.version &&
+        cur.phase === seen.phase &&
+        cur.parkedAt === seen.parkedAt &&
+        (forced ? cur.forceDestroy === true : !cur.protected)
+          ? { ...cur, phase: "destroying", gcDeleteAt: new Date().toISOString() }
+          : undefined,
       );
       committed = r.written;
       if (r.written) replaceContents(s, r.record!);
     } catch (e) {
       say(`could not mark ${s.name} for deletion (retrying next pass): ${errorMessage(e)}`);
     }
-    if (!committed) return false;
-    const hours = ((Date.now() - parkedAt) / 3_600_000).toFixed(1);
+    if (!committed || !lock.held()) return false;
     await this.finishDestroy(s);
-    say(`deleted ${s.name}: parked ${hours} h`);
+    say(
+      seen.phase === "parked"
+        ? `deleted ${s.name}: parked ${(parkedMs / 3_600_000).toFixed(1)} h`
+        : `deleted ${s.name} (retried a decided delete; boat reports it archived)`,
+    );
     return true;
   }
 

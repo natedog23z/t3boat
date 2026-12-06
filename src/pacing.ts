@@ -3,10 +3,11 @@
 // and day (https://docs.boat.dev/limits.md); the defaults are the $20 plan's 12 / 60 / 200.
 //
 // The log of recent starts lives in <stateDir>/starts.json under a lock, so every t3boat process sharing a
-// state dir on this machine draws from the same budget. If that file cannot be read or written, the process
-// falls back to its own in-memory log (per process). There is no cap on running sandboxes.
+// state dir on this machine draws from the same budget. Fail closed: if that log cannot be locked, read and
+// written, the start is refused (StartPacingError, before any VM exists) rather than paced per process,
+// which would let every fresh process start with an empty budget. There is no cap on running sandboxes.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StateStore } from "./state.ts";
 import { writeStateFile } from "./state.ts";
@@ -76,14 +77,14 @@ export function startWait(starts: number[], now: number, limits: StartLimits): {
 
 export type StartKind = "create" | "resume";
 
+/** The shared start log is unusable: no start may go out (nothing was created). */
+export class StartPacingError extends Error {}
+
 export class StartPacer {
   readonly limits: StartLimits;
   private readonly store: StateStore<any>;
   private readonly clock: Clock;
   private readonly file: string;
-  /** Fallback log when the shared file is unusable. */
-  private memory: number[] = [];
-
   constructor(store: StateStore<any>, limits: StartLimits = DEFAULT_START_LIMITS, clock: Clock = realClock) {
     this.store = store;
     this.limits = limits;
@@ -92,8 +93,9 @@ export class StartPacer {
   }
 
   /**
-   * Waits (never fails) until one more start fits boat's minute, hour and day windows, then records it.
-   * `report` hears about every wait. Returns the total time waited, in ms.
+   * Waits until one more start fits boat's minute, hour and day windows, then records it. `report` hears
+   * about every wait. Returns the total time waited, in ms. Throws StartPacingError when the shared log
+   * cannot be locked, read or written.
    */
   async acquire(kind: StartKind, report: (msg: string) => void = () => {}): Promise<number> {
     let waited = 0;
@@ -120,21 +122,21 @@ export class StartPacer {
         if (wait.waitMs === 0) writeStateFile(this.file, JSON.stringify([...starts, now]));
         return wait;
       });
-    } catch {
-      // Shared log unusable: pace this process on its own.
-      this.memory = this.memory.filter((t) => t > now - WINDOWS[2].ms);
-      const wait = startWait(this.memory, now, this.limits);
-      if (wait.waitMs === 0) this.memory.push(now);
-      return wait;
+    } catch (e) {
+      throw new StartPacingError(
+        `start pacing: the shared start log ${this.file} cannot be locked, read or written ` +
+          `(${e instanceof Error ? e.message : String(e)}); refusing to start a sandbox. Fix or remove that file.`,
+      );
     }
   }
 
+  /** The recorded starts. A missing file is an empty log; anything unreadable or malformed throws. */
   private read(): number[] {
-    try {
-      const parsed = JSON.parse(readFileSync(this.file, "utf8"));
-      return Array.isArray(parsed) ? parsed.filter((t): t is number => typeof t === "number" && Number.isFinite(t)) : [];
-    } catch {
-      return [];
+    if (!existsSync(this.file)) return [];
+    const parsed = JSON.parse(readFileSync(this.file, "utf8"));
+    if (!Array.isArray(parsed) || !parsed.every((t) => typeof t === "number" && Number.isFinite(t))) {
+      throw new Error("not a list of start times");
     }
+    return parsed;
   }
 }

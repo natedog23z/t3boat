@@ -179,7 +179,7 @@ server.registerTool(
     title: "Destroy a t3boat sandbox",
     description:
       "Unlinks the environment from T3 Code and permanently deletes the boat sandbox (parked or running). Running threads there are lost. " +
-      "A protected sandbox (it may hold snapshots) is refused unless force is true.",
+      "A protected sandbox (it may hold snapshots), or one whose protection can't be verified, is refused unless force is true.",
     inputSchema: {
       id: z.string().describe("environmentId, sandboxId or name."),
       force: z.boolean().optional().describe("Also destroy a protected sandbox."),

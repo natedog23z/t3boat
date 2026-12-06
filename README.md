@@ -110,22 +110,34 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   deadline (default `ttlMinutes` 30, `T3BOAT_TTL_MINUTES`). A stopped sandbox costs no compute, keeps its disk
   (boat keeps it for 14+ days) and does not count toward boat's concurrency limit.
 - **Parked.** When boat reports the sandbox `archiving` or `archived` (the API's name for stopped; the CLI shows
-  `stopped`), the record turns `phase: "parked"` with `parkedAt`. A waiting thread that reaches the lifetime
+  `stopped`), the record turns `phase: "parked"` with a fresh `parkedAt` (boat's `stoppedAt` when it reports
+  one). Whenever boat reports the sandbox live, `parkedAt` is cleared, so a later park starts its own grace. A waiting thread that reaches the lifetime
   ceiling is parked too, never deleted. A sandbox boat no longer knows (404) is unlinked and its record cleared,
   without a DELETE.
 - **GC (the only automatic delete).** A slow pass, at most once per `T3BOAT_GC_INTERVAL_MINUTES` (default 15)
-  across every server on the state dir, and only by the one process holding `<stateDir>/gc.lock` (the same
-  pid/token lock as records; a pass that finds it held skips). It decides from boat's state and the record's age
-  only (no thread scan):
-  - `parked` for longer than `T3BOAT_PARKED_GC_HOURS` (default 24) and boat still reports `archived`: the record
-    turns `destroying` (compare-and-swap: still parked, same version), then unlink + DELETE. Still `archiving`,
-    `error`, or no answer: next pass. Running again (`ready`/`idle`/`running`): back to `ready`.
-  - `destroying` (a delete already decided: an explicit destroy whose unlink failed, a failed create whose
-    DELETE failed, or a record from an older version): retry unlink + DELETE (both idempotent).
+  across every server on the state dir, and only by the one process holding `<stateDir>/gc.lock` (a pass that
+  finds it held skips). The lock has live-owner semantics: it is taken over only when its holder's pid is dead
+  (same host) or it has not been refreshed for 6 hours; the holder refreshes it before every sandbox. It decides
+  from boat's state and the record's age only (no thread scan), and **only ever DELETEs a sandbox boat reports
+  `archived` at that moment**:
+  - `parked` for longer than `T3BOAT_PARKED_GC_HOURS` (default 24), measured from the current park (the later of
+    the record's `parkedAt` and boat's `stoppedAt`): unlink + DELETE.
+  - `destroying` (a delete already decided: an explicit destroy whose DELETE or unlink failed, a failed create
+    whose DELETE failed, or a record from an older version): retry unlink + DELETE, again only while archived.
+  - Boat reports it live (`ready`/`idle`/`running`, e.g. resumed by hand): never deleted. Its park and any destroy
+    intent are cleared and it goes back to normal management (`ready`, or `failed` for a failed create, which is
+    never renewed, so it parks and is GC'd later). A 404 clears the record. `archiving`, `error`, any other state,
+    or no answer: nothing this pass.
+  - Every delete goes through a compare-and-swap on the record version (and `parkedAt`) the decision was made
+    on, snapshotted before the boat GET, so two passes can never both act on the same record version, and a
+    resume + repark seen meanwhile voids the decision.
   - **Protected** sandboxes are never deleted by the GC: `protected: true` on the record, or the boat label
     `t3boatProtected=1` (set at create with `protected`; slice 4 sets it on snapshot-bake sandboxes, because a
-    DELETE also removes the sandbox's snapshots). An explicit destroy of one needs `force` (`boat_sandbox_destroy`
-    `force: true`, `t3boat destroy <id> --force`).
+    DELETE also removes the sandbox's snapshots). Fail closed: if the label can't be read, the sandbox counts as
+    protected. An explicit destroy of one, or of one whose protection can't be verified, needs `force`
+    (`boat_sandbox_destroy` `force: true`, `t3boat destroy <id> --force`).
+- **Explicit destroy** unlinks and DELETEs in the foreground at once, running or parked. If that fails, the
+  record stays `destroying`; the GC retries only once boat reports the sandbox archived (or you destroy again).
 - **No resume yet.** A parked sandbox is a manual undo for the grace period (24 h by default): it is stopped, its
   processes (including `t3 serve`) are dead, and T3 is not re-initialised on it; its environment link stays but
   can't be reached. `boat resume <id>` brings the VM back (t3boat then treats it as `ready` again), but nothing
@@ -136,7 +148,8 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   by default the $20 plan's 12 per minute, 60 per hour and 200 per day (`T3BOAT_STARTS_PER_MINUTE`,
   `_PER_HOUR`, `_PER_DAY`). A create over the limit waits (and reports the wait as progress) instead of
   failing. The log of starts is `<stateDir>/starts.json`, under a lock, so every t3boat process on this machine
-  sharing the state dir draws from one budget; if that file can't be used, the process paces itself alone.
+  sharing the state dir draws from one budget. Fail closed: if that log can't be locked, read (a corrupt file
+  counts) or written, the create is refused with a clear error before any VM exists; fix or remove the file.
   There is no cap on how many sandboxes run at once.
 - **Idleness needs a complete scan.** `t3 thread list` is per project (T3 has no VM-wide listing and no
   `project list` command), so the scan first collects the projects:
@@ -228,8 +241,9 @@ manage each other's sandboxes without overwriting each other's records:
   and an unknown link counts as already unlinked). Records from the older claim-based reaper are migrated on
   load: `claimed` goes back to `ready` (a claim never sent anything to boat) and claim fields are dropped;
   `destroying` stays decided.
-- **GC lock and stamps.** `<stateDir>/gc.lock` (one GC pass at a time; taken without waiting), `gc.json` (when
-  the last pass ran), `starts.json` + `starts.lock` (the shared start-pacing log).
+- **GC lock and stamps.** `<stateDir>/gc.lock` (one GC pass at a time; taken without waiting; refreshed by its
+  holder, taken over only from a dead pid or after 6 h without a refresh), `gc.json` (when the last pass ran),
+  `starts.json` + `starts.lock` (the shared start-pacing log).
 - **Legacy migration.** A `state.json` from an older version is migrated once: one process claims it with an
   atomic rename, writes each record (sanitized, see *Redaction*) unless the id already has a record or a
   tombstone, and removes the legacy file. If a write fails, only the rows not yet written are put back for a
