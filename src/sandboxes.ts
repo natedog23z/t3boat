@@ -336,6 +336,30 @@ function checkAttention(listing: Listing, lines: string[] | undefined): Activity
   return { busy, known, threads };
 }
 
+/**
+ * The cleanup policy's verdict on a record (no thread data): idle cleanup is allowed (not keepAlive) and
+ * due (idle for idleMinutes since the last activity, or 3 x idleMinutes if no thread ever ran).
+ */
+function idleDeleteDue(r: ManagedSandbox): boolean {
+  if (r.keepAlive) return false;
+  const limit = r.sawThread ? r.idleMinutes : r.idleMinutes * 3;
+  return minutesSince(r.lastBusyAt ?? r.createdAt) >= limit;
+}
+
+/** Boat's view of a sandbox: its record, or "gone" (404) / "unknown" (any other error). */
+interface BoatView {
+  info?: BoatSandbox;
+  state: string;
+  /** The TTL step already ran the TTL extension check this tick. */
+  extended?: boolean;
+}
+
+/** Makes `target` hold exactly `src`'s fields (same object identity, stale fields removed). */
+function replaceContents<T extends object>(target: T, src: T): T {
+  for (const k of Object.keys(target)) if (!(k in src)) delete (target as Record<string, unknown>)[k];
+  return Object.assign(target, src);
+}
+
 /** JSON with object keys sorted, so equal listings compare equal whatever t3's key order. */
 function stableJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
@@ -370,7 +394,12 @@ export class SandboxManager {
    * a record that was deleted (tombstoned) or that exists elsewhere.
    */
   private readonly pendingCreate = new Set<string>();
-  private reaping = false;
+  /** Sandboxes whose reap work (scan, final check, delete) is running; a tick skips them. */
+  private readonly inFlight = new Set<string>();
+  /** Sandboxes whose TTL step is running. */
+  private readonly ttlInFlight = new Set<string>();
+  /** What this process's last scan of each sandbox found, and when. */
+  private readonly lastScan = new Map<string, { busy: boolean; known: boolean; at: number }>();
   private readonly hooks: ManagerHooks;
   /** Extend the TTL when less than this is left. */
   readonly ttlMarginMinutes: number;
@@ -418,7 +447,8 @@ export class SandboxManager {
         }
       }
       const mine = this.sandboxes.get(clean.sandboxId);
-      next.set(clean.sandboxId, mine ? Object.assign(mine, clean) : clean);
+      // The disk record replaces our copy (fields removed on disk, e.g. a released reapClaim, go too).
+      next.set(clean.sandboxId, mine ? replaceContents(mine, clean) : clean);
     }
     for (const id of this.pendingCreate) {
       const mine = this.sandboxes.get(id);
@@ -430,8 +460,9 @@ export class SandboxManager {
   }
 
   /**
-   * Merges `patch` (redacted) into the current record on disk (compare-and-swap under its lock).
-   * The record on disk wins over this process's older copy; `patch` wins over both. A record that is gone
+   * Merges `patch` (redacted) into the current record on disk (compare-and-swap under its lock, which
+   * bumps the version). Only `patch` is written over the disk record: this process's in-memory copy may be
+   * stale (e.g. still hold a claim another manager released) and never leaks into the write. A record that is gone
    * or tombstoned is never written back (it is dropped here too), except the first write of a sandbox this
    * process created. Throws on write errors and StaleWriteError; `s` holds the patch in memory either way.
    */
@@ -442,9 +473,11 @@ export class SandboxManager {
     let r;
     try {
       r = this.store.mutate(id, (cur) => {
-        if (!cur && !create && !this.pendingCreate.has(id)) return undefined;
+        if (cur) return sanitizeRecord({ ...cur, ...clean } as ManagedSandbox);
+        if (!create && !this.pendingCreate.has(id)) return undefined;
+        // First write of a record this process is creating: our copy is the record.
         const { version: _v, ...mine } = s;
-        return sanitizeRecord({ ...mine, ...cur, ...clean } as ManagedSandbox);
+        return sanitizeRecord({ ...mine, ...clean } as ManagedSandbox);
       });
     } catch (e) {
       if (create && !(e instanceof StaleWriteError)) {
@@ -455,7 +488,7 @@ export class SandboxManager {
     }
     if (r.written) {
       this.pendingCreate.delete(id);
-      Object.assign(s, r.record);
+      replaceContents(s, r.record!);
       this.sandboxes.set(id, s);
     } else if (r.deleted || !r.record) {
       // deleted by another manager: forget it here as well
@@ -517,7 +550,7 @@ export class SandboxManager {
         };
       });
       if (r.written) {
-        Object.assign(s, r.record);
+        replaceContents(s, r.record!);
         return true;
       }
       if (!r.record && !r.deleted && this.pendingCreate.has(s.sandboxId)) return true;
@@ -532,14 +565,17 @@ export class SandboxManager {
   }
 
   /**
-   * Starts an idle delete: phase "ready" -> "claimed" (intent only; nothing is sent to boat), if the record
-   * is still at `expectedVersion` and no other manager holds a fresh claim. The delete itself needs the
-   * final scan and then `commitDelete`.
+   * Starts an idle delete: phase "ready" -> "claimed" (intent only; nothing is sent to boat), under the
+   * record's lock, if the record is still at `expectedVersion`, the policy still allows and calls for an
+   * idle delete (re-read from disk: keepAlive, idleMinutes, lastBusyAt), and no other manager holds a
+   * fresh claim. Returns the version our claim wrote (the only version `commitDelete` accepts), or
+   * undefined.
    */
-  private claimIdle(s: ManagedSandbox, expectedVersion: number | undefined): boolean {
+  private claimIdle(s: ManagedSandbox, expectedVersion: number | undefined): number | undefined {
     try {
       const r = this.store.mutate(s.sandboxId, (cur) => {
         if (!cur || cur.version !== expectedVersion || cur.phase !== "ready" || this.foreignClaim(cur)) return undefined;
+        if (!idleDeleteDue(cur)) return undefined;
         const now = Date.now();
         return {
           ...cur,
@@ -547,36 +583,39 @@ export class SandboxManager {
           reapClaim: { by: this.instanceId, at: new Date(now).toISOString(), until: new Date(now + IDLE_CLAIM_MS).toISOString() },
         };
       });
-      if (r.written) Object.assign(s, r.record);
+      if (r.written) replaceContents(s, r.record!);
       else if (!r.record) this.sandboxes.delete(s.sandboxId);
-      return r.written;
+      return r.written ? r.record!.version : undefined;
     } catch (e) {
       warn(`could not claim ${s.sandboxId} for an idle check: ${errorMessage(e)}`);
-      return false;
+      return undefined;
     }
   }
 
   /**
    * Turns our idle claim into a delete ("claimed" -> "destroying"), synchronously, right before the
-   * DELETE: only while the record is exactly as our claim left it (same version, still "claimed", still
-   * ours) and the claim has not run out. A claim that ran out may already have been released and taken by
-   * another manager; we never delete on it. Returns false (do not delete) on any doubt.
+   * DELETE. Under the record's lock it re-reads the record and requires that NOTHING changed since our
+   * claim was written: the version must equal `claimedVersion` (fixed when the claim was written, never
+   * taken from the shared in-memory copy, which reloads and other writes refresh). Every write (settings
+   * from the configure tool or CLI, recorded activity, TTL bookkeeping, another manager's release) goes
+   * through the versioned compare-and-swap and so invalidates the claim. It also re-checks the policy on
+   * the record (keepAlive off, idle long enough), that the claim is ours and still "claimed", and that it
+   * has not run out. Returns false (do not delete) on any doubt.
    */
-  private commitDelete(s: ManagedSandbox): boolean {
-    const claimedVersion = s.version;
+  private commitDelete(s: ManagedSandbox, claimedVersion: number): boolean {
     try {
       const r = this.store.mutate(s.sandboxId, (cur) => {
         const c = cur?.reapClaim;
         if (!cur || cur.version !== claimedVersion || cur.phase !== "claimed" || !c || c.by !== this.instanceId) return undefined;
         const now = Date.now();
-        if (now >= claimUntil(c)) return undefined;
+        if (now >= claimUntil(c) || !idleDeleteDue(cur)) return undefined;
         return {
           ...cur,
           phase: "destroying",
           reapClaim: { by: this.instanceId, at: new Date(now).toISOString(), until: new Date(now + DELETE_CLAIM_MS).toISOString() },
         };
       });
-      if (r.written) Object.assign(s, r.record);
+      if (r.written) replaceContents(s, r.record!);
       else if (!r.record) this.sandboxes.delete(s.sandboxId);
       return r.written;
     } catch (e) {
@@ -599,7 +638,7 @@ export class SandboxManager {
       });
       if (r.written) {
         delete s.reapClaim;
-        Object.assign(s, r.record);
+        replaceContents(s, r.record!);
       }
       return r.written;
     } catch (e) {
@@ -1047,6 +1086,7 @@ export class SandboxManager {
       }
     }
     const expiresAt = new Date(deadline).toISOString();
+    if (boatInfo) boatInfo.archiveAfter = expiresAt; // later checks this tick see the new deadline
     this.tryUpdate(s, { expiresAt, ttlExtendedAt: new Date(sendAt).toISOString() });
     log(`extended ${s.name} TTL to ${expiresAt} (busy; ceiling ${new Date(ceilingAt).toISOString()})`);
   }
@@ -1072,7 +1112,8 @@ export class SandboxManager {
    */
   private async reapIdle(s: ManagedSandbox, expectedVersion: number | undefined, log: (msg: string) => void): Promise<boolean> {
     this.hooks.beforeClaim?.(s);
-    if (!this.claimIdle(s, expectedVersion)) return false;
+    const claimedVersion = this.claimIdle(s, expectedVersion);
+    if (claimedVersion === undefined) return false;
     this.hooks.beforeFinalScan?.(s);
     let scan: (ActivityScan & { threads: ThreadInfo[] }) | undefined;
     try {
@@ -1081,14 +1122,15 @@ export class SandboxManager {
       log(`final check on ${s.name} failed, keeping it: ${errorMessage(e)}`);
     }
     // No awaits from here to the DELETE request.
+    if (scan) this.noteScan(s, scan);
     if (!scan || scan.busy || !scan.known) {
       if (scan?.busy) log(`${s.name} became busy before deletion, keeping it`);
       else if (scan) log(`final check on ${s.name} was incomplete, keeping it`);
       this.releaseClaim(s, scan);
       return false;
     }
-    if (!this.commitDelete(s)) {
-      log(`lost the deletion claim on ${s.name} during the final check (it ran out or changed), keeping it`);
+    if (!this.commitDelete(s, claimedVersion)) {
+      log(`${s.name} changed during the final check (settings, activity, or the claim ran out or was lost), keeping it`);
       this.releaseClaim(s, undefined);
       return false;
     }
@@ -1123,7 +1165,7 @@ export class SandboxManager {
       });
       if (r.written) {
         delete s.reapClaim;
-        Object.assign(s, r.record);
+        replaceContents(s, r.record!);
       }
     } catch (e) {
       // Harmless: a "claimed" record is never deleted on that claim; once it runs out, the next tick puts
@@ -1145,8 +1187,6 @@ export class SandboxManager {
    * Idle deletes go through `reapIdle` ("claimed", a self-bracketing final scan, then "destroying").
    */
   async reap(log: (msg: string) => void = () => {}): Promise<void> {
-    if (this.reaping) return;
-    this.reaping = true;
     const say = (m: string) => {
       try {
         log(redact(m));
@@ -1154,80 +1194,131 @@ export class SandboxManager {
         // ignore
       }
     };
-    try {
-      for (const s of this.list()) {
+    // Per sandbox, all sandboxes at once (no cap): first the fast TTL step, then the slow reap work unless
+    // that sandbox's work from an earlier tick is still running. One slow sandbox never holds up another.
+    const work: Promise<void>[] = [];
+    await Promise.all(
+      this.list().map(async (s) => {
+        const id = s.sandboxId;
+        const seen = s.version;
+        let view: BoatView | undefined;
         try {
-          if (s.phase === "claimed") {
-            // Another manager is running its final idle check: leave it alone. A claim that ran out is
-            // only released back to "ready"; whether to delete is decided from scratch on a later tick.
-            if (this.foreignClaim(s)) {
-              // Keep checking it meanwhile: activity seen here is recorded, which changes the record, so the
-              // claim holder's commit fails (it never deletes a changed record); a busy one gets its TTL.
-              const info = await this.boat.getSandbox(s.sandboxId).catch(() => undefined);
-              await this.enforceCeiling(s, info, say);
-              const scan = await this.scanThreads(s).catch(() => ({ busy: true, known: false }));
-              if (scan.busy) this.tryUpdate(s, { lastBusyAt: new Date().toISOString() });
-              if (scan.busy || !scan.known) await this.extendTtl(s, info, say);
-              continue;
-            }
-            if (this.releaseAbandonedClaim(s, s.version)) say(`released an abandoned idle claim on ${s.name}`);
-            continue;
-          }
-          if (s.phase === "failed" || s.phase === "destroying") {
-            if (await this.reapOne(s, s.version)) say(`reaped ${s.name} (${s.phase})`);
-            continue;
-          }
-          if (s.phase !== "ready") {
-            if (minutesSince(s.createdAt) > 30) {
-              if (await this.reapOne(s, s.version)) say(`reaped ${s.name} (stuck in ${s.phase})`);
-            } else {
-              // Still being set up (maybe by another server): only keep its deadline within the ceiling.
-              const info = await this.boat.getSandbox(s.sandboxId).catch(() => undefined);
-              await this.enforceCeiling(s, info, say);
-            }
-            continue;
-          }
-          const seen = s.version;
-          let info: BoatSandbox | undefined;
-          let boatState: string;
-          try {
-            info = await this.boat.getSandbox(s.sandboxId);
-            boatState = info.state;
-          } catch (e: any) {
-            boatState = e?.status === 404 ? "gone" : "unknown";
-          }
-          if (boatState === "gone" || boatState === "archived" || boatState === "archiving") {
-            if (await this.reapOne(s, seen)) say(`reaped ${s.name} (boat state ${boatState}, probably TTL)`);
-            continue;
-          }
-          // Every tick, busy or idle: a deadline past the ceiling is pulled back until boat reports it fixed.
-          await this.enforceCeiling(s, info, say);
-          let scan: ActivityScan;
-          try {
-            scan = await this.refresh(s);
-          } catch (e) {
-            say(`could not read threads on ${s.name}, treating it as busy: ${errorMessage(e)}`);
-            scan = { busy: true, known: false };
-          }
-          if (!this.sandboxes.has(s.sandboxId)) continue; // deleted by another manager meanwhile
-          if (!scan.known && !scan.busy) say(`thread scan on ${s.name} was incomplete, treating it as busy`);
-          if (scan.busy || !scan.known) {
-            await this.extendTtl(s, info, say);
-            continue;
-          }
-          if (s.keepAlive) continue;
-          const idleFor = minutesSince(s.lastBusyAt ?? s.createdAt);
-          const limit = s.sawThread ? s.idleMinutes : s.idleMinutes * 3;
-          if (idleFor >= limit && (await this.reapIdle(s, s.version, say))) {
-            say(`reaped ${s.name}: idle ${idleFor.toFixed(1)} min`);
-          }
+          view = await this.maintainTtl(s, say);
         } catch (e) {
-          say(`reap check failed for ${s.name}: ${errorMessage(e)}`);
+          say(`TTL check failed for ${s.name}: ${errorMessage(e)}`);
         }
+        if (this.inFlight.has(id)) return;
+        this.inFlight.add(id);
+        work.push(
+          this.reapSandbox(s, seen, view, say)
+            .catch((e) => say(`reap check failed for ${s.name}: ${errorMessage(e)}`))
+            .finally(() => this.inFlight.delete(id)),
+        );
+      }),
+    );
+    await Promise.all(work);
+  }
+
+  /**
+   * The fast per-tick TTL step; never waits on a thread scan. Reads boat's view of the sandbox, pulls a
+   * deadline past the ceiling back, and extends the TTL of a sandbox last known busy: its reap work is
+   * still running (e.g. a long scan), or the last scan was busy or incomplete, or activity was recorded,
+   * within the extension margin. Returns boat's view (undefined when this step is already running).
+   */
+  private async maintainTtl(s: ManagedSandbox, say: (m: string) => void): Promise<BoatView | undefined> {
+    const id = s.sandboxId;
+    if (this.ttlInFlight.has(id)) return undefined;
+    this.ttlInFlight.add(id);
+    try {
+      const view = await this.boatView(id);
+      if (view.state === "gone" || view.state === "archived" || view.state === "archiving") return view;
+      if (s.phase === "failed" || s.phase === "destroying" || !this.sandboxes.has(id)) return view;
+      // Every tick, busy or idle: a deadline past the ceiling is pulled back until boat reports it fixed.
+      await this.enforceCeiling(s, view.info, say);
+      if ((s.phase === "ready" || s.phase === "claimed") && this.lastKnownBusy(s)) {
+        await this.extendTtl(s, view.info, say);
+        view.extended = true;
       }
+      return view;
     } finally {
-      this.reaping = false;
+      this.ttlInFlight.delete(id);
     }
+  }
+
+  private async boatView(id: string): Promise<BoatView> {
+    try {
+      const info = await this.boat.getSandbox(id);
+      return { info, state: info.state };
+    } catch (e: any) {
+      return { state: e?.status === 404 ? "gone" : "unknown" };
+    }
+  }
+
+  /** See `maintainTtl`. */
+  private lastKnownBusy(s: ManagedSandbox): boolean {
+    if (this.inFlight.has(s.sandboxId)) return true;
+    const margin = this.ttlMarginMinutes * 60_000;
+    const last = this.lastScan.get(s.sandboxId);
+    if (last && (last.busy || !last.known) && Date.now() - last.at < margin) return true;
+    const busyAt = Date.parse(s.lastBusyAt ?? "");
+    return Number.isFinite(busyAt) && Date.now() - busyAt < margin;
+  }
+
+  private noteScan(s: ManagedSandbox, scan: ActivityScan) {
+    this.lastScan.set(s.sandboxId, { busy: scan.busy, known: scan.known, at: Date.now() });
+  }
+
+  /** One sandbox's reap work for a tick (see `reap`). `view` is boat's view from the TTL step, if any. */
+  private async reapSandbox(s: ManagedSandbox, seen: number | undefined, view: BoatView | undefined, say: (m: string) => void) {
+    if (s.phase === "claimed") {
+      // Another manager is running its final idle check: leave it alone. A claim that ran out is only
+      // released back to "ready"; whether to delete is decided from scratch on a later tick.
+      if (this.foreignClaim(s)) {
+        // Keep checking it meanwhile: activity seen here is recorded, which changes the record, so the
+        // claim holder's commit fails (it never deletes a changed record); a busy one gets its TTL.
+        const scan = await this.scanThreads(s).catch(() => ({ busy: true, known: false }));
+        this.noteScan(s, scan);
+        if (scan.busy) this.tryUpdate(s, { lastBusyAt: new Date().toISOString() });
+        if ((scan.busy || !scan.known) && !view?.extended) await this.extendTtl(s, (view ?? (await this.boatView(s.sandboxId))).info, say);
+        return;
+      }
+      if (this.releaseAbandonedClaim(s, s.version)) say(`released an abandoned idle claim on ${s.name}`);
+      return;
+    }
+    if (s.phase === "failed" || s.phase === "destroying") {
+      if (await this.reapOne(s, s.version)) say(`reaped ${s.name} (${s.phase})`);
+      return;
+    }
+    if (s.phase !== "ready") {
+      // Still being set up (maybe by another server); the TTL step keeps its deadline within the ceiling.
+      if (minutesSince(s.createdAt) > 30 && (await this.reapOne(s, s.version))) say(`reaped ${s.name} (stuck in ${s.phase})`);
+      return;
+    }
+    if (!view) {
+      view = await this.boatView(s.sandboxId);
+      if (view.state !== "gone" && view.state !== "archived" && view.state !== "archiving") await this.enforceCeiling(s, view.info, say);
+    }
+    if (view.state === "gone" || view.state === "archived" || view.state === "archiving") {
+      if (await this.reapOne(s, seen)) say(`reaped ${s.name} (boat state ${view.state}, probably TTL)`);
+      return;
+    }
+    let scan: ActivityScan;
+    try {
+      scan = await this.refresh(s);
+    } catch (e) {
+      say(`could not read threads on ${s.name}, treating it as busy: ${errorMessage(e)}`);
+      scan = { busy: true, known: false };
+    }
+    this.noteScan(s, scan);
+    if (!this.sandboxes.has(s.sandboxId)) return; // deleted by another manager meanwhile
+    if (!scan.known && !scan.busy) say(`thread scan on ${s.name} was incomplete, treating it as busy`);
+    if (scan.busy || !scan.known) {
+      if (!view.extended) await this.extendTtl(s, view.info, say);
+      return;
+    }
+    if (!idleDeleteDue(s)) return;
+    const idleFor = minutesSince(s.lastBusyAt ?? s.createdAt);
+    if (await this.reapIdle(s, s.version, say)) say(`reaped ${s.name}: idle ${idleFor.toFixed(1)} min`);
   }
 
   /** Sandboxes carrying our label that this state file does not know (e.g. lost state). */

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, w
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BoatClient, EXEC_ATTEMPTS } from "../src/boat.ts";
 import {
@@ -1137,7 +1137,7 @@ describe("round 3 / 1: an idle claim is intent only; only its holder deletes, wh
     const rec = records()[0]!;
     assert.equal(rec.phase, "ready");
     assert.equal(rec.reapClaim, undefined);
-    assert.ok(logs.some((l) => /lost the deletion claim/.test(l)), logs.join("\n"));
+    assert.ok(logs.some((l) => /changed during the final check/.test(l)), logs.join("\n"));
   });
 
   it("B leaves a fresh claim alone, and activity B sees makes A's commit fail", async () => {
@@ -1281,5 +1281,231 @@ describe("round 3 / 2: the final scan brackets itself", () => {
     assert.ok(lines[2]!.startsWith(FINAL_SCAN.second));
     assert.equal(JSON.parse(lines[0]!.slice(FINAL_SCAN.first.length)).length, 2);
     assert.equal(JSON.parse(lines[2]!.slice(FINAL_SCAN.second.length)).length, 3);
+  });
+});
+
+describe("round 4", () => {
+  const old = () => ({ sawThread: true, lastBusyAt: iso(Date.now() - 60 * MIN) });
+  const idle: ThreadRow[] = [{ threadId: "t1", status: "completed", settled: false, latestRunId: "r1", updatedAt: "2026-01-01T00:00:00.000Z" }];
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  async function until(cond: () => boolean) {
+    for (let i = 0; i < 400 && !cond(); i++) await tick();
+    assert.ok(cond(), "condition not reached");
+  }
+  /** Stalls the final scan of `only` (or the first one) after its first listing until `release()`. */
+  function stallFinalScan(boat: FakeBoat, only?: string) {
+    let release!: () => void;
+    let reached!: () => void;
+    const stalled = new Promise<void>((r) => (reached = r));
+    let first = true;
+    boat.duringFinalScan = (id) => {
+      if (!first || (only && id !== only)) return;
+      first = false;
+      reached();
+      return new Promise<void>((r) => (release = r));
+    };
+    return { stalled, release: () => release() };
+  }
+
+  describe("1: a settings write during the final scan voids the claim", () => {
+    it("the claim holder itself sets keepAlive mid-scan: no DELETE", async () => {
+      const boat = new FakeBoat();
+      const gate = stallFinalScan(boat);
+      const a = manager(boat);
+      const s = await ready(a, old());
+      boat.threads[s.sandboxId] = idle;
+      const t = a.reap();
+      await gate.stalled;
+      a.update(a.find(s.sandboxId)!, { keepAlive: true });
+      gate.release();
+      await t;
+      assert.deepEqual(boat.deleted, []);
+      const rec = records()[0]!;
+      assert.equal(rec.keepAlive, true);
+      assert.equal(rec.phase, "ready");
+      assert.equal(rec.reapClaim, undefined);
+    });
+
+    it("another manager sets keepAlive and the holder reloads (list) mid-scan: no DELETE", async () => {
+      const boat = new FakeBoat();
+      const gate = stallFinalScan(boat);
+      const a = manager(boat);
+      const s = await ready(a, old());
+      boat.threads[s.sandboxId] = idle;
+      const t = a.reap();
+      await gate.stalled;
+      const b = manager(boat);
+      b.update(b.find(s.sandboxId)!, { keepAlive: true });
+      a.list(); // refreshes A's in-memory copy, version included
+      gate.release();
+      await t;
+      assert.deepEqual(boat.deleted, []);
+      assert.equal(records()[0]!.keepAlive, true);
+      assert.equal(records()[0]!.phase, "ready");
+    });
+
+    it("idleMinutes raised mid-scan (no longer due): no DELETE", async () => {
+      const boat = new FakeBoat();
+      const gate = stallFinalScan(boat);
+      const a = manager(boat);
+      const s = await ready(a, old());
+      boat.threads[s.sandboxId] = idle;
+      const t = a.reap();
+      await gate.stalled;
+      const b = manager(boat);
+      b.update(b.find(s.sandboxId)!, { idleMinutes: 240 });
+      a.list();
+      gate.release();
+      await t;
+      assert.deepEqual(boat.deleted, []);
+    });
+  });
+
+  describe("2: the final listing re-lists every project", () => {
+    /** A stub t3 with projects A and B; listing B (first time) flips A's thread to waiting. */
+    function stubHome(flip: boolean) {
+      const home = join(state.dir, `home-${flip}`);
+      for (const p of ["A", "B"]) mkdirSync(join(home, p, ".git"), { recursive: true });
+      mkdirSync(join(home, ".local", "bin"), { recursive: true });
+      writeFileSync(
+        join(home, ".local", "bin", "t3"),
+        [
+          "#!/usr/bin/env bash",
+          'if [ "$2" = list ]; then',
+          '  case "$5" in',
+          `    */A) if [ -e "$HOME/flipped" ]; then echo '[{"threadId":"a1","status":"waiting","settled":false,"updatedAt":"u2","pendingRequestCount":1}]'; else echo '[{"threadId":"a1","status":"completed","settled":false,"updatedAt":"u1"}]'; fi ;;`,
+          `    */B) if [ ! -e "$HOME/b-listed" ]; then touch "$HOME/b-listed"; sleep 0.3; ${flip ? 'touch "$HOME/flipped";' : ""} fi; echo '[{"threadId":"b1","status":"completed","settled":true,"updatedAt":"u1"}]' ;;`,
+          `    *) echo "No T3 Code project matches $5" >&2; exit 1 ;;`,
+          "  esac; exit 0; fi",
+          `if [ "$2" = show ]; then echo '{"thread":{"threadId":"'"$3"'","status":"completed","settled":false,"updatedAt":"u1"},"messages":[{"role":"assistant","text":"done"}]}'; exit 0; fi`,
+          "exit 1",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      return home;
+    }
+    async function scanWith(home: string) {
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const s = await ready(m, old());
+      boat.exec = async (_id, command) => {
+        const stdout = execFileSync("bash", ["-c", command], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" });
+        return { exitCode: 0, stdout, stderr: "" };
+      };
+      return m.finalScan(s);
+    }
+
+    it("a thread in project A flips to waiting while project B is still being listed: busy", { skip: !hasJq() && "jq missing" }, async () => {
+      const scan = await scanWith(stubHome(true));
+      assert.equal(scan.busy, true);
+    });
+
+    it("control: the same two projects without the flip are idle and complete", { skip: !hasJq() && "jq missing" }, async () => {
+      const scan = await scanWith(stubHome(false));
+      assert.equal(scan.known, true);
+      assert.equal(scan.busy, false);
+    });
+  });
+
+  describe("3: a released claim is never written back", () => {
+    it("B loaded A's claim; A releases it; B's later settings write does not restore it", async () => {
+      const boat = new FakeBoat();
+      const gate = stallFinalScan(boat);
+      const a = manager(boat);
+      const s = await ready(a, old());
+      boat.threads[s.sandboxId] = idle;
+      const t = a.reap();
+      await gate.stalled;
+      const b = manager(boat);
+      const bs = b.find(s.sandboxId)!;
+      assert.equal(bs.phase, "claimed");
+      assert.ok(bs.reapClaim);
+      boat.threads[s.sandboxId] = running; // A's second listing differs: A releases
+      gate.release();
+      await t;
+      assert.equal(records()[0]!.phase, "ready");
+      b.update(bs, { idleMinutes: 20 });
+      const rec = records()[0]!;
+      assert.equal(rec.idleMinutes, 20);
+      assert.equal(rec.phase, "ready");
+      assert.equal(rec.reapClaim, undefined);
+      // and B's own copy no longer carries the claim after a reload
+      assert.equal(b.find(s.sandboxId)!.reapClaim, undefined);
+      // a fresh manager can claim it normally once it is idle again
+      boat.threads[s.sandboxId] = idle;
+      const c = manager(boat);
+      c.update(c.find(s.sandboxId)!, { lastBusyAt: iso(Date.now() - 60 * MIN) });
+      await c.reap();
+      assert.deepEqual(boat.deleted, [s.sandboxId]);
+    });
+  });
+
+  describe("4: a slow sandbox never holds up TTL upkeep of the others (mocked clock)", () => {
+    afterEach(() => mock.timers.reset());
+
+    it("X's final scan hangs 11 min; busy Y still gets its PATCH before its deadline", async () => {
+      mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const x = await ready(m, old());
+      boat.threads[x.sandboxId] = idle;
+      const gate = stallFinalScan(boat, x.sandboxId);
+      const y = await ready(m);
+      boat.threads[y.sandboxId] = running;
+      const deadline = Date.now() + 20 * MIN;
+      boat.info[y.sandboxId] = { archiveAfter: iso(deadline) };
+      const patchedAt: number[] = [];
+      const upd = boat.updateSandbox.bind(boat);
+      boat.updateSandbox = async (id, input) => {
+        if (id === y.sandboxId) patchedAt.push(Date.now());
+        return upd(id, input);
+      };
+
+      const first = m.reap(); // X's final scan hangs inside this tick
+      await gate.stalled;
+      for (let minute = 1; minute <= 11; minute++) {
+        mock.timers.tick(MIN);
+        await m.reap(); // the timer's next ticks: X is skipped (in flight), Y is handled
+      }
+      assert.ok(patchedAt.length >= 1, "Y got no PATCH");
+      assert.ok(patchedAt[0]! < deadline, "PATCH came after the deadline");
+      assert.deepEqual(boat.deleted, []);
+      gate.release();
+      await first;
+    });
+
+    it("Y's own scan hangs: the TTL step alone still extends it (last known busy)", async () => {
+      mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      const boat = new FakeBoat();
+      const m = manager(boat);
+      const y = await ready(m);
+      boat.threads[y.sandboxId] = running;
+      const deadline = Date.now() + 20 * MIN;
+      boat.info[y.sandboxId] = { archiveAfter: iso(deadline) };
+      await m.reap(); // busy, nothing to extend yet
+      assert.equal(boat.updates.length, 0);
+      let release!: () => void;
+      const hang = new Promise<void>((r) => (release = r));
+      const exec = boat.exec.bind(boat);
+      let hung = 0;
+      boat.exec = async (id, command, timeout) => {
+        if (command.includes("thread list")) {
+          hung++;
+          await hang;
+        }
+        return exec(id, command, timeout);
+      };
+      const stuck = m.reap(); // Y's scan hangs from here on
+      await until(() => hung === 1);
+      for (let minute = 1; minute <= 11; minute++) {
+        mock.timers.tick(MIN);
+        await m.reap();
+      }
+      assert.equal(hung, 1); // no second scan was started while the first hung
+      assert.ok(boat.updates.length >= 1, "no PATCH while the scan hung");
+      assert.ok(Date.parse(records()[0]!.expiresAt!) > deadline);
+      release();
+      await stuck;
+    });
   });
 });

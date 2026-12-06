@@ -95,7 +95,9 @@ npx @tanstack/intent@latest install
   (default 10), the environment is unlinked and the sandbox deleted. A sandbox where no thread ever started is
   reaped after `3 × idleMinutes`. `keepAlive` skips idle cleanup (the TTL and its ceiling still apply).
 - **Deleting needs proof of idleness.** The scan lists the checkout t3boat made (from the record) plus every
-  checkout under `$HOME` found with `find -print0` (paths with spaces stay whole). If any part of the scan fails
+  checkout under `$HOME` found with `find -print0` (paths with spaces stay whole). `t3 thread list` is per
+  project (T3 has no VM-wide listing), so all projects are listed at the same time (one background listing
+  each, then `wait`) and each listing is a full set of rows. If any part of the scan fails
   or is incomplete, the sandbox is treated as busy: never deleted on that tick, and its TTL is extended. That
   covers: the exec fails or times out; output doesn't parse or lacks the final project count; `find` fails; a
   project's `t3 thread list` fails for a reason other than "not a T3 project"; no project is found on a sandbox
@@ -104,15 +106,21 @@ npx @tanstack/intent@latest install
   need a question check. A thread that changed counts as busy.
 - **Idle deletes are claimed, re-checked, then committed.**
   1. *Claim* (`phase: "claimed"`): under the record's lock, only if the record is still the version the
-     decision was made on (another server may have recorded activity) and nobody else holds a fresh claim.
-     A claim is intent only: nothing has been sent to boat.
-  2. *Final scan*, one exec that brackets itself: list threads and projects, run the question check on that
-     listing, then list again. It proves idleness only if the first listing does (as above) **and** the second
-     listing is identical (no new thread, no status, run or `updatedAt` change, same projects). Otherwise the
-     claim is released (back to `ready`) and the sandbox is kept.
-  3. *Commit* (`phase: "destroying"`): synchronously, only if the record is still exactly as our claim left
-     it and the claim has not run out; then the DELETE goes out at once, with no other await between the end
-     of the final scan and the request. The unlink follows the DELETE.
+     decision was made on (another server may have recorded activity), the policy read from that record
+     still calls for the delete (`keepAlive` off, idle for `idleMinutes` since `lastBusyAt`), and nobody else
+     holds a fresh claim. A claim is intent only: nothing has been sent to boat. The version the claim wrote
+     is kept by the claiming call itself (not taken from the shared in-memory copy, which reloads refresh).
+  2. *Final scan*, one exec that brackets itself: list every project, run the question check on that
+     listing, then list every project again. It proves idleness only if the first listing does (as above)
+     **and** the second listing is identical row by row and field by field (no new or missing thread, no
+     change to status, settled, run ids, `updatedAt`, pending counts or any other field, same projects).
+     Otherwise the claim is released (back to `ready`) and the sandbox is kept.
+  3. *Commit* (`phase: "destroying"`): synchronously, under the record's lock, only if the record's version is
+     still the one our claim wrote (nothing but our claim changed it: every write, including `configure`,
+     the CLI, recorded activity, TTL bookkeeping and another server's release, bumps the version), the claim
+     is ours and has not run out, and the policy re-read from the record still calls for the delete. Then
+     the DELETE goes out at once, with no other await between the end of the final scan and the request.
+     The unlink follows the DELETE.
 - **Claims run out; only their holder deletes.** An idle claim lasts longer than the worst case of the final
   scan's exec with every retry boat's client may make (8 attempts × (600 s command timeout + 90 s transport
   + 30 s retry pause) + 10 min, about 106 min). Another server that finds a `claimed` record whose claim ran
@@ -145,6 +153,12 @@ npx @tanstack/intent@latest install
   (failures are logged, redacted, and retried next tick). At the ceiling the reaper stops extending and logs it once; boat then stops
   the sandbox even mid-task. A failed PATCH is logged (redacted) and retried on the next tick. The deadline is read
   from boat's `archiveAfter` each tick and kept in the record as `expiresAt`. Idle sandboxes are never extended.
+- **Ticks never wait on one sandbox.** Every tick handles all sandboxes at once (no cap). Per sandbox it first
+  runs a fast TTL step that never waits on a thread scan: read boat's deadline, pull it back if it is past the
+  ceiling, and extend it if the sandbox was last known busy (its scan or delete from an earlier tick is still
+  running, or within the extension margin the last scan was busy or incomplete, or activity was recorded).
+  Then it starts that sandbox's scan and cleanup, unless the work from an earlier tick is still running
+  (one in-flight job per sandbox). A scan that takes minutes therefore never delays another sandbox's TTL.
 - **Input checks**: `ttlMinutes` (5–1440), `maxTtlMinutes` (5–1440) and `idleMinutes` (1–240) are validated
   before any VM is created. The CLI accepts plain numbers of minutes only (`--ttl 30`, not `--ttl 30m`). Any failure
   after the VM exists goes through the delete-first cleanup.
@@ -159,9 +173,11 @@ Every MCP server (T3 starts one per thread that uses it) and the CLI share one s
 reap each other's sandboxes without overwriting each other's records:
 
 - **Versioned compare-and-swap.** Each record has a `version` that every write bumps. A write takes the record's
-  lock, reads the current record, merges its change into it, and writes (unique temp file, then rename) only if
-  the version on disk is still the one it read; the check is repeated right before the rename. A writer that lost
-  its lock therefore fails instead of overwriting a newer record.
+  lock, reads the current record, applies only its own change (patch) to it, and writes (unique temp file, then
+  rename) only if the version on disk is still the one it read; the check is repeated right before the rename. A
+  writer that lost its lock therefore fails instead of overwriting a newer record. A server's in-memory copy
+  never leaks into a write, and a reload replaces it whole (fields removed on disk, such as a released claim, are
+  dropped), so a stale copy cannot restore what another server removed.
 - **Tombstones.** Deleting a record writes `<id>.deleted` first and then removes the record. Nothing writes a
   tombstoned id again: not a late update, not a retry after a failed write, not a legacy migration. A failed
   write never queues a retry, except the very first write of a sandbox this process just created (kept in
@@ -266,9 +282,11 @@ This is a proof of concept.
   or the ceiling.
 - The idle check lists each project's threads, not their child threads.
 - Windows the reaper cannot close, each bounded and leaving the sandbox safe or merely deleted late:
-  - A thread that starts after the final scan's second listing and before boat processes the DELETE is lost
-    with the sandbox. Any external reaper has this window; t3boat keeps it to the time between the end of
-    one exec on the VM and boat handling the next request (no other await in between).
+  - A thread that starts (or changes) in a project after that project's last read in the final scan, and
+    before boat processes the DELETE, is lost with the sandbox. Any external reaper has this window. T3 has
+    no VM-wide thread listing, so the final listing reads all projects at the same time and last; the window
+    is the time one `t3 thread list` takes, plus the time from the end of that exec to boat handling the
+    DELETE (no other await in between).
   - A server that dies holding an idle claim blocks idle cleanup of that sandbox until the claim runs out
     (about 106 min); the TTL and its ceiling still apply, and other servers keep extending a busy one.
   - A server that dies holding a delete claim delays the retried delete by up to 5 min.

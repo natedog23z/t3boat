@@ -161,31 +161,38 @@ export const PROJECTS_SCANNED = "t3boatProjectsScanned";
 
 /**
  * Thread statuses on the VM; busy ones keep the sandbox alive.
- * `t3 thread list` is per project. The command lists `knownDirs` (the checkout t3boat made) plus every
- * checkout under $HOME (depth 1-2) found with `find -print0`, so paths with spaces or newlines stay whole.
+ * `t3 thread list` is per project (T3 has no VM-wide listing). The command lists `knownDirs` (the checkout
+ * t3boat made) plus every checkout under $HOME (depth 1-2) found with `find -print0`, so paths with spaces or
+ * newlines stay whole. All projects are listed at the same time (one background `t3 thread list` each,
+ * then `wait`), so the listing is as close to one VM-wide snapshot as the CLI allows and no project's rows
+ * are older than the time one listing takes.
  * - A directory that is not a T3 project is skipped (T3 says "No T3 Code project matches").
  * - Any other listing failure, and a failing `find`, add a `{"t3boatListError": true}` row.
  * - The last row is `{"t3boatProjectsScanned": n}`; without it the output is incomplete.
  * The command exits non-zero if a temp file can't be made or jq fails. Rows are merged and deduplicated
- * by threadId; marker rows (no threadId) are kept as they are.
+ * by threadId; marker rows (no threadId) are kept as they are. Rows are full `t3 thread list` rows.
  */
 export function threadListCommand(knownDirs: string[] = []): string {
   const known = knownDirs.filter((d) => d && !d.includes("\0")).map(sh).join(" ");
   return [
     `export PATH="$HOME/.local/bin:$PATH";`,
-    `t3b_err=$(mktemp) && t3b_found=$(mktemp) && t3b_dirs=$(mktemp) || exit 1;`,
-    `t3b_findfail=; find "$HOME" -mindepth 2 -maxdepth 3 -name .git -not -path '*/.*/*' -print0 >"$t3b_found" 2>/dev/null || t3b_findfail=1;`,
+    `t3b_tmp=$(mktemp -d) || exit 1;`,
+    `t3b_findfail=; find "$HOME" -mindepth 2 -maxdepth 3 -name .git -not -path '*/.*/*' -print0 >"$t3b_tmp/found" 2>/dev/null || t3b_findfail=1;`,
     `{ for d in ${known}; do printf '%s\\0' "$d"; done;`,
-    `while IFS= read -r -d '' g; do printf '%s\\0' "\${g%/.git}"; done <"$t3b_found"; } | sort -zu >"$t3b_dirs" || t3b_findfail=1;`,
+    `while IFS= read -r -d '' g; do printf '%s\\0' "\${g%/.git}"; done <"$t3b_tmp/found"; } | sort -zu >"$t3b_tmp/dirs" || t3b_findfail=1;`,
+    `t3b_i=0;`,
+    `while IFS= read -r -d '' d; do t3b_i=$((t3b_i+1));`,
+    `{ t3 thread list --json --project "$d" --base-dir "$HOME/.t3" </dev/null >"$t3b_tmp/$t3b_i.out" 2>"$t3b_tmp/$t3b_i.err"; echo $? >"$t3b_tmp/$t3b_i.rc"; } &`,
+    `done <"$t3b_tmp/dirs"; wait;`,
     `t3b_n=0;`,
     `{ if [ -n "$t3b_findfail" ]; then echo '[{"${THREAD_LIST_ERROR}":true}]'; fi;`,
-    `while IFS= read -r -d '' d; do`,
-    `if t3b_out=$(t3 thread list --json --project "$d" --base-dir "$HOME/.t3" 2>"$t3b_err"); then printf '%s\\n' "$t3b_out"; t3b_n=$((t3b_n+1));`,
-    `elif grep -q "No T3 Code project matches" "$t3b_err"; then :;`,
-    `else echo '[{"${THREAD_LIST_ERROR}":true}]'; fi; done <"$t3b_dirs";`,
+    `t3b_j=1; while [ "$t3b_j" -le "$t3b_i" ]; do`,
+    `if [ "$(cat "$t3b_tmp/$t3b_j.rc" 2>/dev/null)" = 0 ]; then cat "$t3b_tmp/$t3b_j.out"; echo; t3b_n=$((t3b_n+1));`,
+    `elif grep -q "No T3 Code project matches" "$t3b_tmp/$t3b_j.err" 2>/dev/null; then :;`,
+    `else echo '[{"${THREAD_LIST_ERROR}":true}]'; fi; t3b_j=$((t3b_j+1)); done;`,
     `echo "[{\\"${PROJECTS_SCANNED}\\":$t3b_n}]"; }`,
     `| jq -s 'add | (map(select(.threadId != null)) | unique_by(.threadId)) + map(select(.threadId == null))';`,
-    `t3b_rc=$?; rm -f "$t3b_err" "$t3b_found" "$t3b_dirs"; exit $t3b_rc`,
+    `t3b_rc=$?; rm -rf "$t3b_tmp"; exit $t3b_rc`,
   ].join(" ");
 }
 
