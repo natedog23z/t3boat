@@ -159,33 +159,62 @@ export const THREAD_LIST_ERROR = "t3boatListError";
 /** Row `threadListCommand` emits last: how many directories were listed as T3 projects. */
 export const PROJECTS_SCANNED = "t3boatProjectsScanned";
 
+/** T3's project registry inside its data dir (`--base-dir "$HOME/.t3"`), as of T3 0.1.13. */
+export const T3_REGISTRY_DB = "$HOME/.t3/userdata/statev2.sqlite";
+
+/**
+ * Prints the id of every live (not deleted) project in T3's registry, NUL-terminated, reading T3's own
+ * database read-only with Node's built-in `node:sqlite` (the VM has Node >= 22.16, see `installScript`).
+ * Exits non-zero if the database can't be opened or queried, or an id looks wrong.
+ */
+export const REGISTRY_SCRIPT = [
+  'const { DatabaseSync } = require("node:sqlite");',
+  "const db = new DatabaseSync(process.argv[1], { readOnly: true });",
+  'const rows = db.prepare("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL").all();',
+  "let out = '';",
+  "for (const r of rows) {",
+  "  const id = String(r.project_id);",
+  "  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)) process.exit(3);",
+  "  out += id + '\\0';",
+  "}",
+  "process.stdout.write(out);",
+].join(" ");
+
 /**
  * Thread statuses on the VM; busy ones keep the sandbox alive.
- * `t3 thread list` is per project (T3 has no VM-wide listing). The command lists `knownDirs` (the checkout
- * t3boat made) plus every checkout under $HOME (depth 1-2) found with `find -print0`, so paths with spaces or
- * newlines stay whole. All projects are listed at the same time (one background `t3 thread list` each,
- * then `wait`), so the listing is as close to one VM-wide snapshot as the CLI allows and no project's rows
- * are older than the time one listing takes.
+ * `t3 thread list` is per project (T3 has no VM-wide listing). Projects to list come from:
+ * - T3's own project registry (`REGISTRY_SCRIPT`), listed by project id. This is the primary source: it
+ *   covers every project T3 knows, wherever it lives and whether or not it is a Git checkout. If the
+ *   registry can't be read, the output carries an error row (the scan is incomplete, so not idle).
+ * - `knownDirs` (the checkout t3boat made), and every Git checkout under $HOME at any depth (`.git` as a
+ *   directory or as a file, so worktrees count; dot-directories and node_modules are skipped), found with
+ *   `find -print0` so paths with spaces or newlines stay whole.
+ * All are listed at the same time (one background `t3 thread list` each, then `wait`), so the listing is
+ * as close to one VM-wide snapshot as the CLI allows and no project's rows are older than the time one
+ * listing takes.
  * - A directory that is not a T3 project is skipped (T3 says "No T3 Code project matches").
- * - Any other listing failure, and a failing `find`, add a `{"t3boatListError": true}` row.
+ * - Any other listing failure, a failing `find` and an unreadable registry add a
+ *   `{"t3boatListError": true}` row.
  * - The last row is `{"t3boatProjectsScanned": n}`; without it the output is incomplete.
  * The command exits non-zero if a temp file can't be made or jq fails. Rows are merged and deduplicated
- * by threadId; marker rows (no threadId) are kept as they are. Rows are full `t3 thread list` rows.
+ * by threadId (a project reached both by id and by path is listed twice); marker rows (no threadId) are
+ * kept as they are. Rows are full `t3 thread list` rows.
  */
 export function threadListCommand(knownDirs: string[] = []): string {
   const known = knownDirs.filter((d) => d && !d.includes("\0")).map(sh).join(" ");
   return [
-    `export PATH="$HOME/.local/bin:$PATH";`,
+    `export PATH="$HOME/.local/bin:$HOME/.t3boat/node/bin:$PATH";`,
     `t3b_tmp=$(mktemp -d) || exit 1;`,
-    `t3b_findfail=; find "$HOME" -mindepth 2 -maxdepth 3 -name .git -not -path '*/.*/*' -print0 >"$t3b_tmp/found" 2>/dev/null || t3b_findfail=1;`,
-    `{ for d in ${known}; do printf '%s\\0' "$d"; done;`,
+    `t3b_regfail=; node --no-warnings -e ${sh(REGISTRY_SCRIPT)} "${T3_REGISTRY_DB}" >"$t3b_tmp/registry" 2>/dev/null || t3b_regfail=1;`,
+    `t3b_findfail=; find "$HOME" \\( -name node_modules -o \\( -name '.?*' ! -name .git \\) \\) -prune -o -name .git \\( -type d -o -type f \\) -prune -print0 >"$t3b_tmp/found" 2>/dev/null || t3b_findfail=1;`,
+    `{ cat "$t3b_tmp/registry"; for d in ${known}; do printf '%s\\0' "$d"; done;`,
     `while IFS= read -r -d '' g; do printf '%s\\0' "\${g%/.git}"; done <"$t3b_tmp/found"; } | sort -zu >"$t3b_tmp/dirs" || t3b_findfail=1;`,
     `t3b_i=0;`,
     `while IFS= read -r -d '' d; do t3b_i=$((t3b_i+1));`,
     `{ t3 thread list --json --project "$d" --base-dir "$HOME/.t3" </dev/null >"$t3b_tmp/$t3b_i.out" 2>"$t3b_tmp/$t3b_i.err"; echo $? >"$t3b_tmp/$t3b_i.rc"; } &`,
     `done <"$t3b_tmp/dirs"; wait;`,
     `t3b_n=0;`,
-    `{ if [ -n "$t3b_findfail" ]; then echo '[{"${THREAD_LIST_ERROR}":true}]'; fi;`,
+    `{ if [ -n "$t3b_findfail" ] || [ -n "$t3b_regfail" ]; then echo '[{"${THREAD_LIST_ERROR}":true}]'; fi;`,
     `t3b_j=1; while [ "$t3b_j" -le "$t3b_i" ]; do`,
     `if [ "$(cat "$t3b_tmp/$t3b_j.rc" 2>/dev/null)" = 0 ]; then cat "$t3b_tmp/$t3b_j.out"; echo; t3b_n=$((t3b_n+1));`,
     `elif grep -q "No T3 Code project matches" "$t3b_tmp/$t3b_j.err" 2>/dev/null; then :;`,

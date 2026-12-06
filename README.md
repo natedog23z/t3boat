@@ -94,12 +94,21 @@ npx @tanstack/intent@latest install
 - **Idle reaper**: once a thread has run on the VM and no thread is busy or waiting on the user for `idleMinutes`
   (default 10), the environment is unlinked and the sandbox deleted. A sandbox where no thread ever started is
   reaped after `3 × idleMinutes`. `keepAlive` skips idle cleanup (the TTL and its ceiling still apply).
-- **Deleting needs proof of idleness.** The scan lists the checkout t3boat made (from the record) plus every
-  checkout under `$HOME` found with `find -print0` (paths with spaces stay whole). `t3 thread list` is per
-  project (T3 has no VM-wide listing), so all projects are listed at the same time (one background listing
-  each, then `wait`) and each listing is a full set of rows. If any part of the scan fails
-  or is incomplete, the sandbox is treated as busy: never deleted on that tick, and its TTL is extended. That
-  covers: the exec fails or times out; output doesn't parse or lacks the final project count; `find` fails; a
+- **Deleting needs proof of idleness.** `t3 thread list` is per project (T3 has no VM-wide listing and no
+  `project list` command), so the scan first collects the projects:
+  - **T3's own project registry**, the primary source: every live (not deleted) project in T3's database
+    (`~/.t3/userdata/statev2.sqlite`, table `projection_projects`, T3 0.1.13), read read-only on the VM with
+    Node's built-in `node:sqlite` and listed by project id. This covers every project T3 knows, wherever it is
+    and whether or not it is a Git checkout (a folder added with `t3 project add`).
+  - The checkout t3boat made (from the record), and every Git checkout under `$HOME` at any depth (`.git` as a
+    directory or a file, so worktrees count; dot-directories and `node_modules` are skipped), found with
+    `find -print0` (paths with spaces stay whole).
+
+  All projects are listed at the same time (one background listing each, then `wait`) and each listing is a
+  full set of rows. If any part of the scan fails or is incomplete, the sandbox is treated as busy: never
+  deleted on that tick, and its TTL is extended. That covers: the registry can't be read (no database, not a
+  database, unexpected schema, an id that isn't a plain id); the exec fails or times out; output doesn't parse
+  or lacks the final project count; `find` fails; a
   project's `t3 thread list` fails for a reason other than "not a T3 project"; no project is found on a sandbox
   that has a checkout or ever had threads; a question check fails, returns no row for a thread, or finds the
   thread changed since the list (status, latest or active run, `updatedAt`); or more than 100 completed threads
@@ -281,6 +290,9 @@ This is a proof of concept.
   optional offer ("Want me to also …?") keeps the sandbox up until the thread is settled, the sandbox is destroyed,
   or the ceiling.
 - The idle check lists each project's threads, not their child threads.
+- Project discovery reads T3's internal database (layout of T3 0.1.13, the version t3boat installs). A T3
+  version that moves the registry makes every scan incomplete, so sandboxes are kept (and only the TTL and its
+  ceiling stop them) until t3boat is updated: it fails safe, not open.
 - Windows the reaper cannot close, each bounded and leaving the sandbox safe or merely deleted late:
   - A thread that starts (or changes) in a project after that project's last read in the final scan, and
     before boat processes the DELETE, is lost with the sandbox. Any external reaper has this window. T3 has

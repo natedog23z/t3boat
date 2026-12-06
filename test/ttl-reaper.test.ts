@@ -7,6 +7,7 @@ import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { BoatClient, EXEC_ATTEMPTS } from "../src/boat.ts";
 import {
@@ -298,6 +299,23 @@ describe("a thread waiting on the user is not idle", () => {
     assert.equal(check([a("done")], 1).pendingRequestCount, 1);
   });
 });
+
+/**
+ * Writes T3's project registry (the table `REGISTRY_SCRIPT` reads) under `home`'s T3 data dir, as
+ * T3 0.1.13 lays it out.
+ */
+function writeRegistry(home: string, projects: { id: string; root: string; deleted?: boolean }[]) {
+  const dir = join(home, ".t3", "userdata");
+  mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(join(dir, "statev2.sqlite"));
+  db.exec(
+    "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, " +
+      "scripts_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT)",
+  );
+  const add = db.prepare("INSERT INTO projection_projects VALUES (?, ?, ?, '[]', 'now', 'now', ?)");
+  for (const p of projects) add.run(p.id, p.id, p.root, p.deleted ? "2026-01-01T00:00:00.000Z" : null);
+  db.close();
+}
 
 function hasJq() {
   try {
@@ -652,6 +670,7 @@ describe("gap 2: deleting needs a complete scan", () => {
   it("the thread list command marks a failed project listing (bash + jq + stub t3)", { skip: !hasJq() && "jq not installed" }, () => {
     const home = join(state.dir, "home2");
     for (const d of ["proj/.git", "notproj/.git", "broken/.git", ".local/bin"]) mkdirSync(join(home, d), { recursive: true });
+    writeRegistry(home, []);
     writeFileSync(
       join(home, ".local", "bin", "t3"),
       `#!/usr/bin/env bash\ncase "$5" in\n  */proj) echo '[{"threadId":"a","status":"running"}]' ;;\n  */notproj) echo "No T3 Code project matches '$5'." >&2; exit 1 ;;\n  *) echo "database locked" >&2; exit 1 ;;\nesac\n`,
@@ -854,6 +873,7 @@ describe("round 2 / 1: project discovery fails closed", () => {
     mkdirSync(join(home, "active checkout", ".git"), { recursive: true });
     mkdirSync(join(home, "notproj", ".git"), { recursive: true });
     mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    writeRegistry(home, []);
     writeFileSync(
       join(home, ".local", "bin", "t3"),
       `#!/usr/bin/env bash\ncase "$5" in\n  *"/active checkout") echo '[{"threadId":"a","status":"waiting"}]' ;;\n  *) echo "No T3 Code project matches '$5'." >&2; exit 1 ;;\nesac\n`,
@@ -1258,6 +1278,7 @@ describe("round 3 / 2: the final scan brackets itself", () => {
     const home = join(state.dir, "home");
     mkdirSync(join(home, ".local", "bin"), { recursive: true });
     mkdirSync(join(home, "repo", ".git"), { recursive: true });
+    writeRegistry(home, []);
     const t3 = join(home, ".local", "bin", "t3");
     writeFileSync(
       t3,
@@ -1367,6 +1388,7 @@ describe("round 4", () => {
       const home = join(state.dir, `home-${flip}`);
       for (const p of ["A", "B"]) mkdirSync(join(home, p, ".git"), { recursive: true });
       mkdirSync(join(home, ".local", "bin"), { recursive: true });
+      writeRegistry(home, []);
       writeFileSync(
         join(home, ".local", "bin", "t3"),
         [
@@ -1507,5 +1529,131 @@ describe("round 4", () => {
       release();
       await stuck;
     });
+  });
+});
+
+describe("round 5: projects come from T3's registry, plus Git checkouts at any depth", () => {
+  /**
+   * A VM home: a non-Git folder registered in T3 (id proj-1), a deleted registry entry, a checkout nested
+   * four levels deep, a worktree whose `.git` is a file, and checkouts in a dot-dir and in node_modules
+   * (both must be skipped). The stub t3 answers per project; anything unexpected is a hard failure, so
+   * it would show up as an error row.
+   */
+  function vmHome(name: string, registry = true) {
+    const home = join(state.dir, name);
+    mkdirSync(join(home, "notes"), { recursive: true }); // registered, not a Git checkout
+    mkdirSync(join(home, "work", "clients", "acme", "deep repo", ".git"), { recursive: true });
+    mkdirSync(join(home, "wt"), { recursive: true });
+    writeFileSync(join(home, "wt", ".git"), "gitdir: /elsewhere/.git/worktrees/wt\n");
+    mkdirSync(join(home, ".cache", "x", ".git"), { recursive: true });
+    mkdirSync(join(home, "app", "node_modules", "dep", ".git"), { recursive: true });
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    if (registry) {
+      writeRegistry(home, [
+        { id: "proj-1", root: join(home, "notes") },
+        { id: "proj-gone", root: join(home, "old"), deleted: true },
+      ]);
+    }
+    writeFileSync(
+      join(home, ".local", "bin", "t3"),
+      [
+        "#!/usr/bin/env bash",
+        '[ "$2" = list ] || exit 1',
+        'case "$5" in',
+        `  proj-1) echo '[{"threadId":"n1","status":"waiting","pendingRequestCount":1}]' ;;`,
+        `  */"deep repo") echo '[{"threadId":"d1","status":"running"}]' ;;`,
+        `  */wt) echo '[{"threadId":"w1","status":"queued"}]' ;;`,
+        `  *) echo "unexpected project $5" >&2; exit 1 ;;`,
+        "esac",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    return home;
+  }
+  const list = (home: string) =>
+    JSON.parse(execFileSync("bash", ["-c", threadListCommand()], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" }));
+
+  it("a non-Git folder registered in T3 is listed by its project id (a deleted one is not)", { skip: !hasJq() && "jq missing" }, () => {
+    const rows = list(vmHome("r1"));
+    assert.ok(rows.some((r: any) => r.threadId === "n1" && r.status === "waiting"), JSON.stringify(rows));
+    assert.ok(!rows.some((r: any) => r.t3boatListError), JSON.stringify(rows)); // proj-gone was not listed
+  });
+
+  it("a checkout nested four levels deep is listed", { skip: !hasJq() && "jq missing" }, () => {
+    assert.ok(list(vmHome("r2")).some((r: any) => r.threadId === "d1"));
+  });
+
+  it("a worktree whose .git is a file is listed", { skip: !hasJq() && "jq missing" }, () => {
+    assert.ok(list(vmHome("r3")).some((r: any) => r.threadId === "w1"));
+  });
+
+  it("dot-dirs and node_modules are skipped; the project count covers all three projects", { skip: !hasJq() && "jq missing" }, () => {
+    const rows = list(vmHome("r4"));
+    assert.ok(!rows.some((r: any) => r.t3boatListError), JSON.stringify(rows));
+    assert.deepEqual(rows.at(-1), { t3boatProjectsScanned: 3 });
+  });
+
+  it("an unreadable registry makes the scan incomplete (fail closed)", { skip: !hasJq() && "jq missing" }, () => {
+    const home = vmHome("r5", false);
+    let rows = list(home); // no database at all
+    assert.ok(rows.some((r: any) => r.t3boatListError === true), JSON.stringify(rows));
+    mkdirSync(join(home, ".t3", "userdata"), { recursive: true });
+    writeFileSync(join(home, ".t3", "userdata", "statev2.sqlite"), "not a database");
+    rows = list(home);
+    assert.ok(rows.some((r: any) => r.t3boatListError === true), JSON.stringify(rows));
+  });
+
+  it("a registry id that is not a plain id makes the scan incomplete", { skip: !hasJq() && "jq missing" }, () => {
+    const home = vmHome("r6", false);
+    writeRegistry(home, [{ id: "--evil $(x)", root: "/x" }]);
+    assert.ok(list(home).some((r: any) => r.t3boatListError === true));
+  });
+
+  /** Only a registered non-Git project (with a waiting thread, or idle), and the recorded checkout dir. */
+  function registryOnlyHome(name: string, registered: boolean) {
+    const home = join(state.dir, name);
+    mkdirSync(join(home, "notes"), { recursive: true });
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    writeRegistry(home, registered ? [{ id: "proj-1", root: join(home, "notes") }] : []);
+    writeFileSync(
+      join(home, ".local", "bin", "t3"),
+      [
+        "#!/usr/bin/env bash",
+        'case "$2" in',
+        "  list) case \"$5\" in",
+        `    proj-1) echo '[{"threadId":"n1","status":"waiting","pendingRequestCount":1}]' ;;`,
+        `    *) echo "No T3 Code project matches '$5'." >&2; exit 1 ;;`,
+        "  esac ;;",
+        "  *) exit 1 ;;",
+        "esac",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    return home;
+  }
+  async function reapOn(home: string) {
+    const boat = new FakeBoat();
+    const m = manager(boat);
+    // repo-less sandbox, never saw a thread, old enough to count as forgotten
+    const s = await ready(m, { createdAt: iso(Date.now() - 60 * MIN) });
+    const exec = boat.exec.bind(boat);
+    boat.exec = async (id, command, timeout) => {
+      if (!command.includes("thread list")) return exec(id, command, timeout);
+      const stdout = execFileSync("bash", ["-c", command], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" });
+      return { exitCode: 0, stdout, stderr: "" };
+    };
+    await m.reap();
+    return { boat, s };
+  }
+
+  it("end to end: a waiting thread in a registered non-Git project keeps the sandbox", { skip: !hasJq() && "jq missing" }, async () => {
+    const { boat } = await reapOn(registryOnlyHome("e1", true));
+    assert.deepEqual(boat.deleted, []);
+    assert.ok(records()[0]!.threads!.some((t) => t.threadId === "n1" && t.status === "waiting"));
+  });
+
+  it("control: with that project not registered, the same sandbox is reaped", { skip: !hasJq() && "jq missing" }, async () => {
+    const { boat, s } = await reapOn(registryOnlyHome("e2", false));
+    assert.deepEqual(boat.deleted, [s.sandboxId]);
   });
 });
