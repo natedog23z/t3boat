@@ -128,6 +128,8 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
     the record's `parkedAt` and boat's `stoppedAt`): DELETE. An automatic delete needs both: boat's `stoppedAt`
     is the only evidence that no unobserved resume + repark happened since `parkedAt`. If boat omits it, the
     GC keeps the sandbox and logs why (an explicit destroy still deletes it).
+    `stoppedAt` counts only as a strict ISO 8601 date-time string (e.g. `2026-12-06T10:00:00Z`) no more than
+    a minute in the future; numbers, arrays, objects, empty or other date strings are no evidence.
   - `destroying` records carry the origin of the decision (`destroyOrigin`). `explicit` (your destroy whose DELETE
     or unlink failed): retried once boat reports it archived, with no grace. `automatic` (a GC decision whose
     DELETE failed, a failed create whose DELETE failed, and every record migrated from an older version): held
@@ -157,7 +159,9 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
     state, labels missing, null or an array) changes nothing: no park, no unpark, no clear, no delete, and it
     counts as protected. Only an actual HTTP 404 means gone; a 200 that says `state: "gone"` is malformed. An explicit destroy of one, or of one whose protection can't be verified, needs `force`
     (`boat_sandbox_destroy` `force: true`, `t3boat destroy <id> --force`).
-- **Explicit destroy** unlinks and DELETEs in the foreground at once, running or parked. If that fails, the
+- **Explicit destroy** unlinks and DELETEs in the foreground at once, running or parked. Without `force`, boat
+  is read again after the unlink, immediately before the DELETE, and the same predicate runs on it: protected
+  or no well-formed answer means no DELETE (the sandbox is left unlinked, the record `destroying`). If that fails, the
   record stays `destroying`; the GC retries only once boat reports the sandbox archived (or you destroy again).
 - **No resume yet.** A parked sandbox is a manual undo for the grace period (24 h by default): it is stopped, its
   processes (including `t3 serve`) are dead, and T3 is not re-initialised on it; its environment link stays but

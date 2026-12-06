@@ -256,7 +256,7 @@ export interface ParsedSandbox {
   id: string;
   state: string;
   labels: Record<string, unknown>;
-  /** boat's `stoppedAt` (when it last stopped) when it is a sane time: parseable and not in the future. */
+  /** boat's `stoppedAt` (when it last stopped), only when strictly valid (see `parseStoppedAt`). */
   stoppedAt?: number;
   info: BoatSandbox;
 }
@@ -273,9 +273,27 @@ export function parseBoatSandbox(raw: unknown, expectedId: string): ParsedSandbo
   if (id !== expectedId || typeof state !== "string" || !BOAT_STATES.has(state) || !isPlainObject(labels)) {
     return { ok: false };
   }
-  const t = Date.parse(String(raw.stoppedAt ?? ""));
-  const stoppedAt = Number.isFinite(t) && t <= Date.now() ? t : undefined;
+  const stoppedAt = parseStoppedAt(raw.stoppedAt);
   return { ok: true, id, state, labels, ...(stoppedAt !== undefined ? { stoppedAt } : {}), info: raw as BoatSandbox };
+}
+
+/** Strict ISO 8601 UTC-or-offset date-time, e.g. 2026-12-06T10:00:00Z or 2026-12-06T10:00:00.123+01:00. */
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+/** Clock skew tolerated between boat and this host for `stoppedAt` (a later time is clamped to now). */
+const STOPPED_AT_SKEW_MS = 60_000;
+
+/**
+ * boat's `stoppedAt` as evidence of when the current park began: only a string that is a strict ISO 8601
+ * date-time, parses, and is not in the future beyond STOPPED_AT_SKEW_MS (within it: clamped to now).
+ * Anything else (numbers including 0, arrays, objects, "", "yesterday", far-future dates) is no evidence.
+ */
+function parseStoppedAt(v: unknown): number | undefined {
+  if (typeof v !== "string" || !ISO_DATE_TIME.test(v)) return undefined;
+  const t = Date.parse(v);
+  if (!Number.isFinite(t)) return undefined;
+  const now = Date.now();
+  if (t > now + STOPPED_AT_SKEW_MS) return undefined;
+  return Math.min(t, now);
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -941,34 +959,42 @@ export class SandboxManager {
 
   /**
    * Unlinks locally first (so delegation followers stop), then deletes the sandbox. A protected sandbox
-   * (record marker or boat label) is refused unless `force` is set.
+   * (record marker or boat label) is refused unless `force` is set: checked before anything happens, and
+   * again on a fresh boat read immediately before the DELETE.
    */
   async destroy(idOrEnv: string, opts: { force?: boolean } = {}): Promise<ManagedSandbox> {
     const s = this.find(idOrEnv);
     if (!s) throw new Error(`no managed sandbox ${idOrEnv}`);
-    if (!opts.force) {
-      // The same predicate as the GC, for an explicit delete: no grace, any boat state; protection is read
-      // from a well-formed answer only. A sandbox boat no longer has (404) holds nothing to protect.
-      const view = await this.boatView(s.sandboxId);
-      const why =
-        view.kind === "gone" ? undefined : mayDelete(s, view, Date.now(), { origin: "explicit", graceMs: 0, anyState: true });
-      if (why === "it is protected") {
-        throw new Error(`${s.name} (${s.sandboxId}) is protected (it may hold snapshots); pass force to destroy it anyway`);
-      }
-      if (why !== undefined) {
-        throw new Error(
-          `could not verify that ${s.name} (${s.sandboxId}) is not protected (${why}); ` +
-            `retry, or pass force to destroy it anyway`,
-        );
-      }
-    }
+    if (!opts.force) await this.explicitDeleteCheck(s);
     // State writes are best effort here: nothing may stand between us and the delete call.
     this.tryUpdate(s, { phase: "destroying", destroyOrigin: "explicit", ...(opts.force ? { forceDestroy: true } : {}) });
-    return this.finishDestroy(s);
+    return this.finishDestroy(s, opts.force === true);
   }
 
-  /** Unlink, then delete the VM (404 = already gone), then tombstone the record. */
-  private async finishDestroy(s: ManagedSandbox): Promise<ManagedSandbox> {
+  /**
+   * An unforced explicit delete's check: a fresh boat read and `mayDelete` (explicit: no grace, any boat
+   * state). Throws when the sandbox is protected or the read is not a well-formed answer. Returns "gone"
+   * for an HTTP 404 (nothing left to protect or delete).
+   */
+  private async explicitDeleteCheck(s: ManagedSandbox, unlinked = false): Promise<"gone" | "ok"> {
+    const view = await this.boatView(s.sandboxId);
+    if (view.kind === "gone") return "gone";
+    const why = mayDelete(s, view, Date.now(), { origin: "explicit", graceMs: 0, anyState: true });
+    if (why === undefined) return "ok";
+    const note = unlinked ? ` It was unlinked locally but NOT deleted.` : "";
+    if (why === "it is protected") {
+      throw new Error(`${s.name} (${s.sandboxId}) is protected (it may hold snapshots); pass force to destroy it anyway.${note}`);
+    }
+    throw new Error(
+      `could not verify that ${s.name} (${s.sandboxId}) is not protected (${why}); retry, or pass force to destroy it anyway.${note}`,
+    );
+  }
+
+  /**
+   * Unlink; then (unless forced) a fresh protection check, the last await before the DELETE; then delete
+   * the VM (404 = already gone); then tombstone the record. A refused check keeps the record "destroying".
+   */
+  private async finishDestroy(s: ManagedSandbox, force: boolean): Promise<ManagedSandbox> {
     let unlinkError: unknown;
     if (s.environmentId) {
       try {
@@ -977,7 +1003,8 @@ export class SandboxManager {
         unlinkError = e;
       }
     }
-    await this.boat.deleteSandbox(s.sandboxId);
+    const fresh = force ? "ok" : await this.explicitDeleteCheck(s, unlinkError === undefined);
+    if (fresh === "ok") await this.boat.deleteSandbox(s.sandboxId);
     if (unlinkError !== undefined) {
       // VM is gone; keep the record (phase destroying) so the reaper retries the unlink.
       throw new Error(`deleted sandbox ${s.sandboxId}, but unlinking ${s.environmentId} failed: ${errorMessage(unlinkError)}`);

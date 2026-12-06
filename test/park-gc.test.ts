@@ -1445,3 +1445,111 @@ describe("QA round 3 on ae23d65: one parser, one delete predicate, current-park 
     });
   });
 });
+
+describe("QA round 4 on 6594dc2", () => {
+  describe("1: stoppedAt counts only as a strict ISO 8601 date-time", () => {
+    /** A park observed for 30 h whose boat answer then carries `stoppedAt` as given. */
+    async function parkedWith(stoppedAt: unknown) {
+      const boat = new FakeBoat();
+      const t3 = new FakeT3();
+      const m = manager(boat, {}, t3);
+      const s = await ready(m);
+      boat.info[s.sandboxId] = { state: "archived" };
+      await m.reap();
+      parkedFor(m, s, 30 * HOUR);
+      boat.info[s.sandboxId] = { state: "archived", stoppedAt };
+      await m.gc(() => {}, { force: true });
+      return { boat, t3, s };
+    }
+
+    for (const [what, value] of [
+      ["0", 0],
+      ["an array", [iso(Date.now() - 30 * HOUR)]],
+      ["an object", {}],
+      ["an empty string", ""],
+      ["'yesterday'", "yesterday"],
+      ["an epoch-ms number", Date.now() - 30 * HOUR],
+      ["a non-ISO date string", new Date(Date.now() - 30 * HOUR).toUTCString()],
+      ["a date without a time", iso(Date.now() - 30 * HOUR).slice(0, 10)],
+      ["a future date", iso(Date.now() + 2 * HOUR)],
+    ] as const) {
+      it(`${what}: no evidence, no DELETE`, async () => {
+        const { boat, t3 } = await parkedWith(value);
+        assert.deepEqual(boat.deleted, []);
+        assert.deepEqual(t3.unlinks, []);
+        assert.equal(records().length, 1);
+      });
+    }
+
+    it("a valid recent ISO date-time: no DELETE before the grace", async () => {
+      const { boat } = await parkedWith(iso(Date.now() - MIN));
+      assert.deepEqual(boat.deleted, []);
+    });
+
+    it("control: a valid old ISO date-time deletes", async () => {
+      const { boat, s } = await parkedWith(iso(Date.now() - 30 * HOUR));
+      assert.deepEqual(boat.deleted, [s.sandboxId]);
+    });
+
+    it("control: a valid old ISO date-time with an offset deletes", async () => {
+      const offset = new Date(Date.now() - 31 * HOUR).toISOString().replace(/\.\d+Z$/, "+00:00");
+      const { boat, s } = await parkedWith(offset);
+      assert.deepEqual(boat.deleted, [s.sandboxId]);
+    });
+  });
+
+  describe("2: an unforced explicit destroy re-reads boat right before the DELETE", () => {
+    it("a protected label added during the unlink: no DELETE, a clear error", async () => {
+      const boat = new FakeBoat();
+      const t3 = new FakeT3();
+      const m = manager(boat, {}, t3);
+      const s = await ready(m);
+      const order: string[] = [];
+      const get = boat.getSandbox.bind(boat);
+      boat.getSandbox = async (id) => {
+        order.push("get");
+        return get(id);
+      };
+      t3.unlink = async () => {
+        order.push("unlink");
+        boat.info[s.sandboxId] = { labels: { [PROTECTED_LABEL]: "1" } };
+      };
+      await assert.rejects(m.destroy(s.sandboxId), /is protected.*pass force.*NOT deleted/s);
+      assert.deepEqual(order, ["get", "unlink", "get"]);
+      assert.deepEqual(boat.deleted, []);
+      assert.equal(records()[0]!.phase, "destroying");
+    });
+
+    it("a malformed answer during the unlink: no DELETE", async () => {
+      const boat = new FakeBoat();
+      const t3 = new FakeT3();
+      const m = manager(boat, {}, t3);
+      const s = await ready(m);
+      t3.unlink = async () => {
+        boat.info[s.sandboxId] = { labels: [] as any };
+      };
+      await assert.rejects(m.destroy(s.sandboxId), /could not verify/);
+      assert.deepEqual(boat.deleted, []);
+    });
+
+    it("forced: protection is not read, the DELETE goes ahead", async () => {
+      const boat = new FakeBoat();
+      const t3 = new FakeT3();
+      const m = manager(boat, {}, t3);
+      const s = await ready(m);
+      let reads = 0;
+      const get = boat.getSandbox.bind(boat);
+      boat.getSandbox = async (id) => {
+        reads++;
+        return get(id);
+      };
+      t3.unlink = async () => {
+        boat.info[s.sandboxId] = { labels: { [PROTECTED_LABEL]: "1" } };
+      };
+      await m.destroy(s.sandboxId, { force: true });
+      assert.equal(reads, 0);
+      assert.deepEqual(boat.deleted, [s.sandboxId]);
+      assert.deepEqual(records(), []);
+    });
+  });
+});
