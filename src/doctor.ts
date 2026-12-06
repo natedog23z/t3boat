@@ -3,8 +3,15 @@
 
 import { type AiProxySettings, BoatError } from "./boat.ts";
 import { allowedOwners, maxSize } from "./guards.ts";
+import { type StartLimits, startLimitsFromEnv } from "./pacing.ts";
 import { errorMessage } from "./redact.ts";
-import { DEFAULT_TTL_CEILING_MINUTES } from "./sandboxes.ts";
+import {
+  DEFAULT_GC_INTERVAL_MINUTES,
+  DEFAULT_PARKED_GC_HOURS,
+  DEFAULT_TTL_CEILING_MINUTES,
+  DEFAULT_TTL_MINUTES,
+  DEFAULT_UNKNOWN_CEILING_MINUTES,
+} from "./sandboxes.ts";
 import type { LocalT3Api } from "./sandboxes.ts";
 
 export type CheckStatus = "ok" | "fail" | "unknown" | "info";
@@ -18,13 +25,23 @@ export interface DoctorCheck {
 }
 
 export interface DoctorReport {
-  /** True only when no check failed or is unknown. */
+  /** True when no check failed (and, in strict mode, none is unknown). */
   ok: boolean;
+  /** Strict mode: an unknown check (e.g. an unreadable AI proxy switch) is a failure, not a warning. */
+  strict: boolean;
+  /** Names of unknown checks that count as warnings (non-strict mode only). */
+  warnings: string[];
   checks: DoctorCheck[];
+  /** Effective settings, reported as values (not checks). */
   settings: {
     allowedOwners: string[];
     maxSize: string;
     ttlCeilingMinutes: number;
+    ttlDefaultMinutes: number;
+    unknownCeilingMinutes: number;
+    parkedGcHours: number;
+    gcIntervalMinutes: number;
+    startLimits: StartLimits;
   };
 }
 
@@ -39,7 +56,15 @@ export interface DoctorDeps {
   boat: DoctorBoat | undefined;
   t3: Pick<LocalT3Api, "cli" | "home" | "version" | "linkedEnvironmentsEnabled" | "list">;
   env: NodeJS.ProcessEnv;
+  /** Treat unknown checks as failures. Default: T3BOAT_DOCTOR_STRICT=1. */
+  strict?: boolean;
 }
+
+/** A positive finite number from an env string, else `fallback` (the manager's own parsing). */
+const envNumber = (v: string | undefined, fallback: number) => {
+  const n = v === undefined || v.trim() === "" ? NaN : Number(v);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
 
 const PROXY_FIX =
   "Turn on boat's AI credentials proxy: dashboard > Agents & Proxying > Proxying tab, or `boat ai proxy on` " +
@@ -87,9 +112,9 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
           status: "unknown",
           detail:
             status === 403
-              ? "cannot read the AI credentials proxy switch: GET /ai-proxy needs a key with account.admin (403)"
-              : `cannot read the AI credentials proxy switch: ${errorMessage(e)}`,
-          fix: `Check it yourself with \`boat ai proxy\` (or the dashboard's Agents & Proxying page). ${PROXY_FIX}`,
+              ? "AI credentials proxy state could not be verified: BOAT_API_KEY is a scoped key without account.admin, so boat refused GET /ai-proxy (403)"
+              : `AI credentials proxy state could not be verified: ${errorMessage(e)}`,
+          fix: `Check it with \`boat ai proxy\` (or the dashboard's Agents & Proxying page), or run doctor with an admin key (account.admin). ${PROXY_FIX}`,
         });
       }
     } else {
@@ -147,22 +172,39 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   } catch (e) {
     add({ name: "maxSize", status: "fail", detail: errorMessage(e), fix: "Set T3BOAT_MAX_SIZE to small, medium or large." });
   }
-  const ceilingRaw = Number(env.T3BOAT_TTL_HARD_CEILING_MINUTES);
   const settings = {
     allowedOwners: allowedOwners(env),
     maxSize: size,
-    ttlCeilingMinutes: Number.isFinite(ceilingRaw) && ceilingRaw > 0 ? ceilingRaw : DEFAULT_TTL_CEILING_MINUTES,
+    ttlCeilingMinutes: envNumber(env.T3BOAT_TTL_HARD_CEILING_MINUTES, DEFAULT_TTL_CEILING_MINUTES),
+    ttlDefaultMinutes: envNumber(env.T3BOAT_TTL_MINUTES, DEFAULT_TTL_MINUTES),
+    unknownCeilingMinutes: envNumber(env.T3BOAT_TTL_UNKNOWN_CEILING_MINUTES, DEFAULT_UNKNOWN_CEILING_MINUTES),
+    parkedGcHours: envNumber(env.T3BOAT_PARKED_GC_HOURS, DEFAULT_PARKED_GC_HOURS),
+    gcIntervalMinutes: envNumber(env.T3BOAT_GC_INTERVAL_MINUTES, DEFAULT_GC_INTERVAL_MINUTES),
+    startLimits: startLimitsFromEnv(env),
   };
 
-  return { ok: checks.every((c) => c.status === "ok" || c.status === "info"), checks, settings };
+  const strict = deps.strict ?? env.T3BOAT_DOCTOR_STRICT === "1";
+  const unknown = checks.filter((c) => c.status === "unknown").map((c) => c.name);
+  const failed = checks.some((c) => c.status === "fail");
+  return { ok: !failed && (!strict || unknown.length === 0), strict, warnings: strict ? [] : unknown, checks, settings };
 }
 
 /** Short human summary: one line per check, fixes for the failing ones. */
 export function formatDoctor(r: DoctorReport): string {
-  const lines = r.checks.map((c) => `${c.status.toUpperCase().padEnd(7)} ${c.name}: ${c.detail}${c.fix && c.status !== "ok" && c.status !== "info" ? `\n        fix: ${c.fix}` : ""}`);
+  const label = (c: DoctorCheck) => (c.status === "unknown" ? (r.strict ? "UNKNOWN (strict: failure)" : "UNKNOWN (warning)") : c.status.toUpperCase());
+  const lines = r.checks.map((c) => `${label(c).padEnd(7)} ${c.name}: ${c.detail}${c.fix && c.status !== "ok" && c.status !== "info" ? `\n        fix: ${c.fix}` : ""}`);
+  const st = r.settings;
   lines.push(
-    `settings: allowed owners ${r.settings.allowedOwners.join(", ")}; max size ${r.settings.maxSize}; TTL ceiling ${r.settings.ttlCeilingMinutes} min`,
+    `settings: allowed owners ${st.allowedOwners.join(", ")}; max size ${st.maxSize}; TTL default ${st.ttlDefaultMinutes} min; ` +
+      `TTL ceiling ${st.ttlCeilingMinutes} min; UNKNOWN ceiling ${st.unknownCeilingMinutes} min; parked GC grace ${st.parkedGcHours} h ` +
+      `(GC every ${st.gcIntervalMinutes} min); start pacing ${st.startLimits.perMinute}/min, ${st.startLimits.perHour}/h, ${st.startLimits.perDay}/day`,
   );
-  lines.push(r.ok ? "doctor: ok" : "doctor: problems found (see fix lines)");
+  lines.push(
+    !r.ok
+      ? "doctor: problems found (see fix lines)"
+      : r.warnings.length
+        ? `doctor: ok with warnings (${r.warnings.join(", ")} could not be verified; T3BOAT_DOCTOR_STRICT=1 or --strict makes this a failure)`
+        : "doctor: ok",
+  );
   return lines.join("\n");
 }

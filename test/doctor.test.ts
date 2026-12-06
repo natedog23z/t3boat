@@ -31,7 +31,10 @@ describe("runDoctor", () => {
     assert.equal(status(r, "aiProxy"), "ok");
     assert.equal(status(r, "forwardEnvUnset"), "ok");
     assert.equal(status(r, "linkedEnvironments"), "ok");
-    assert.deepEqual(r.settings, { allowedOwners: ["acme", "other"], maxSize: "medium", ttlCeilingMinutes: 480 });
+    assert.deepEqual(r.settings.allowedOwners, ["acme", "other"]);
+    assert.equal(r.settings.maxSize, "medium");
+    assert.equal(r.settings.ttlCeilingMinutes, 480);
+    assert.equal(r.settings.ttlDefaultMinutes, 30);
   });
 
   it("fails with a fix hint when the proxy is off", async () => {
@@ -43,15 +46,58 @@ describe("runDoctor", () => {
     assert.match(c.fix!, /boat ai proxy on/);
   });
 
-  it("reports the proxy as unknown (never ok) when it cannot be read", async () => {
-    const r = await runDoctor({
-      boat: boat({ proxy: async () => Promise.reject(new BoatError(403, "api_key_action_forbidden", "nope", false)) }),
-      t3: new FakeT3(),
-      env: {},
-    });
-    assert.equal(r.ok, false);
+  const forbidden = () => boat({ proxy: async () => Promise.reject(new BoatError(403, "api_key_action_forbidden", "nope", false)) });
+
+  it("403 on the proxy switch: UNKNOWN as a warning (never ok), not a failure", async () => {
+    const r = await runDoctor({ boat: forbidden(), t3: new FakeT3(), env: {} });
+    assert.equal(r.ok, true);
+    assert.equal(r.strict, false);
+    assert.deepEqual(r.warnings, ["aiProxy"]);
     assert.equal(status(r, "aiProxy"), "unknown");
-    assert.match(r.checks.find((x) => x.name === "aiProxy")!.detail, /account\.admin/);
+    const c = r.checks.find((x) => x.name === "aiProxy")!;
+    assert.match(c.detail, /could not be verified.*scoped key without account\.admin/);
+    assert.match(c.fix!, /boat ai proxy/);
+    assert.match(c.fix!, /admin key/);
+    assert.match(formatDoctor(r), /UNKNOWN \(warning\) aiProxy/);
+    assert.match(formatDoctor(r), /doctor: ok with warnings/);
+  });
+
+  for (const [how, deps] of [
+    ["strict option", { strict: true, env: {} }],
+    ["T3BOAT_DOCTOR_STRICT=1", { env: { T3BOAT_DOCTOR_STRICT: "1" } }],
+  ] as const) {
+    it(`403 on the proxy switch fails with ${how}`, async () => {
+      const r = await runDoctor({ boat: forbidden(), t3: new FakeT3(), ...deps });
+      assert.equal(r.ok, false);
+      assert.equal(r.strict, true);
+      assert.deepEqual(r.warnings, []);
+      assert.match(formatDoctor(r), /UNKNOWN \(strict: failure\) aiProxy/);
+    });
+  }
+
+  for (const strict of [false, true]) {
+    it(`proxy off fails ${strict ? "in strict mode" : "without strict"}`, async () => {
+      const r = await runDoctor({ boat: boat({ proxy: async () => ({ enabled: false }) }), t3: new FakeT3(), env: {}, strict });
+      assert.equal(r.ok, false);
+      assert.equal(status(r, "aiProxy"), "fail");
+    });
+  }
+
+  it("reports the park-gc settings as values", async () => {
+    const r = await runDoctor({
+      boat: boat(),
+      t3: new FakeT3(),
+      env: { T3BOAT_TTL_MINUTES: "45", T3BOAT_TTL_UNKNOWN_CEILING_MINUTES: "60", T3BOAT_PARKED_GC_HOURS: "12", T3BOAT_STARTS_PER_MINUTE: "3" },
+    });
+    assert.equal(r.ok, true);
+    assert.equal(r.settings.ttlDefaultMinutes, 45);
+    assert.equal(r.settings.unknownCeilingMinutes, 60);
+    assert.equal(r.settings.parkedGcHours, 12);
+    assert.equal(r.settings.gcIntervalMinutes, 15);
+    assert.deepEqual(r.settings.startLimits, { perMinute: 3, perHour: 60, perDay: 200 });
+    assert.match(formatDoctor(r), /TTL default 45 min.*UNKNOWN ceiling 60 min; parked GC grace 12 h.*start pacing 3\/min, 60\/h, 200\/day/);
+    // values, not checks
+    assert.ok(!r.checks.some((c) => /ttl|gc|pacing/i.test(c.name)));
   });
 
   it("fails on a rejected key (401) without echoing it, and does not claim the proxy state", async () => {
@@ -122,9 +168,9 @@ describe("compiled `t3boat doctor`", { skip: !existsSync(cli) && "dist/cli.js mi
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function run(extraEnv: Record<string, string> = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  function run(extraEnv: Record<string, string> = {}, args: string[] = []): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve) => {
-      const child = spawn(process.execPath, [cli, "doctor"], {
+      const child = spawn(process.execPath, [cli, "doctor", ...args], {
         env: {
           PATH: process.env.PATH,
           HOME: dir,
@@ -164,19 +210,46 @@ describe("compiled `t3boat doctor`", { skip: !existsSync(cli) && "dist/cli.js mi
     noKey(r);
   });
 
-  it("exits 1 and reports unknown when /ai-proxy is forbidden for the key", async () => {
+  const forbid = () => {
     proxy = { code: 403, body: { ok: false, error: { code: "api_key_action_forbidden", message: "needs account.admin" } } };
+  };
+
+  it("exits 0 with a warning when /ai-proxy is forbidden for the (scoped) key", async () => {
+    forbid();
     const r = await run();
-    assert.equal(r.code, 1);
-    assert.match(r.stderr, /UNKNOWN +aiProxy/);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stderr, /UNKNOWN \(warning\) aiProxy: AI credentials proxy state could not be verified/);
+    assert.match(r.stderr, /doctor: ok with warnings/);
+    assert.deepEqual(JSON.parse(r.stdout).warnings, ["aiProxy"]);
     noKey(r);
   });
 
-  it("exits 1 and reports unknown when /ai-proxy has no `enabled` field", async () => {
-    proxy.body = { ok: true };
-    const r = await run();
+  it("exits 1 on a forbidden /ai-proxy with --strict", async () => {
+    forbid();
+    const r = await run({}, ["--strict"]);
     assert.equal(r.code, 1);
-    assert.match(r.stderr, /UNKNOWN +aiProxy/);
+    assert.match(r.stderr, /UNKNOWN \(strict: failure\) aiProxy/);
+    noKey(r);
+  });
+
+  it("exits 1 on a forbidden /ai-proxy with T3BOAT_DOCTOR_STRICT=1", async () => {
+    forbid();
+    const r = await run({ T3BOAT_DOCTOR_STRICT: "1" });
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /UNKNOWN \(strict: failure\) aiProxy/);
+  });
+
+  it("proxy off exits 1 with --strict too", async () => {
+    proxy.body = { ...(proxy.body as object), enabled: false };
+    const r = await run({}, ["--strict"]);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /FAIL +aiProxy/);
+  });
+
+  it("an /ai-proxy answer without `enabled` is unknown: a warning, a failure with --strict", async () => {
+    proxy.body = { ok: true };
+    assert.equal((await run()).code, 0);
+    assert.equal((await run({}, ["--strict"])).code, 1);
   });
 
   it("exits 1 on a rejected key (401) without printing it", async () => {

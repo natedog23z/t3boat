@@ -36,6 +36,7 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
   let http: Server;
   let dir: string;
   let client: Client;
+  let proxyMode: "off" | "forbidden" = "off";
 
   before(async () => {
     dir = mkdtempSync(join(tmpdir(), "t3boat-mcp-"));
@@ -53,7 +54,10 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
           // Only the test's own command returns secrets; reaper scans get an unreadable listing.
           res.end(JSON.stringify(cmd === "print-secrets" ? { ok: true, exitCode: 0, stdout: SECRET_OUTPUT, stderr: `token ${OAT}` } : { ok: true, exitCode: 1, stdout: "", stderr: "" }));
         } else if (req.url === "/ai-proxy") {
-          res.end(JSON.stringify({ ok: true, enabled: false, org: false, accountId: "usr_1" }));
+          if (proxyMode === "forbidden") {
+            res.statusCode = 403;
+            res.end(JSON.stringify({ ok: false, error: { code: "api_key_action_forbidden", message: "needs account.admin" } }));
+          } else res.end(JSON.stringify({ ok: true, enabled: false, org: false, accountId: "usr_1" }));
         } else if (req.url?.startsWith("/sandboxes/sbx_1")) {
           res.end(JSON.stringify({ ok: true, sandbox: { id: "sbx_1", state: "ready" } }));
         } else {
@@ -118,12 +122,32 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
     for (const s of allSecrets) assert.ok(!out.includes(s));
   });
 
-  it("boat_doctor fails clearly when the proxy is off, without printing the key", async () => {
+  for (const strict of [false, true]) {
+    it(`boat_doctor fails clearly when the proxy is off${strict ? " (strict)" : ""}, without printing the key`, async () => {
+      proxyMode = "off";
+      const r = await client.callTool({ name: "boat_doctor", arguments: strict ? { strict } : {} });
+      const out = textOf(r);
+      assert.equal(r.isError, true);
+      assert.match(out, /FAIL +aiProxy/);
+      assert.match(out, /boat ai proxy on/);
+      assert.ok(!out.includes(KEY));
+    });
+  }
+
+  it("boat_doctor: a 403 on the proxy switch is a warning, not an error result", async () => {
+    proxyMode = "forbidden";
     const r = await client.callTool({ name: "boat_doctor", arguments: {} });
     const out = textOf(r);
-    assert.equal(r.isError, true);
-    assert.match(out, /FAIL +aiProxy/);
-    assert.match(out, /boat ai proxy on/);
+    assert.equal(r.isError, undefined, out);
+    assert.match(out, /UNKNOWN \(warning\) aiProxy: AI credentials proxy state could not be verified/);
+    assert.match(out, /doctor: ok with warnings/);
     assert.ok(!out.includes(KEY));
+  });
+
+  it("boat_doctor strict: true turns the 403 into an error result", async () => {
+    proxyMode = "forbidden";
+    const r = await client.callTool({ name: "boat_doctor", arguments: { strict: true } });
+    assert.equal(r.isError, true);
+    assert.match(textOf(r), /UNKNOWN \(strict: failure\) aiProxy/);
   });
 });

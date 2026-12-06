@@ -117,3 +117,22 @@ describe("credential-like env keys", () => {
     assert.ok(!sent.includes(OAUTH));
   });
 });
+
+describe("park-gc outputs are redacted", () => {
+  it("UNKNOWN warnings and GC logs never carry boat keys, AI keys or pairing credentials", async () => {
+    const { manager } = setup();
+    const s = await manager.create({ name: "t" });
+    manager.update(s, { sawThread: true, lastBusyAt: new Date(Date.now() - 600 * 60_000).toISOString() });
+    const BOAT_KEY = `boat_${"Rt5Yu6".repeat(6)}`;
+    const leak = `boom ${OAUTH} ${BOAT_KEY} {"credential":"PAIR-123456"} GH_TOKEN=${GH}`;
+    const fb = manager.boat as FakeBoat;
+    fb.listResult[s.sandboxId] = { exitCode: 1, stdout: "", stderr: leak };
+    fb.info[s.sandboxId] = { archiveAfter: new Date(Date.now() + 5 * 60_000).toISOString() };
+    const logs: string[] = [];
+    await manager.reap((m) => logs.push(m));
+    await manager.gc((m) => logs.push(m), { force: true });
+    assert.ok(logs.length > 0);
+    const all = logs.join("\n");
+    for (const secret of [OAUTH, BOAT_KEY, "PAIR-123456", GH]) assert.ok(!all.includes(secret), all);
+  });
+});

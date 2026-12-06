@@ -248,14 +248,21 @@ server.registerTool(
     title: "Check the t3boat setup",
     description:
       "Checks, without printing secrets: the boat key is set and accepted, boat's AI credentials proxy is on (so sandboxes never hold real AI keys), " +
-      "T3BOAT_FORWARD_ENV is not set, local T3 Code linking works, and the effective owner allowlist, size cap and TTL ceiling. " +
-      "Fails when the proxy is off or cannot be read.",
-    inputSchema: {},
+      "T3BOAT_FORWARD_ENV is not set, local T3 Code linking works, and the effective settings (owner allowlist, size cap, TTL default and ceiling, UNKNOWN ceiling, parked GC grace, start pacing). " +
+      "Fails when the proxy is off. A proxy state the key cannot read (403, scoped key) is a warning, or a failure with strict: true.",
+    inputSchema: {
+      strict: z.boolean().optional().describe("Treat an unverifiable AI proxy state as a failure. Default: T3BOAT_DOCTOR_STRICT=1."),
+    },
     annotations: { readOnlyHint: true },
   },
-  async () => {
+  async ({ strict }) => {
     try {
-      const report = await runDoctor({ boat: boatClient, t3: manager.t3, env: process.env });
+      const report = await runDoctor({
+        boat: boatClient,
+        t3: manager.t3,
+        env: process.env,
+        strict: strict === true || process.env.T3BOAT_DOCTOR_STRICT === "1",
+      });
       return { ...text(`${formatDoctor(report)}\n\n${JSON.stringify(report, null, 2)}`), ...(report.ok ? {} : { isError: true }) };
     } catch (e) {
       return fail(e);

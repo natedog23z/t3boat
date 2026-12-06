@@ -1,7 +1,7 @@
 {
   "name": "t3code-boat",
   "version": "0.1.0",
-  "description": "MCP server that boots boat.dev sandboxes as linked T3 Code environments for subagents, and deletes them when they go idle.",
+  "description": "MCP server that boots boat.dev sandboxes as linked T3 Code environments for subagents, parks them (boat stops them at their TTL) when they go idle, and deletes long-parked ones in a single-owner GC.",
   "license": "Apache-2.0",
   "keywords": [
     "mcp",

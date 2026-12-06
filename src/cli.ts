@@ -1,7 +1,7 @@
 // t3boat CLI: the same operations as the MCP tools, for testing and cron.
 //   t3boat create [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>] [--idle <min>] [--ttl <min>]
 //                 [--max-ttl <min>] [--access <mode>]   (--idle is deprecated: accepted, no effect)
-//   t3boat list | destroy <id> [--force] | exec <id> <command> | reap | gc | doctor
+//   t3boat list | destroy <id> [--force] | exec <id> <command> | reap | gc | doctor [--strict]
 // `reap` runs one TTL/park tick and then the GC (which skips itself when it ran within its interval);
 // `gc` runs the GC now, ignoring the interval (still one at a time under its lock).
 import { parseArgs } from "node:util";
@@ -31,6 +31,7 @@ const { positionals, values } = parseArgs({
     "max-ttl": { type: "string" },
     access: { type: "string" },
     "keep-alive": { type: "boolean" },
+    strict: { type: "boolean" },
     force: { type: "boolean" },
   },
 });
@@ -47,6 +48,7 @@ if (cmd === "doctor") {
       boat: apiKey ? new BoatClient(apiKey, process.env.BOAT_API_BASE) : undefined,
       t3: new LocalT3(),
       env: process.env,
+      strict: values.strict === true || process.env.T3BOAT_DOCTOR_STRICT === "1",
     });
     print(report);
     process.stderr.write(`${redact(formatDoctor(report))}\n`);
@@ -108,7 +110,7 @@ try {
       break;
     }
     default:
-      log("usage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor");
+      log("usage: t3boat create|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]");
       process.exit(2);
   }
 } catch (e) {

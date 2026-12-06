@@ -61,8 +61,8 @@ Requires Node ≥ 22.16 and T3 Code 0.1.7 or later.
 4. **Check the setup**: `BOAT_API_KEY=boat_… npx t3code-boat doctor` (or the `boat_doctor` tool) checks, without
    printing secrets: the boat key is set and accepted, boat's AI credentials proxy is on, `T3BOAT_FORWARD_ENV` is not
    set, your `t3` CLI and version, whether linked environments are on, and the effective owner allowlist, size cap and
-   TTL ceiling. It exits non-zero (the tool returns an error) when anything fails or the proxy state is unknown, with a
-   `fix:` hint per problem. See *Doctor* below.
+   TTL ceiling. It exits non-zero (the tool returns an error) when anything fails, with a `fix:` hint per problem.
+   A proxy state the key cannot read is a warning unless you pass `--strict`. See *Doctor* below.
 5. **Ask an orchestrator thread** to run something on a sandbox, e.g. *"Boot a boat sandbox and delegate the test
    fixes to it."* The server's instructions tell the agent the flow.
 
@@ -92,12 +92,13 @@ Without it the VM holds your real keys and sign-ins. `t3boat doctor` checks the 
 | Check | Fails when |
 | - | - |
 | `boatKeySet` / `boatKeyAccepted` | `BOAT_API_KEY` is missing, or boat rejects it (`GET /sandboxes?limit=1` answers 401) |
-| `aiProxy` | `GET /ai-proxy` reports `enabled: false` (**fail**), or cannot be read (**unknown**, also a failure): that endpoint needs a key with `account.admin`, so a `--preset ci` key gets 403. Then check with `boat ai proxy` yourself |
+| `aiProxy` | `GET /ai-proxy` reports `enabled: false` (**fail**, always). If it cannot be read (**unknown**: that endpoint needs a key with `account.admin`, so a scoped `--preset ci` key gets 403) it is a **warning**: exit 0, a non-error `boat_doctor` result, and the hint to check with `boat ai proxy` or use an admin key. **Strict mode** (`t3boat doctor --strict`, `T3BOAT_DOCTOR_STRICT=1`, or `boat_doctor` with `strict: true`) makes unknown a failure |
 | `forwardEnvUnset` | `T3BOAT_FORWARD_ENV` is set |
 | `t3Cli` / `linkedEnvironments` | the local `t3` CLI is missing or linked environments are off (informational with `T3BOAT_SKIP_LINK=1`) |
 
-It also prints the number of linked environments and the effective settings: allowed owners, max size and TTL
-ceiling. The proxy check reads the switch of the account in scope (your active wallet, the same one sandbox creates
+It also prints the number of linked environments and the effective settings, as values rather than checks: allowed
+owners, max size, TTL default and ceiling, UNKNOWN ceiling, parked GC grace and GC interval, and the start-pacing
+limits. The proxy check reads the switch of the account in scope (your active wallet, the same one sandbox creates
 bill to). boat also proxies a sandbox when the *other* relevant switch is on (the owner of its credential profile or
 the paying organization), so an "off" here can be a false alarm for an organization setup; turning on the switch
 `doctor` reads is always enough.
@@ -339,6 +340,7 @@ manage each other's sandboxes without overwriting each other's records:
 | `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (never renewed: it parks, then the GC deletes it) |
 | `T3BOAT_ALLOWED_OWNERS` | `natedog23z`; comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
 | `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request |
+| `T3BOAT_DOCTOR_STRICT` | `1` = `doctor` / `boat_doctor` treat an unverifiable AI proxy state as a failure |
 
 ## Safety guards
 
@@ -396,7 +398,8 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
 
 ```
 npx t3code-boat create [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small] [--ttl 30] [--max-ttl 480] [--access full-access]
-npx t3code-boat list | destroy <id> [--force] | exec <id> <cmd> | reap | gc | doctor
+npx t3code-boat doctor [--strict]
+npx t3code-boat list | destroy <id> [--force] | exec <id> <cmd> | reap | gc
 ```
 
 The TTL tick and the GC run inside the MCP server. Sandboxes made with the CLI while no server runs are parked by
