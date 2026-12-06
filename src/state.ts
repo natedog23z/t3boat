@@ -211,6 +211,16 @@ export class StateStore<T extends RecordLike> {
     });
   }
 
+  /** Runs `fn` while holding the lock <dir>/<name>.lock (not a record's). Throws if it cannot be taken in time. */
+  withNamedLock<R>(name: string, fn: () => R): R {
+    const release = this.lock(join(this.dir, `${name}.lock`));
+    try {
+      return fn();
+    } finally {
+      release();
+    }
+  }
+
   /** Runs `fn` while holding the lock for `id`. Throws if the lock cannot be taken in time. */
   withLock<R>(id: string, fn: () => R): R {
     const release = this.lock(`${this.fileFor(id)}.lock`);
@@ -222,10 +232,29 @@ export class StateStore<T extends RecordLike> {
   }
 
   private lock(path: string): () => void {
-    mkdirSync(dirname(path), { recursive: true });
-    const token = randomUUID();
     const deadline = Date.now() + this.lockTimeoutMs;
     for (;;) {
+      const release = this.acquire(path);
+      if (release) return release;
+      if (Date.now() > deadline) throw new Error(`state lock ${path} is busy`);
+      sleepSync(5);
+    }
+  }
+
+  /**
+   * Takes the lock <dir>/<name>.lock without waiting (a lock whose holder is gone is taken over). Returns its
+   * release, or undefined while another live process holds it. For long, async owners such as the GC pass:
+   * one holder at a time across every process sharing the state dir.
+   */
+  tryLock(name: string): (() => void) | undefined {
+    return this.acquire(join(this.dir, `${name}.lock`));
+  }
+
+  /** One attempt at `path`: create it exclusively (after taking over a dead holder's lock). */
+  private acquire(path: string): (() => void) | undefined {
+    mkdirSync(dirname(path), { recursive: true });
+    const token = randomUUID();
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const fd = openSync(path, "wx");
         try {
@@ -240,10 +269,9 @@ export class StateStore<T extends RecordLike> {
       } catch (e: any) {
         if (e?.code !== "EEXIST") throw e;
       }
-      this.tryTakeOver(path);
-      if (Date.now() > deadline) throw new Error(`state lock ${path} is busy`);
-      sleepSync(5);
+      if (attempt === 0) this.tryTakeOver(path);
     }
+    return undefined;
   }
 
   /** Removes `path` if its holder is gone. Safe when several processes try this at once. */
