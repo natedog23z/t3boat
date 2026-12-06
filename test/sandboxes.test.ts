@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { CommitGuardError } from "../src/guards.ts";
@@ -64,7 +64,7 @@ describe("commit guard", () => {
 
   it("fails and destroys when the clone/checkout fails", async () => {
     const { boat, manager } = setup({ cloneExitCode: 1 });
-    await assert.rejects(create(manager, { repo: REPO, expectedSha: SHA }), /clone failed/);
+    await assert.rejects(create(manager, { repo: REPO, expectedSha: SHA }), /clone\/checkout failed/);
     assert.deepEqual(boat.deleted, ["sbx_1"]);
   });
 
@@ -98,6 +98,35 @@ describe("T3BOAT_KEEP_FAILED", () => {
     await assert.rejects(create(manager, { repo: REPO }), /commit guard: origin-mismatch/);
     assert.deepEqual(boat.deleted, ["sbx_1"]);
   });
+  it("still destroys a pinned checkout whose setup exits non-zero before reporting HEAD", async () => {
+    const { boat, manager } = setup(
+      { cloneExitCode: 128, cloneStdout: "fatal: couldn't find remote ref abcdef\n" },
+      keep,
+    );
+    await assert.rejects(create(manager, { repo: REPO, ref: "main", expectedSha: SHA }), CommitGuardError);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+    assert.equal(manager.list().length, 0);
+  });
+  it("still destroys when the unpinned clone/checkout step fails", async () => {
+    const { boat, manager } = setup({ cloneExitCode: 1, cloneStdout: "t3boat: ref not found\n" }, keep);
+    await assert.rejects(create(manager, { repo: REPO, ref: "nope" }), /commit guard: clone\/checkout failed/);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+  it("still destroys when the clone/checkout exec itself throws", async () => {
+    const boat = new FakeBoat();
+    const exec = boat.exec.bind(boat);
+    boat.exec = async (id, command, t) => {
+      if (command.includes("git clone")) throw new Error("boat 503: unavailable");
+      return exec(id, command, t);
+    };
+    const manager = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", ...keep },
+    });
+    await assert.rejects(create(manager, { repo: REPO, expectedSha: SHA }), /commit guard: clone\/checkout step failed/);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
   it("keeps the sandbox for other failures", async () => {
     const { boat, manager } = setup({ installExitCode: 1 }, keep);
     await assert.rejects(create(manager, { repo: REPO }), /install failed/);
@@ -125,6 +154,55 @@ describe("repo URL is never echoed", () => {
       create(manager, { repo: URL_ }),
       (e: Error) => e.message.includes("natedog23z/t3boat") && !e.message.includes(URL_),
     );
+  });
+});
+
+describe("pre-upgrade state", () => {
+  it("strips credentials from loaded records and rewrites the state file", () => {
+    const raw = "https://user:tok@github.com/natedog23z/x.git";
+    mkdirSync(state.dir, { recursive: true });
+    const file = join(state.dir, "state.json");
+    writeFileSync(
+      file,
+      JSON.stringify([
+        {
+          sandboxId: "sbx_old",
+          name: "old",
+          phase: "failed",
+          createdAt: new Date().toISOString(),
+          repo: raw,
+          error: `clone failed:\nfatal: repository '${raw}' not found`,
+          access: "full-access",
+          idleMinutes: 10,
+          ttlMinutes: 120,
+          keepAlive: false,
+          sawThread: false,
+        },
+        {
+          sandboxId: "sbx_other",
+          name: "other",
+          phase: "ready",
+          createdAt: new Date().toISOString(),
+          repo: "https://tok@gitlab.example/acme/y.git",
+          access: "full-access",
+          idleMinutes: 10,
+          ttlMinutes: 120,
+          keepAlive: false,
+          sawThread: false,
+        },
+      ]),
+    );
+    const { manager } = setup();
+    const [a, b] = manager.list();
+    assert.equal(a!.repo, "natedog23z/x");
+    assert.equal(b!.repo, "https://gitlab.example/acme/y.git");
+    const listed = JSON.stringify(manager.list());
+    const rewritten = readFileSync(file, "utf8");
+    for (const out of [listed, rewritten]) {
+      assert.ok(!out.includes("tok"), out);
+      assert.ok(!out.includes("user:"), out);
+    }
+    assert.match(rewritten, /natedog23z\/x/);
   });
 });
 

@@ -22,7 +22,16 @@ import {
   startServerCommand,
   threadListCommand,
 } from "./bootstrap.ts";
-import { CommitGuardError, DEFAULT_SIZE, type Size, redactRepo, repoLabel, validateCreateInput } from "./guards.ts";
+import {
+  CommitGuardError,
+  DEFAULT_SIZE,
+  type Size,
+  displayRepo,
+  redactRepo,
+  repoLabel,
+  stripUrlCredentials,
+  validateCreateInput,
+} from "./guards.ts";
 import { type LinkAccess, LocalT3 } from "./t3local.ts";
 
 export type Phase = "creating" | "installing" | "starting" | "linking" | "ready" | "destroying" | "failed";
@@ -95,6 +104,14 @@ const LABEL = "t3boat";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const minutesSince = (iso: string) => (Date.now() - Date.parse(iso)) / 60_000;
 
+/** A copy of `s` with no URL credentials in `repo` or `error`; `s` itself when already clean. */
+function sanitizeRecord(s: ManagedSandbox): ManagedSandbox {
+  const repo = s.repo === undefined ? undefined : displayRepo(s.repo);
+  const error = s.error === undefined ? undefined : stripUrlCredentials(s.error);
+  if (repo === s.repo && error === s.error) return s;
+  return { ...s, ...(repo !== undefined ? { repo } : {}), ...(error !== undefined ? { error } : {}) };
+}
+
 /** Repo URL → directory name, e.g. git@github.com:a/b.git → b */
 const repoDirName = (repo: string) =>
   repo.replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop() || "workspace";
@@ -119,7 +136,14 @@ export class SandboxManager {
     this.skipLink = opts.skipLink ?? this.env.T3BOAT_SKIP_LINK === "1";
     try {
       const saved: ManagedSandbox[] = JSON.parse(readFileSync(this.stateFile, "utf8"));
-      for (const s of saved) this.sandboxes.set(s.sandboxId, s);
+      let dirty = false;
+      for (const s of saved) {
+        // Records written before the credential guard may hold raw (credential-bearing) URLs.
+        const clean = sanitizeRecord(s);
+        dirty ||= clean !== s;
+        this.sandboxes.set(clean.sandboxId, clean);
+      }
+      if (dirty) this.save();
     } catch {
       // first run
     }
@@ -254,11 +278,17 @@ export class SandboxManager {
     if (opts.repo) {
       const dir = `/home/user/${repoDirName(opts.repo)}`;
       progress(`cloning ${repoLabel(opts.repo)}`);
-      const r = await this.boat.exec(id, projectSetupCommand(opts.repo, opts.ref, dir, opts.expectedSha), 600);
+      // The whole clone/checkout/HEAD step is guarded: any failure here (including a transport error)
+      // is a CommitGuardError, so the VM is always deleted, even with T3BOAT_KEEP_FAILED=1.
+      const r = await this.boat
+        .exec(id, projectSetupCommand(opts.repo, opts.ref, dir, opts.expectedSha), 600)
+        .catch((e: any) => {
+          throw new CommitGuardError(`clone/checkout step failed: ${e?.message ?? e}`);
+        });
       const output = redactRepo(`${r.stdout}${r.stderr}`, opts.repo);
       const guard = parseGuardFailure(r.stdout);
       if (guard) throw new CommitGuardError(`${guard} in ${dir}:\n${output}`);
-      if (r.exitCode !== 0) throw new Error(`clone failed:\n${output}`);
+      if (r.exitCode !== 0) throw new CommitGuardError(`clone/checkout failed (exit ${r.exitCode}):\n${output}`);
       const headSha = parseHeadSha(r.stdout);
       if (!headSha) throw new CommitGuardError(`could not read HEAD after checkout:\n${output}`);
       if (opts.expectedSha && headSha !== opts.expectedSha) {
