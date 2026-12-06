@@ -1,0 +1,13 @@
+t3boat
+Copyright Eelco Wiersma (trevize-dev/t3boat)
+
+This product includes software developed as t3boat by Eelco Wiersma
+(https://github.com/trevize-dev/t3boat), licensed under the Apache License,
+Version 2.0.
+
+This repository (natedog23z/t3boat) is a modified fork of that work, maintained
+by natedog23z. Modifications include a commit guard (expectedSha / headSha),
+a repository-owner allowlist, ref validation, a sandbox size cap, a test
+harness with a mocked boat API, and CI.
+
+See LICENSE for the full license text.

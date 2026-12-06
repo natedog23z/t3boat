@@ -30,6 +30,7 @@
     "bin",
     "dist",
     "README.md",
+    "NOTICE",
     "skills/orchestrate-boat-sandboxes"
   ],
   "engines": {
@@ -39,7 +40,9 @@
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "start": "node bin/t3boat.mjs",
-    "prepublishOnly": "npm run typecheck && npm run build"
+    "prepublishOnly": "npm run typecheck && npm run build",
+    "pretest": "npm run build",
+    "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

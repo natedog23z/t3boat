@@ -111,13 +111,55 @@ npx @tanstack/intent@latest install
 | `T3BOAT_STATE_DIR` | `~/.t3boat` |
 | `T3BOAT_SKIP_LINK` | `1` = provision + pair the VM but don't link it locally (testing) |
 | `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (the reaper still deletes it) |
+| `T3BOAT_ALLOWED_OWNERS` | `natedog23z`; comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
+| `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request |
+
+## Safety guards
+
+The allowlist, ref rules and size cap run before any VM is created, so a rejected request creates nothing.
+The commit guard runs on the VM after the clone and checkout; when it fails the sandbox is always deleted.
+
+- **Repo owner allowlist**: only GitHub repos (`https://github.com/<owner>/<repo>[.git]`,
+  `git@github.com:<owner>/<repo>.git` or `ssh://git@github.com/...`) whose owner is in `T3BOAT_ALLOWED_OWNERS`
+  can be cloned. Other hosts, local paths, unparseable URLs and URLs carrying credentials (`user:pass@`,
+  `token@`, any ssh user other than `git`) are rejected. This also applies to the default (the current project's
+  origin). Stored and displayed repos are `owner/repo`.
+- **No redirects**: clone and every fetch in the setup step run with `-c http.followRedirects=false` (clone also
+  stores it in the checkout's config). GitHub redirects transferred or renamed repos, so over https such a redirect
+  fails the setup (a guard failure: the sandbox is deleted) instead of cloning a repo now owned by someone else.
+  ssh can't be controlled client-side: an ssh URL follows GitHub renames/transfers. **https is recommended.**
+- **Redaction**: one redactor (`src/redact.ts`) runs on every string that leaves the process or is saved:
+  progress and log lines, errors, MCP tool and CLI output, `boat_sandbox_exec` output and `state.json`. It strips
+  userinfo from any `scheme://user[:pass]@host` in the text (whatever characters the password has) and masks
+  `user:secret@host` scp forms and GitHub token shapes (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`,
+  `x-access-token:`). Records in a `state.json` written by an older version are cleaned on load and the file is
+  rewritten.
+- **Cleanup**: when setup fails, the boat delete is the first thing that runs, before any state write, progress
+  callback or unlink. Progress callbacks can't throw into create, state writes in cleanup are best effort, and a
+  failing delete is appended to the original error instead of replacing it (the record is kept so the reaper
+  retries).
+- **Ref rules**: `ref` must be a 40-hex SHA or a name of `[A-Za-z0-9._/-]`, 1-200 chars, not starting with `-` or
+  `/`, without `..`, `//` or `@{`, and not ending with `/`, `.` or `.lock` (`REF_RE` in `src/guards.ts`).
+  Values are still shell-quoted on the VM, and the ref is resolved to a commit
+  (`git rev-parse --verify --end-of-options <ref>^{commit}`, remote branch first, then tag/SHA, then a fetch)
+  before checkout, so a file path can never be taken for a ref.
+- **Size cap**: `size` maps to boat's sandbox `type`, which is always sent (`small` when `size` is omitted).
+  Requests above `T3BOAT_MAX_SIZE` are rejected. There is no concurrency cap.
+- **Commit guard** (after checkout, on the VM): an existing checkout dir is reused only if its `origin` equals
+  the requested repo. After the checkout the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
+  `boat_sandbox_create` / `boat_sandbox_list` (and the CLI). Pass `expectedSha` (full 40-hex SHA,
+  `--expected-sha` on the CLI) to pin the checkout: that commit is checked out (after `ref`, if given), and if HEAD
+  differs (or cannot be read) the create fails and the sandbox is deleted. The whole clone/checkout/HEAD step is
+  guarded this way, pinned or not: if it fails for any reason (unknown ref or SHA, failed fetch, transport error)
+  the sandbox is deleted even with `T3BOAT_KEEP_FAILED=1`, which only keeps sandboxes for other setup failures. Without `expectedSha`, `ref` (branch, tag or SHA) is checked
+  out and `headSha` tells you what it resolved to, so QA can record it and a merge can be pinned to it.
 
 ## CLI
 
 `npx t3code-boat` with no arguments starts the MCP server on stdio (installed globally, the command is also available as `t3boat`). With arguments it is a CLI over the same operations:
 
 ```
-npx t3code-boat create [--repo <url|none>] [--ref main] [--idle 10] [--ttl 120] [--access full-access]
+npx t3code-boat create [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small] [--idle 10] [--ttl 120] [--access full-access]
 npx t3code-boat list | destroy <id> | exec <id> <cmd> | reap | doctor
 ```
 
@@ -144,6 +186,7 @@ git clone https://github.com/trevize-dev/t3boat && cd t3boat && npm install
 echo 'BOAT_API_KEY=boat_…' > .env   # loaded automatically from a checkout
 node bin/t3boat.mjs doctor           # a checkout runs src/ directly (Node ≥ 23.6)
 npm run typecheck && npm run build
+npm test                             # builds, then node:test (Node ≥ 22.18): fake boat API, local git and 127.0.0.1 only; temp state dirs
 npm exec -- intent maintainer check  # validates the agent skill
 ```
 
