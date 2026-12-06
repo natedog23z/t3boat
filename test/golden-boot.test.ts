@@ -1046,6 +1046,110 @@ describe("QA round 3: save intents and single-owner pruning", () => {
   });
 });
 
+describe("QA round 4: every GC pass reconciles all slots", () => {
+  it("4 concurrent bakes with KEEP=1 while the GC holds its lock: the next GC pass converges to exactly 1 snapshot", async () => {
+    const { boat, m } = setup({ T3BOAT_SNAPSHOT_KEEP: "1" });
+    const lock = (m as any).store.tryLock("gc");
+    assert.ok(lock);
+    let results;
+    try {
+      results = await Promise.all([m.bake({}), m.bake({}), m.bake({}), m.bake({})]);
+    } finally {
+      lock.release();
+    }
+    assert.ok(results.every((r) => r.pruned.length === 0), "every bake's prune was skipped");
+    assert.equal(boat.saved.size, 4);
+    await m.gc(() => {}, { force: true });
+    assert.equal(boat.saved.size, 1, "exactly KEEP snapshots on boat");
+    const cat = JSON.parse(catalogText());
+    assert.equal(cat.entries.length, 1);
+    assert.deepEqual(cat.pendingDeletes, []);
+    assert.ok(boat.saved.has(cat.entries[0].name));
+    // and it stays there: further passes change nothing
+    await m.gc(() => {}, { force: true });
+    assert.equal(boat.saved.size, 1);
+  });
+
+  it("a leased over-limit snapshot skipped at bake is deleted by the next GC pass once released, with no new bake", async () => {
+    const { boat, m } = setup({ T3BOAT_SNAPSHOT_KEEP: "1" });
+    seed(m, boat, { name: "t3b-old", createdAt: iso(Date.now() - 2 * DAY) });
+    const leaseId = m.catalog.lease("t3b-old")!;
+    assert.ok(leaseId);
+    await m.bake({});
+    assert.ok(boat.saved.has("t3b-old"), "leased: skipped at the bake");
+    m.catalog.release(leaseId);
+    await m.gc(() => {}, { force: true });
+    assert.ok(!boat.saved.has("t3b-old"), "the GC pass deleted it");
+    assert.equal(boat.saved.size, 1);
+    assert.equal(m.snapshotList().length, 1);
+  });
+
+  it("a sandbox record that becomes unreadable mid-prune stops further deletes", async () => {
+    const { boat, m } = setup({ T3BOAT_SNAPSHOT_KEEP: "1" });
+    const s = await m.create({ name: "a", snapshot: false });
+    seed(m, boat, { name: "t3b-a", createdAt: iso(Date.now() - 3 * DAY) });
+    seed(m, boat, { name: "t3b-b", createdAt: iso(Date.now() - 2 * DAY) });
+    seed(m, boat, { name: "t3b-c", createdAt: iso(Date.now() - DAY) });
+    const del = boat.deleteSavedSnapshot.bind(boat);
+    boat.deleteSavedSnapshot = async (name: string) => {
+      await del(name);
+      // after the first DELETE, a record turns unreadable
+      writeFileSync(join(state.dir, "sandboxes", `${s.sandboxId}.json`), "{not json");
+    };
+    await m.gc(() => {}, { force: true });
+    assert.equal(boat.deletedSnapshots.length, 1, "only the first delete went out");
+    assert.equal(boat.saved.size, 2);
+  });
+
+  it("the snapshot name is picked and reserved in one catalogue write, so concurrent bakes never share it", async () => {
+    const boat = new FakeBoat();
+    let n = 0;
+    const m = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: V, T3BOAT_SNAPSHOT_KEEP: "10" },
+      clock: noSleep,
+      // every bake first proposes the same name
+      snapshotNamer: () => (n++ % 2 === 0 ? "t3b-same" : `t3b-other-${n}`),
+    });
+    const save = boat.saveSnapshot.bind(boat);
+    boat.saveSnapshot = async (id: string, name: string) => {
+      const cat = JSON.parse(catalogText());
+      assert.ok(cat.saving.some((x: any) => x.name === name && x.sandboxId === id), "reserved before the POST");
+      return save(id, name);
+    };
+    const [a, b] = await Promise.all([m.bake({}), m.bake({})]);
+    assert.notEqual(a.snapshot.name, b.snapshot.name);
+    assert.equal(new Set(boat.saves.map((x) => x.name)).size, 2);
+    assert.deepEqual(JSON.parse(catalogText()).saving, []);
+  });
+
+  it("selectPrunable breaks createdAt ties by insertion order: the newest-appended entry is never pruned", () => {
+    const at = iso(Date.UTC(2026, 11, 6));
+    const e = (name: string): SnapshotEntry => ({ name, t3Version: V, repo: null, createdAt: at, sourceSandboxId: "x" });
+    assert.deepEqual(selectPrunable([e("first"), e("second")], "none", 1, new Set()), ["first"]);
+    assert.deepEqual(selectPrunable([e("a"), e("b"), e("c")], "none", 2, new Set()), ["a"]);
+  });
+
+  it("a failed state write after the snapshot is published does not fail the bake", async () => {
+    const boat = new FakeBoat();
+    const m = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: V },
+      clock: noSleep,
+      writeState: (file: string, json: string) => {
+        if (/"forceDestroy":\s*true/.test(json)) throw new Error("disk full");
+        writeFileSync(file, json);
+      },
+    });
+    const r = await m.bake({});
+    assert.ok(m.snapshotList().some((e) => e.name === r.snapshot.name), "published");
+    assert.equal(r.bakeSandboxDeleted, true);
+    assert.deepEqual(boat.deleted, [r.sandbox.sandboxId]);
+  });
+});
+
 describe("resume", () => {
   it("resumes a parked sandbox, re-inits T3 (serve, pairing, relink) and the park/GC logic sees it live", async () => {
     const { boat, t3, m } = setup();
@@ -1141,7 +1245,28 @@ describe("resume", () => {
     const rec = records()[0]!;
     assert.equal(rec.phase, "ready");
     assert.match(rec.error!, /resume failed/);
+    assert.equal(rec.parkedAt, undefined, "started: the old park evidence is cleared");
+    assert.equal(rec.parkStoppedAt, undefined);
     assert.ok(!JSON.stringify(rec).includes(SECRET));
+  });
+
+  it("QA round 4: a destroy during the resume's T3 re-init is never overwritten back to ready", async () => {
+    const t3 = new FakeT3();
+    const { boat, m } = setup({}, t3);
+    const s = await m.create({ name: "a" });
+    await park(m, boat, s);
+    const link = t3.link.bind(t3);
+    t3.link = async (...args: Parameters<FakeT3["link"]>) => {
+      // a concurrent destroy (another manager) decides the delete while the resume links
+      const other = new SandboxManager(new FakeBoat(), { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V } });
+      other.update(other.find(s.sandboxId)!, { phase: "destroying", destroyOrigin: "explicit" });
+      return link(...args);
+    };
+    await assert.rejects(m.resume(s.sandboxId), /changed meanwhile/);
+    const rec = records()[0]!;
+    assert.equal(rec.phase, "destroying", "the destroy stands");
+    assert.equal(rec.destroyOrigin, "explicit");
+    assert.equal(rec.error, undefined, "the lost resume wrote nothing");
   });
 
   it("refuses to resume a bake sandbox (one whose delete failed after the bake)", async () => {

@@ -331,8 +331,8 @@ is measured in the live pilot, not in tests.
    logs and shell history), so sandboxes started from the snapshot never share a T3 identity, pairing or project
    registry. Installed binaries, settings, `serve.sh` and the checkout stay.
 5. Saves the snapshot under a name unique to this bake (`t3b-<repo hash>-<yyyymmddhhmmss>-<12 random hex>`; a
-   name the catalogue already holds, as an entry, a pending delete or a save in flight, is never taken). Before
-   asking boat to save, it durably records a **save intent** (`saving` in `snapshots.json`: the name, the bake
+   name the catalogue already holds, as an entry, a pending delete or a save in flight, is never taken; the name
+   is picked and reserved in one catalogue write). Before asking boat to save, it durably records a **save intent** (`saving` in `snapshots.json`: the name, the bake
    sandbox id and a timestamp), so a crash anywhere after that point leaves a record the prune reconciles
    (below), never an untracked snapshot on boat. It waits until boat reports the snapshot `ready` (30 min max),
    then, in one write, drops the save intent and catalogues it in `<stateDir>/snapshots.json` with its T3 version, repo (`owner/name` and a
@@ -436,11 +436,18 @@ A failed or interrupted delete stays pending and is retried by the next prune (a
 and on every GC pass). Pruning never goes below the retention limit: a pending name that is one of its key's
 `T3BOAT_SNAPSHOT_KEEP` newest catalogued snapshots is not deleted, and its intent is dropped.
 
-**One prune at a time.** All pruning (the post-bake prune, pending-delete retries and the reconcile below) runs
-under the GC lock (`<stateDir>/gc.lock`: one owner, the same takeover rules as the GC). A bake whose prune can't
-take the lock skips it; the lock's owner or the next GC pass does the work. After taking the lock the prune
-re-reads the catalogue, the leases and the sandbox records, and right before each DELETE it checks again that
-the name is still pending, not leased, not booted from by a sandbox in setup, and outside the retention limit.
+**One prune at a time, all slots every GC pass.** All pruning (the post-bake prune, pending-delete retries and the
+reconcile below) is one pass over **every** key, run under the GC lock (`<stateDir>/gc.lock`: one owner, the same
+takeover rules as the GC). Every GC pass runs it; a bake runs it eagerly as a best-effort trigger, and if the lock
+is busy the bake skips it and the next GC pass catches up (no new bake needed). After taking the lock the prune
+re-reads the catalogue, the leases and the sandbox records; it first drops pending names within the retention
+limit, then marks every key's snapshots past `T3BOAT_SNAPSHOT_KEEP` (not in use) for deletion. Right before each
+DELETE it checks again that the name is still pending, not leased, not booted from by a sandbox in setup, and
+outside the retention limit, and that every sandbox record is still readable (an unreadable one stops the prune).
+On equal creation times the snapshot catalogued last counts as the newest.
+
+`T3BOAT_SNAPSHOT_KEEP` is read from each process's own environment. If processes sharing a state dir set
+different values, the GC lock owner's value wins for that pass (an owner with `KEEP=2` trims only to 2).
 
 **Save intents (reconcile).** A save intent is never leased or picked for a create. If a bake ended without
 recording the outcome (it crashed between boat's save and the catalogue write), its intent stays. Once it is older
@@ -474,8 +481,13 @@ pairing, link) and `snapshotSave` (bake). Like every record field it is written 
    like any running sandbox. Its lifetime ceiling and UNKNOWN ceiling count from `resumedAt`. While a resume is in
    progress the TTL tick leaves the record alone even if boat still reports it archived.
 
+Every state write after the claim (including the T3 init's) is a compare-and-swap on that claim: if a concurrent
+destroy (`destroying`) or another manager took the record, the write is refused, the resume stops and writes
+nothing, so a destroy is never overwritten back to `ready`.
+
 A failed resume never deletes the sandbox: the error is recorded and it goes back to normal management (it parks
-again at its TTL when idle).
+again at its TTL when idle). If boat had already started it, its old park evidence is cleared, so a later park
+starts its own grace.
 
 ### Live-pilot assumptions
 

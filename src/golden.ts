@@ -180,10 +180,18 @@ export function pickSnapshot(
  * keep line simply stay (they are pruned by a later bake once free).
  */
 export function selectPrunable(entries: SnapshotEntry[], slot: string, keep: number, inUse: Set<string>): string[] {
+  // Newest first; on equal createdAt the later-appended entry counts as newer, so the newest one is never pruned.
   const group = entries
-    .filter((e) => slotOf(e) === slot)
-    .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
+    .map((e, i) => ({ e, i }))
+    .filter(({ e }) => slotOf(e) === slot)
+    .sort((a, b) => (Date.parse(b.e.createdAt) || 0) - (Date.parse(a.e.createdAt) || 0) || b.i - a.i)
+    .map(({ e }) => e);
   return group.slice(keep).map((e) => e.name).filter((n) => !inUse.has(n));
+}
+
+/** The distinct slots of `entries`, in first-seen order. */
+export function slotsOf(entries: SnapshotEntry[]): string[] {
+  return [...new Set(entries.map(slotOf))];
 }
 
 /** The names within the retention limit: the `keep` newest of every slot. Pruning never deletes one of them. */

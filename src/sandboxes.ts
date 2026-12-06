@@ -66,6 +66,7 @@ import {
   retainedNames,
   selectPrunable,
   slotOf,
+  slotsOf,
   snapshotName,
   snapshotSettings,
 } from "./golden.ts";
@@ -208,6 +209,12 @@ export interface BootInfo {
 
 /** `POST /sandboxes` with `from` answered 404: the snapshot is gone and no VM was created. */
 class SnapshotMissingError extends Error {}
+
+/** A compare-and-swap condition on the disk record for `update` (see `persist`). */
+type WriteGuard = (cur: ManagedSandbox) => boolean;
+
+/** A guarded write was refused: the record changed and is no longer ours (e.g. a concurrent destroy). */
+export class LostClaimError extends Error {}
 
 /** Accumulates per-phase durations for BootTiming. */
 class BootTimer {
@@ -862,13 +869,18 @@ export class SandboxManager {
    * or tombstoned is never written back (it is dropped here too), except the first write of a sandbox this
    * process created. Throws on write errors and StaleWriteError; `s` holds the patch in memory either way.
    */
-  private persist(s: ManagedSandbox, patch: Partial<ManagedSandbox>, create = false) {
+  private persist(s: ManagedSandbox, patch: Partial<ManagedSandbox>, create = false, guard?: WriteGuard) {
     const clean = redactDeep(patch);
     const id = s.sandboxId;
     Object.assign(s, clean);
     let r;
+    let refused = false;
     try {
       r = this.store.mutate(id, (cur) => {
+        if (cur && guard && !guard(cur)) {
+          refused = true;
+          return undefined;
+        }
         if (cur) return sanitizeRecord({ ...cur, ...clean } as ManagedSandbox);
         if (!create && !this.pendingCreate.has(id)) return undefined;
         // First write of a record this process is creating: our copy is the record.
@@ -882,6 +894,11 @@ export class SandboxManager {
       }
       throw e;
     }
+    if (refused) {
+      // The guard's claim is gone: someone else owns the record now. Our copy follows the disk again.
+      if (r.record) replaceContents(s, r.record);
+      throw new LostClaimError(`${s.name} changed meanwhile (another manager acted on it); not written`);
+    }
     if (r.written) {
       this.pendingCreate.delete(id);
       replaceContents(s, r.record!);
@@ -893,9 +910,12 @@ export class SandboxManager {
     }
   }
 
-  /** Applies `patch` (redacted) and saves. Throws on state write errors. */
-  update(s: ManagedSandbox, patch: Partial<ManagedSandbox>) {
-    this.persist(s, patch);
+  /**
+   * Applies `patch` (redacted) and saves. Throws on state write errors. With `guard`, the write is a
+   * compare-and-swap on the disk record: if `guard` refuses it, nothing is written and LostClaimError is thrown.
+   */
+  update(s: ManagedSandbox, patch: Partial<ManagedSandbox>, guard?: WriteGuard) {
+    this.persist(s, patch, false, guard);
   }
 
   /** `update` that never throws (cleanup paths). */
@@ -1324,17 +1344,17 @@ export class SandboxManager {
     access: LinkAccess,
     progress: Progress,
     timer: BootTimer,
-    opts: { repoStep?: () => Promise<void>; relink?: boolean } = {},
+    opts: { repoStep?: () => Promise<void>; relink?: boolean; guard?: WriteGuard } = {},
   ): Promise<void> {
     const id = s.sandboxId;
-    this.update(s, { phase: "starting" });
+    this.update(s, { phase: "starting" }, opts.guard);
     progress("starting t3 serve");
     await timer.phase("t3Serve", async () => {
       await this.boat.execDetached(id, startServerCommand);
       await this.waitForHealth(id);
     });
     if (opts.repoStep) await opts.repoStep();
-    await timer.phase("link", () => this.hostAndLink(s, access, progress, opts.relink === true));
+    await timer.phase("link", () => this.hostAndLink(s, access, progress, opts.relink === true, opts.guard));
   }
 
   /**
@@ -1431,11 +1451,17 @@ export class SandboxManager {
   }
 
   /** Exposes the port, creates a fresh pairing code and links (re-links with `relink`). */
-  private async hostAndLink(s: ManagedSandbox, access: LinkAccess, progress: Progress, relink: boolean): Promise<void> {
+  private async hostAndLink(
+    s: ManagedSandbox,
+    access: LinkAccess,
+    progress: Progress,
+    relink: boolean,
+    guard?: WriteGuard,
+  ): Promise<void> {
     const id = s.sandboxId;
     progress("exposing port");
     const url = new URL(await this.boat.host(id, T3_PORT, "T3 Code")).origin;
-    this.update(s, { url, phase: "linking" });
+    this.update(s, { url, phase: "linking" }, guard);
 
     progress("pairing with local T3 Code");
     const pairing = await this.boat.exec(id, pairingCommand(`t3boat ${s.name}`), 60);
@@ -1449,7 +1475,7 @@ export class SandboxManager {
     })();
     if (!code) throw new Error(`could not create pairing code:\n${pairing.stdout}${pairing.stderr}`);
     if (this.skipLink) {
-      this.update(s, { phase: "ready" });
+      this.update(s, { phase: "ready" }, guard);
       progress("T3BOAT_SKIP_LINK=1: pairing code created, not linking");
       return;
     }
@@ -1461,7 +1487,7 @@ export class SandboxManager {
       }
     }
     const linked = await this.linkWithRetry(url, code, access);
-    this.update(s, { environmentId: linked.environmentId, phase: "ready" });
+    this.update(s, { environmentId: linked.environmentId, phase: "ready" }, guard);
     progress(`ready as environment ${linked.environmentId}`);
   }
 
@@ -1536,12 +1562,10 @@ export class SandboxManager {
         progress("scrubbing per-machine T3 state before the snapshot");
         const scrub = await this.boat.exec(id, bakeScrubCommand, 60);
         if (scrub.exitCode !== 0) throw new Error(`scrubbing the bake sandbox failed (exit ${scrub.exitCode})`);
-        const name = this.freshSnapshotName(slot);
-        // The save intent is durable before boat is asked to save: a crash anywhere after this leaves a record
-        // the prune reconciles (see SAVING_RECONCILE_MARGIN_MS), never an untracked snapshot on boat.
-        this.catalog.update((d) => {
-          d.saving.push({ name, sandboxId: id, at: new Date().toISOString() });
-        });
+        // The name is picked and reserved as a save intent in one catalogue write, durable before boat is asked to
+        // save: a crash anywhere after this leaves a record the prune reconciles (see SAVING_RECONCILE_MARGIN_MS),
+        // never an untracked snapshot on boat, and no other bake can pick the same name.
+        const name = this.reserveSnapshotName(slot, id);
         progress(`saving snapshot ${name}`);
         const saved = await timer.phase("snapshotSave", () => this.saveAndWait(id, name));
         snapshot = {
@@ -1564,7 +1588,8 @@ export class SandboxManager {
         // Publishing the snapshot also records the bake sandbox's retirement: a forced, explicit delete the GC
         // finishes once boat reports it archived, and that survives a live observation. (A crash between the two
         // writes is covered too: a catalogued snapshot ends the bake sandbox's protection, see bakeProtectionLapsed.)
-        this.update(s, {
+        // The snapshot is published: a failed state write here must not turn the bake into a failure.
+        this.tryUpdate(s, {
           phase: "destroying",
           destroyOrigin: "explicit",
           forceDestroy: true,
@@ -1645,20 +1670,21 @@ export class SandboxManager {
     return bakeProtectionLapsed(rec, view, Date.now(), this.bakeMaxMinutes * 60_000, catalogued);
   }
 
-  /** A snapshot name for `slot` the catalogue holds neither as an entry nor as a pending delete. */
-  private freshSnapshotName(slot: string): string {
-    let taken = new Set<string>();
-    try {
-      const d = this.catalog.read();
-      taken = new Set([...d.entries.map((e) => e.name), ...d.pendingDeletes, ...d.saving.map((x) => x.name)]);
-    } catch {
-      // unreadable: the bake's catalogue write fails later anyway; the random suffix keeps the name unique
-    }
-    for (let i = 0; i < 16; i++) {
-      const name = this.snapshotNamer(slot);
-      if (!taken.has(name)) return name;
-    }
-    throw new Error("could not pick an unused snapshot name");
+  /**
+   * Picks a snapshot name for `slot` that the catalogue holds neither as an entry, a pending delete nor a save in
+   * flight, and records it as this bake's save intent, in one catalogue write (atomic under its lock).
+   */
+  private reserveSnapshotName(slot: string, sandboxId: string): string {
+    return this.catalog.update((d) => {
+      const taken = new Set([...d.entries.map((e) => e.name), ...d.pendingDeletes, ...d.saving.map((x) => x.name)]);
+      for (let i = 0; i < 16; i++) {
+        const name = this.snapshotNamer(slot);
+        if (taken.has(name)) continue;
+        d.saving.push({ name, sandboxId, at: new Date().toISOString() });
+        return name;
+      }
+      throw new Error("could not pick an unused snapshot name");
+    });
   }
 
   private async saveAndWait(id: string, name: string): Promise<SavedSnapshot> {
@@ -1716,12 +1742,15 @@ export class SandboxManager {
 
   /**
    * The prune itself; the caller holds the GC lock. Everything is re-read here, after the lock was taken.
+   * It reconciles every slot (every GC pass runs it; a bake runs it eagerly, `slot` only selects which deleted
+   * names are returned to the bake):
    * 1. Under the catalogue lock: save intents older than the reconcile window move to `pendingDeletes` (a 404 on
-   *    the DELETE means it was never saved); with `slot`, all but its `keep` newest entries are marked pending;
-   *    a pending name within its slot's retention limit is never deleted (its intent is dropped).
-   * 2. For each pending name: the lock is refreshed (stop if lost), then leases and records are read again and
-   *    the name is skipped if it is in use, retained, or no longer pending; then DELETE on boat (404 = done),
-   *    and only on success the entry and the intent are dropped. Failures stay pending for the next prune.
+   *    the DELETE means it was never saved); a pending name within its slot's retention limit is dropped from
+   *    `pendingDeletes`; then, for every slot, all but its `keep` newest entries not in use are marked pending.
+   * 2. For each pending name: the lock is refreshed (stop if lost), then leases and records are read again; an
+   *    unreadable record stops the prune; the name is skipped if it is in use, retained, or no longer pending;
+   *    then DELETE on boat (404 = done), and only on success the entry and the intent are dropped. Failures stay
+   *    pending for the next prune.
    */
   private async pruneLocked(lock: LockHandle, slot: string | undefined, progress: Progress): Promise<string[]> {
     let peek: SnapshotCatalogData;
@@ -1731,8 +1760,10 @@ export class SandboxManager {
       progress(`not pruning snapshots: the catalogue is unreadable: ${errorMessage(e)}`);
       return [];
     }
-    // Nothing to do without a slot to prune and with no pending or in-flight names (no write at all).
-    if (slot === undefined && peek.pendingDeletes.length === 0 && peek.saving.length === 0) return [];
+    // Nothing to do (and no write at all) when no slot is over its limit and no name is pending or in flight.
+    const keep = this.snapshots.keep;
+    const overLimit = slotsOf(peek.entries).some((sl) => peek.entries.filter((e) => slotOf(e) === sl).length > keep);
+    if (!overLimit && peek.pendingDeletes.length === 0 && peek.saving.length === 0) return [];
     if (!allRecordsReadable(this.store.recordsDir)) {
       progress("not pruning snapshots: a sandbox record is unreadable, so snapshots in use can't be told");
       return [];
@@ -1759,14 +1790,17 @@ export class SandboxManager {
         return Number.isFinite(at) && now - at < windowMs;
       });
       const inUse = inUseNow(d);
-      let names: string[] = [];
-      if (slot !== undefined) {
-        const candidates = d.entries.filter((e) => !d.pendingDeletes.includes(e.name));
-        names = selectPrunable(candidates, slot, this.snapshots.keep, inUse);
-        for (const n of names) d.pendingDeletes.push(n);
-      }
-      const retained = retainedNames(d.entries, this.snapshots.keep);
+      // Never below the retention limit: a pending name among its slot's `keep` newest is dropped first.
+      const retained = retainedNames(d.entries, keep);
       d.pendingDeletes = d.pendingDeletes.filter((n) => !retained.has(n));
+      // Every slot over its limit, every pass (a skipped or partial prune is caught up by the next one).
+      const names: string[] = [];
+      for (const sl of slotsOf(d.entries)) {
+        for (const n of selectPrunable(d.entries, sl, keep, inUse)) {
+          if (sl === slot) names.push(n);
+          if (!d.pendingDeletes.includes(n)) d.pendingDeletes.push(n);
+        }
+      }
       return { names, todo: d.pendingDeletes.filter((n) => !inUse.has(n)) };
     });
     const deleted: string[] = [];
@@ -1776,12 +1810,18 @@ export class SandboxManager {
         break;
       }
       // Re-check right before the DELETE: still pending, not leased or booting from it, not retained.
-      const go = this.catalog.update((d) => {
-        if (!d.pendingDeletes.includes(n)) return false;
-        if (inUseNow(d).has(n)) return false;
-        return !retainedNames(d.entries, this.snapshots.keep).has(n);
+      const go = this.catalog.update((d): "go" | "skip" | "stop" => {
+        // A record that became unreadable mid-prune hides what is in use (list() skips it): stop deleting.
+        if (!allRecordsReadable(this.store.recordsDir)) return "stop";
+        if (!d.pendingDeletes.includes(n)) return "skip";
+        if (inUseNow(d).has(n)) return "skip";
+        return retainedNames(d.entries, keep).has(n) ? "skip" : "go";
       });
-      if (!go) continue;
+      if (go === "stop") {
+        progress("not pruning further: a sandbox record is unreadable, so snapshots in use can't be told");
+        break;
+      }
+      if (go === "skip") continue;
       try {
         await this.boat.deleteSavedSnapshot(n);
       } catch (e) {
@@ -1846,6 +1886,9 @@ export class SandboxManager {
       !!cur && cur.phase !== "destroying" && cur.version === mine.version && cur.resumedAt === mine.resumedAt;
     let lost = false;
     let started = !parked;
+    // Every write after the claim is a compare-and-swap on it: a concurrent destroy (phase "destroying") or any
+    // other manager's claim is never overwritten (LostClaimError ends the resume without writing).
+    const claimed: WriteGuard = (cur) => cur.phase !== "destroying" && cur.resumedAt === mine.resumedAt;
     try {
       if (parked) {
         const ttlMinutes = Math.min(s.ttlMinutes || this.ttlDefaultMinutes, this.ceilingMinutes(s));
@@ -1868,22 +1911,30 @@ export class SandboxManager {
           started = true;
           await this.boat.waitUntilReady(s.sandboxId);
         });
-        this.update(s, {
-          expiresAt: new Date(Date.now() + ttlMinutes * 60_000).toISOString(),
-          ttlCeilingReached: undefined,
-          scanKnownAt: undefined,
-        });
+        this.update(
+          s,
+          {
+            expiresAt: new Date(Date.now() + ttlMinutes * 60_000).toISOString(),
+            ttlCeilingReached: undefined,
+            scanKnownAt: undefined,
+          },
+          claimed,
+        );
       } else {
         progress(`${s.name} is already running (boat state ${view.state}); re-initialising T3 only`);
       }
       // The machine restarted: t3 serve is not running, and the hosted URL and pairing must be renewed.
-      await this.t3Init(s, s.access, progress, timer, { relink: true });
-      this.update(s, {
-        parkedAt: undefined,
-        parkStoppedAt: undefined,
-        lastBoatState: "live",
-        boot: { path: "resume", timing: timer.timing() },
-      });
+      await this.t3Init(s, s.access, progress, timer, { relink: true, guard: claimed });
+      this.update(
+        s,
+        {
+          parkedAt: undefined,
+          parkStoppedAt: undefined,
+          lastBoatState: "live",
+          boot: { path: "resume", timing: timer.timing() },
+        },
+        claimed,
+      );
       return s;
     } catch (caught) {
       const err = caught instanceof Error ? caught : new Error(String(caught));
@@ -1893,13 +1944,19 @@ export class SandboxManager {
         // keep it
       }
       // Never deleted here: it is an existing sandbox. Live: normal management (idle, it parks again). A lost
-      // claim writes nothing: the record now belongs to whoever took it.
+      // claim writes nothing: the record now belongs to whoever took it. A sandbox boat started is live: its old
+      // park evidence is cleared, so a later park starts its own grace.
+      if (caught instanceof LostClaimError) lost = true;
       if (!lost) {
-        const resumedAt = s.resumedAt;
         try {
           const r = this.store.mutate(s.sandboxId, (cur) =>
-            cur && cur.phase !== "destroying" && cur.resumedAt === resumedAt
-              ? sanitizeRecord({ ...cur, phase: started ? "ready" : prior, error: `resume failed: ${err.message}` } as ManagedSandbox)
+            cur && claimed(cur)
+              ? sanitizeRecord({
+                  ...cur,
+                  phase: started ? "ready" : prior,
+                  error: `resume failed: ${err.message}`,
+                  ...(started ? { parkedAt: undefined, parkStoppedAt: undefined, lastBoatState: "live" } : {}),
+                } as ManagedSandbox)
               : undefined,
           );
           if (r.written) replaceContents(s, r.record!);
