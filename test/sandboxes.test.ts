@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { CommitGuardError } from "../src/guards.ts";
 import { parseGuardFailure, parseHeadSha, projectSetupCommand } from "../src/bootstrap.ts";
-import { type CreateOptions, SandboxManager } from "../src/sandboxes.ts";
+import { type CreateOptions, type ManagedSandbox, SandboxManager, writeStateFile } from "../src/sandboxes.ts";
 import { DEFAULT_HEAD, FakeBoat, type FakeBoatOptions, FakeT3, tempStateDir } from "./helpers/fake-boat.ts";
 
 const REPO = "https://github.com/natedog23z/t3boat.git";
@@ -28,6 +28,30 @@ function setup(boatOpts: FakeBoatOptions = {}, env: NodeJS.ProcessEnv = {}) {
   return { boat, t3, manager };
 }
 
+/** Every persisted record (one file per sandbox under <stateDir>/sandboxes). */
+function savedRecords(dir = state.dir): ManagedSandbox[] {
+  const d = join(dir, "sandboxes");
+  if (!existsSync(d)) return [];
+  return readdirSync(d)
+    .filter((n) => n.endsWith(".json"))
+    .sort()
+    .map((n) => JSON.parse(readFileSync(join(d, n), "utf8")));
+}
+
+/** Raw text of every file in the state dir (records, locks, leftovers), for leak checks. */
+function stateText(dir = state.dir): string {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else out.push(readFileSync(p, "utf8"));
+    }
+  };
+  if (existsSync(dir)) walk(dir);
+  return out.join("\n");
+}
+
 const create = (m: SandboxManager, opts: CreateOptions, progress?: (msg: string) => void) =>
   m.create({ name: "t", ...opts }, progress);
 
@@ -42,8 +66,8 @@ describe("commit guard", () => {
     assert.deepEqual(boat.deleted, []);
     const clone = boat.commands.find((c) => c.includes(" clone --quiet "))!;
     assert.match(clone, new RegExp(`checkout --quiet --detach '${SHA}'`));
-    const saved = JSON.parse(readFileSync(join(state.dir, "state.json"), "utf8"));
-    assert.equal(saved[0].headSha, SHA);
+    const saved = savedRecords();
+    assert.equal(saved[0]!.headSha, SHA);
     assert.equal(manager.list()[0]!.headSha, SHA);
   });
 
@@ -144,7 +168,8 @@ describe("repo URL is never echoed", () => {
     assert.equal(s.repo, "natedog23z/t3boat");
     assert.ok(msgs.some((m) => m.includes("cloning natedog23z/t3boat")));
     assert.ok(!msgs.some((m) => m.includes(URL_)));
-    assert.ok(!readFileSync(join(state.dir, "state.json"), "utf8").includes(URL_));
+    assert.match(stateText(), /natedog23z\/t3boat/);
+    assert.ok(!stateText().includes(URL_));
     // the clone itself still gets the real URL
     assert.ok(boat.commands.some((c) => c.includes(`clone --quiet -c http.followRedirects=false -- '${URL_}'`)));
   });
@@ -166,16 +191,20 @@ describe("cleanup ordering", () => {
       t3: new FakeT3(),
       stateDir: state.dir,
       env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_KEEP_FAILED: "1" },
-      writeState: () => {
+      writeState: (file, json) => {
         writes++;
         // Start failing once the clone step ran: every write in the failure path throws.
         if (boat.commands.some((c) => c.includes(" clone --quiet "))) failing = true;
         if (failing) throw new Error("EROFS: read-only file system");
+        writeStateFile(file, json);
       },
     });
     await assert.rejects(create(manager, { repo: REPO, ref: "main", expectedSha: SHA }), /commit guard: clone\/checkout failed/);
-    assert.ok(failing && writes > 0);
+    // Writes happened before the clone; the failure path itself only removes the record (no write that
+    // could fail), and every write after the clone would throw.
+    assert.ok(writes > 0);
     assert.deepEqual(boat.deleted, ["sbx_1"]);
+    assert.deepEqual(savedRecords(), []);
   });
 
   it("a state write failure right after the VM exists still deletes it", async () => {
@@ -225,8 +254,9 @@ describe("failure path with a throwing progress callback", () => {
       t3: new FakeT3(),
       stateDir: state.dir,
       env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_KEEP_FAILED: "1" },
-      writeState: () => {
+      writeState: (file, json) => {
         order.push("state");
+        writeStateFile(file, json);
       },
     });
     let calls = 0;
@@ -255,7 +285,7 @@ describe("general redaction of outputs", () => {
     }, { T3BOAT_KEEP_FAILED: "1" });
     let message = "";
     await assert.rejects(create(manager, { repo: REPO }, (m) => msgs.push(m)), (e: Error) => ((message = e.message), true));
-    for (const out of [message, ...msgs, readFileSync(join(state.dir, "state.json"), "utf8")]) {
+    for (const out of [message, ...msgs, stateText()]) {
       assert.ok(!out.includes("p4ss"), out);
       assert.ok(!out.includes("bot:"), out);
     }
@@ -277,7 +307,7 @@ describe("general redaction of outputs", () => {
     let message = "";
     await assert.rejects(create(manager, { repo: REPO }, (m) => msgs.push(m)), (e: Error) => ((message = e.message), true));
     assert.match(message, /token \*\*\* expired/);
-    for (const out of [message, ...msgs, readFileSync(join(state.dir, "state.json"), "utf8"), JSON.stringify(manager.list())]) {
+    for (const out of [message, ...msgs, stateText(), JSON.stringify(manager.list())]) {
       assert.ok(!out.includes(token), out);
     }
   });
@@ -323,12 +353,28 @@ describe("pre-upgrade state", () => {
     assert.equal(a!.repo, "natedog23z/x");
     assert.equal(b!.repo, "https://gitlab.example/acme/y.git");
     const listed = JSON.stringify(manager.list());
-    const rewritten = readFileSync(file, "utf8");
+    // migrated into per-sandbox files; the credential-bearing legacy file is gone
+    assert.equal(existsSync(file), false);
+    assert.deepEqual(savedRecords().map((r) => r.sandboxId), ["sbx_old", "sbx_other"]);
+    const rewritten = stateText();
     for (const out of [listed, rewritten]) {
       assert.ok(!out.includes("tok"), out);
       assert.ok(!out.includes("user:"), out);
     }
     assert.match(rewritten, /natedog23z\/x/);
+  });
+
+  it("strips credentials from a per-sandbox record written by an older build", () => {
+    const raw = "https://user:tok@github.com/natedog23z/x.git";
+    mkdirSync(join(state.dir, "sandboxes"), { recursive: true });
+    writeFileSync(
+      join(state.dir, "sandboxes", "sbx_x.json"),
+      JSON.stringify({ sandboxId: "sbx_x", name: "x", phase: "failed", createdAt: new Date().toISOString(), repo: raw,
+        access: "full-access", idleMinutes: 10, ttlMinutes: 120, keepAlive: false, sawThread: false }),
+    );
+    const { manager } = setup();
+    assert.equal(manager.list()[0]!.repo, "natedog23z/x");
+    assert.ok(!stateText().includes("tok"));
   });
 });
 

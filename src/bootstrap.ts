@@ -153,16 +153,232 @@ export function pairingCommand(label: string): string {
   return `export PATH="$HOME/.local/bin:$PATH" && t3 auth pairing create --base-dir "$HOME/.t3" --json --ttl 10m --label ${sh(label)}`;
 }
 
-/** Thread statuses on the VM; busy ones keep the sandbox alive. */
-export const threadListCommand = [
-  `export PATH="$HOME/.local/bin:$PATH";`,
-  // \`t3 thread list\` is per project: try every checkout under $HOME (depth 1-2), merge, dedupe.
-  `{ for d in $(find "$HOME" -mindepth 2 -maxdepth 3 -name .git -not -path "*/.*/*" -printf "%h\\n" 2>/dev/null | sort -u); do`,
-  `t3 thread list --json --project "$d" --base-dir "$HOME/.t3" 2>/dev/null; done; echo "[]"; }`,
-  `| jq -s "add | unique_by(.threadId)"`,
+/** Row `threadListCommand` emits when listing a project failed: the scan is then incomplete. */
+export const THREAD_LIST_ERROR = "t3boatListError";
+
+/** Row `threadListCommand` emits last: how many directories were listed as T3 projects. */
+export const PROJECTS_SCANNED = "t3boatProjectsScanned";
+
+/** T3's project registry inside its data dir (`--base-dir "$HOME/.t3"`), as of T3 0.1.13. */
+export const T3_REGISTRY_DB = "$HOME/.t3/userdata/statev2.sqlite";
+
+/**
+ * Prints the id of every live (not deleted) project in T3's registry, NUL-terminated, reading T3's own
+ * database read-only with Node's built-in `node:sqlite` (the VM has Node >= 22.16, see `installScript`).
+ * Exits non-zero if the database can't be opened or queried, or an id is not a plain non-empty string
+ * (NULL, empty, numeric or odd ids are never skipped silently: the scan is then incomplete).
+ */
+export const REGISTRY_SCRIPT = [
+  'const { DatabaseSync } = require("node:sqlite");',
+  "const db = new DatabaseSync(process.argv[1], { readOnly: true });",
+  'const rows = db.prepare("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL").all();',
+  "let out = '';",
+  "for (const r of rows) {",
+  "  const id = r.project_id;",
+  "  if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)) process.exit(3);",
+  "  out += id + '\\0';",
+  "}",
+  "process.stdout.write(out);",
 ].join(" ");
 
+/**
+ * Thread statuses on the VM; busy ones keep the sandbox alive.
+ * `t3 thread list` is per project (T3 has no VM-wide listing). Projects to list come from:
+ * - T3's own project registry (`REGISTRY_SCRIPT`), listed by project id. This is the primary source: it
+ *   covers every project T3 knows, wherever it lives and whether or not it is a Git checkout. If the
+ *   registry can't be read, the output carries an error row (the scan is incomplete, so not idle).
+ * - `knownDirs` (the checkout t3boat made), and every Git checkout under $HOME at any depth (`.git` as a
+ *   directory or as a file, so worktrees count; dot-directories and node_modules are skipped), found with
+ *   `find -print0` so paths with spaces or newlines stay whole.
+ * All are listed at the same time (one background `t3 thread list` each, then `wait`), so the listing is
+ * as close to one VM-wide snapshot as the CLI allows and no project's rows are older than the time one
+ * listing takes.
+ * - A directory that is not a T3 project is skipped (T3 says "No T3 Code project matches").
+ * - Any other listing failure, a failing `find` and an unreadable registry add a
+ *   `{"t3boatListError": true}` row.
+ * - The last row is `{"t3boatProjectsScanned": n}`; without it the output is incomplete.
+ * The command exits non-zero if a temp file can't be made or jq fails. Rows are merged (`MERGE_ROWS_JQ`):
+ * a project reached both by id and by path is listed twice, so identical rows are deduplicated, but rows
+ * for one threadId that differ in any field are all kept (the reader treats that as a conflict, i.e.
+ * busy). Marker rows (no threadId) are kept as they are. Rows are full `t3 thread list` rows.
+ */
+/**
+ * Merges the per-project listings: identical rows (same project listed twice) collapse to one; rows for
+ * the same threadId that disagree in any field are ALL kept, never chosen by order. The reader
+ * (`readListing`) treats a threadId seen twice as a conflict, which counts as busy.
+ */
+export const MERGE_ROWS_JQ =
+  "add | (map(select(.threadId != null)) | group_by(.threadId) | map(unique) | add // []) + map(select(.threadId == null))";
+
+export function threadListCommand(knownDirs: string[] = []): string {
+  const known = knownDirs.filter((d) => d && !d.includes("\0")).map(sh).join(" ");
+  return [
+    `export PATH="$HOME/.local/bin:$HOME/.t3boat/node/bin:$PATH";`,
+    `t3b_tmp=$(mktemp -d) || exit 1;`,
+    `t3b_regfail=; node --no-warnings -e ${sh(REGISTRY_SCRIPT)} "${T3_REGISTRY_DB}" >"$t3b_tmp/registry" 2>/dev/null || t3b_regfail=1;`,
+    `t3b_findfail=; find "$HOME" \\( -name node_modules -o \\( -name '.?*' ! -name .git \\) \\) -prune -o -name .git \\( -type d -o -type f \\) -prune -print0 >"$t3b_tmp/found" 2>/dev/null || t3b_findfail=1;`,
+    `{ cat "$t3b_tmp/registry"; for d in ${known}; do printf '%s\\0' "$d"; done;`,
+    `while IFS= read -r -d '' g; do printf '%s\\0' "\${g%/.git}"; done <"$t3b_tmp/found"; } | sort -zu >"$t3b_tmp/dirs" || t3b_findfail=1;`,
+    `t3b_i=0;`,
+    `while IFS= read -r -d '' d; do t3b_i=$((t3b_i+1));`,
+    `{ t3 thread list --json --project "$d" --base-dir "$HOME/.t3" </dev/null >"$t3b_tmp/$t3b_i.out" 2>"$t3b_tmp/$t3b_i.err"; echo $? >"$t3b_tmp/$t3b_i.rc"; } &`,
+    `done <"$t3b_tmp/dirs"; wait;`,
+    `t3b_n=0;`,
+    `{ if [ -n "$t3b_findfail" ] || [ -n "$t3b_regfail" ]; then echo '[{"${THREAD_LIST_ERROR}":true}]'; fi;`,
+    `t3b_j=1; while [ "$t3b_j" -le "$t3b_i" ]; do`,
+    `if [ "$(cat "$t3b_tmp/$t3b_j.rc" 2>/dev/null)" = 0 ]; then cat "$t3b_tmp/$t3b_j.out"; echo; t3b_n=$((t3b_n+1));`,
+    `elif grep -q "No T3 Code project matches" "$t3b_tmp/$t3b_j.err" 2>/dev/null; then :;`,
+    `else echo '[{"${THREAD_LIST_ERROR}":true}]'; fi; t3b_j=$((t3b_j+1)); done;`,
+    `echo "[{\\"${PROJECTS_SCANNED}\\":$t3b_n}]"; }`,
+    `| jq -s ${sh(MERGE_ROWS_JQ)};`,
+    `t3b_rc=$?; rm -rf "$t3b_tmp"; exit $t3b_rc`,
+  ].join(" ");
+}
+
+/**
+ * Run statuses that keep a sandbox alive. These are T3 Code's run statuses (`OrchestrationV2RunStatus`,
+ * T3 0.1.13). T3 reports "waiting" while a run has a pending user-input request (a structured question)
+ * or approval request, and while it holds for awaited background work such as subagents.
+ */
 export const BUSY_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+
+/**
+ * Status spellings other T3 versions or providers might use for "blocked on the user". Not seen in
+ * T3 0.1.13 (which reports these as "waiting", already in BUSY_STATUSES); matched defensively after
+ * normalising `_` to `-`.
+ */
+const AWAITING_INPUT_STATUSES = new Set([
+  "awaiting-input",
+  "awaiting-user-input",
+  "awaiting-approval",
+  "needs-input",
+  "needs-approval",
+  "input-required",
+  "requires-input",
+  "requires-action",
+  "pending-approval",
+  "pending-input",
+  "blocked",
+]);
+
+/** Boolean-ish fields a thread row might carry for a pending question/approval (defensive). */
+const AWAITING_INPUT_FLAGS = [
+  "hasPendingQuestion",
+  "pendingQuestion",
+  "pendingApproval",
+  "pendingUserInput",
+  "awaitingInput",
+  "awaitingUserInput",
+  "awaitingApproval",
+  "needsInput",
+  "needsUserInput",
+  "needsApproval",
+  "inputRequired",
+  "endedWithQuestion",
+] as const;
+
+/** Count fields that, when > 0, mean the thread waits on the user. `pendingRequestCount` is real (`t3 thread show`). */
+const AWAITING_INPUT_COUNTS = ["pendingRequestCount", "pendingQuestionCount", "pendingApprovalCount", "pendingUserInputCount"] as const;
+
+const normStatus = (s: unknown) => String(s ?? "").trim().toLowerCase().replace(/_/g, "-");
+
+/** True when a thread row (from `t3 thread list/show --json`) is running work. */
+export function isBusyThread(row: { status?: unknown }): boolean {
+  return BUSY_STATUSES.has(normStatus(row.status));
+}
+
+/**
+ * True when a thread waits on the user: a pending question, user-input or approval request.
+ * Such a thread is not idle. Unknown fields are ignored, so this is safe on any T3 version.
+ */
+export function isAwaitingInput(row: Record<string, unknown>): boolean {
+  if (row.settled === true) return false;
+  if (AWAITING_INPUT_STATUSES.has(normStatus(row.status))) return true;
+  for (const k of AWAITING_INPUT_FLAGS) if (row[k] === true) return true;
+  for (const k of AWAITING_INPUT_COUNTS) if (typeof row[k] === "number" && (row[k] as number) > 0) return true;
+  if (row.blockedOnThreadWait === true) return true;
+  return false;
+}
+
+/**
+ * A completed, unsettled thread whose turn may have ended with a plain-text question.
+ * T3 lists such a thread as "completed"; `threadAttentionCommand` checks its last message.
+ */
+export function mayEndWithQuestion(row: Record<string, unknown>): boolean {
+  return normStatus(row.status) === "completed" && row.settled !== true;
+}
+
+/**
+ * Most completed threads checked for a trailing question in one tick. With more candidates the scan is
+ * incomplete, so the sandbox is treated as busy (never deleted) rather than idle.
+ */
+export const MAX_ATTENTION_CHECKS = 100;
+
+/** Marker field in an attention row whose `t3 thread show` failed. */
+export const ATTENTION_ERROR = "t3boatError";
+
+const THREAD_ID_RE = /^[A-Za-z0-9:%._-]{1,300}$/;
+
+/**
+ * For each thread: whether its last message is an assistant message ending in a question mark, and its
+ * pending request count. The question test runs in jq on the VM, so message text never leaves it.
+ * Also re-reads the thread's current status, run ids and updatedAt, so the caller can tell whether the
+ * thread changed since the list snapshot.
+ * Prints one JSON object per line: {threadId, status, settled, latestRunId, activeRunId, updatedAt,
+ * pendingRequestCount, endedWithQuestion}, or
+ * {threadId, t3boatError: true} when that thread could not be read. Ids that fail validation get no line
+ * (the caller treats a missing line as an incomplete scan).
+ */
+export const ATTENTION_JQ =
+  '(.messages // [] | last) as $m | {threadId: .thread.threadId, status: .thread.status, settled: .thread.settled,' +
+  ' latestRunId: .thread.latestRunId, activeRunId: .thread.activeRunId, updatedAt: .thread.updatedAt,' +
+  ' pendingRequestCount: (.thread.pendingRequestCount // 0),' +
+  ' endedWithQuestion: (($m.role // "") == "assistant" and (($m.text // "") | test("[?？][\\\\s*_`\\"\')\\\\]]*$")))}';
+
+export function threadAttentionCommand(threadIds: string[]): string {
+  const ids = threadIds.filter((id) => THREAD_ID_RE.test(id));
+  return [
+    `export PATH="$HOME/.local/bin:$PATH";`,
+    `for t in ${ids.map(sh).join(" ")}; do`,
+    `if t3b_o=$(t3 thread show "$t" --json --messages 1 --base-dir "$HOME/.t3" 2>/dev/null)`,
+    `&& t3b_r=$(printf '%s' "$t3b_o" | jq -c ${sh(ATTENTION_JQ)} 2>/dev/null) && [ -n "$t3b_r" ];`,
+    `then printf '%s\\n' "$t3b_r"; else printf '{"threadId":"%s","${ATTENTION_ERROR}":true}\\n' "$t"; fi; done; true`,
+  ].join(" ");
+}
+
+/** Line prefixes of `finalScanCommand` output. */
+export const FINAL_SCAN = { first: "T3BOAT_L1 ", attention: "T3BOAT_A ", second: "T3BOAT_L2 " } as const;
+
+/** Thread ids the final scan checks for a trailing question (as `mayEndWithQuestion`: completed, unsettled). */
+const FINAL_SCAN_CANDIDATES_JQ =
+  '.[] | select(.threadId != null and ((.status // "") | tostring | ascii_downcase | gsub("^\\\\s+|\\\\s+$"; "") | gsub("_"; "-")) == "completed" and .settled != true) | .threadId';
+
+/** Upper bound (seconds) for the final scan's single exec; boat's maximum command timeout. */
+export const FINAL_SCAN_TIMEOUT_SECONDS = 600;
+
+/**
+ * The last check before an idle delete, as ONE command so it brackets itself: list threads (as
+ * `threadListCommand`), run the question check on every completed unsettled thread of that listing, then
+ * list again. Prints `T3BOAT_L1 <list json>`, one `T3BOAT_A <row>` per checked thread (as
+ * `threadAttentionCommand`), and `T3BOAT_L2 <list json>`. The caller deletes only if the first listing
+ * proves idleness and the second listing is identical. Exits non-zero if a listing fails outright.
+ */
+export function finalScanCommand(knownDirs: string[] = []): string {
+  const list = threadListCommand(knownDirs);
+  return [
+    `export PATH="$HOME/.local/bin:$PATH";`,
+    `t3b_l1=$(${list}) && t3b_c1=$(printf '%s' "$t3b_l1" | jq -c .) || exit 1;`,
+    `printf '${FINAL_SCAN.first}%s\\n' "$t3b_c1";`,
+    `t3b_ids=$(printf '%s' "$t3b_c1" | jq -r ${sh(FINAL_SCAN_CANDIDATES_JQ)}`,
+    `| head -n ${MAX_ATTENTION_CHECKS + 1}) || exit 1;`,
+    `for t in $t3b_ids; do case "$t" in *[!A-Za-z0-9:%._-]*) continue ;; esac;`,
+    `if t3b_o=$(t3 thread show "$t" --json --messages 1 --base-dir "$HOME/.t3" 2>/dev/null)`,
+    `&& t3b_r=$(printf '%s' "$t3b_o" | jq -c ${sh(ATTENTION_JQ)} 2>/dev/null) && [ -n "$t3b_r" ];`,
+    `then printf '${FINAL_SCAN.attention}%s\\n' "$t3b_r"; else printf '${FINAL_SCAN.attention}{"threadId":"%s","${ATTENTION_ERROR}":true}\\n' "$t"; fi; done;`,
+    `t3b_l2=$(${list}) && t3b_c2=$(printf '%s' "$t3b_l2" | jq -c .) || exit 1;`,
+    `printf '${FINAL_SCAN.second}%s\\n' "$t3b_c2"`,
+  ].join(" ");
+}
 
 export function envFile(env: Record<string, string>): string {
   return Object.entries(env)

@@ -2,7 +2,7 @@
 // credential-bearing URLs. Boat is a local mock server on 127.0.0.1; nothing leaves the machine.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -84,7 +84,15 @@ describe("compiled CLI with legacy state", { skip: !existsSync(cli) && "dist/cli
     const listed = JSON.parse(r.stdout);
     assert.equal(listed.sandboxes[0].repo, "natedog23z/x");
     assert.equal(listed.sandboxes[1].repo, "https://gitlab.example/acme/y.git");
-    const rewritten = readFileSync(join(dir, "state.json"), "utf8");
+    // Migrated into per-sandbox files; the legacy file (with credentials) is removed.
+    assert.equal(existsSync(join(dir, "state.json")), false);
+    const records = readdirSync(join(dir, "sandboxes")).filter((n) => n.endsWith(".json"));
+    assert.deepEqual(records.sort(), ["sbx_a.json", "sbx_b.json"]);
+    const rewritten = readdirSync(dir)
+      .filter((n) => n !== "sandboxes" && n !== "t3home")
+      .concat(records.map((n) => join("sandboxes", n)))
+      .map((n) => readFileSync(join(dir, n), "utf8"))
+      .join("\n");
     for (const out of [r.stdout, r.stderr, rewritten]) {
       for (const leak of [SECRET, ":tok", "%3A", "p'w", "hunter2", "user:", "bot:", TOKEN, "abc@"]) {
         assert.ok(!out.includes(leak), `${JSON.stringify(leak)} leaked in:\n${out}`);

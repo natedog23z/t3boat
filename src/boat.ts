@@ -37,6 +37,12 @@ export class BoatError extends Error {
 }
 
 const READY_STATES = new Set(["ready", "idle", "running"]);
+/** Most attempts `withRetry` makes for one call (exec included). */
+export const EXEC_ATTEMPTS = 8;
+/** Longest pause between two retries, in seconds. */
+export const EXEC_RETRY_PAUSE_MAX_SECONDS = 30;
+/** HTTP time allowed on top of a command's own timeout, in seconds. */
+export const EXEC_TRANSPORT_SLACK_SECONDS = 90;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export class BoatClient {
@@ -97,13 +103,13 @@ export class BoatClient {
   }
 
   /** Retries calls boat marks as retryable (starting, restoring, 429, 503). */
-  private async withRetry<T>(fn: () => Promise<T>, attempts = 8): Promise<T> {
+  private async withRetry<T>(fn: () => Promise<T>, attempts = EXEC_ATTEMPTS): Promise<T> {
     for (let i = 0; ; i++) {
       try {
         return await fn();
       } catch (e) {
         if (!(e instanceof BoatError) || !e.retryable || i >= attempts - 1) throw e;
-        await sleep(Math.min(30_000, (e.retryAfterSeconds ?? 2 ** i) * 1000));
+        await sleep(Math.min(EXEC_RETRY_PAUSE_MAX_SECONDS * 1000, (e.retryAfterSeconds ?? 2 ** i) * 1000));
       }
     }
   }
@@ -150,7 +156,7 @@ export class BoatClient {
         `/sandboxes/${encodeURIComponent(id)}/commands`,
         { command, timeoutSeconds },
         {},
-        (timeoutSeconds + 90) * 1000,
+        (timeoutSeconds + EXEC_TRANSPORT_SLACK_SECONDS) * 1000,
       ),
     );
     return {
@@ -195,6 +201,17 @@ export class BoatClient {
       if (!res.pageInfo?.hasMore) return out;
       cursor = res.pageInfo.nextCursor;
     }
+  }
+
+  /**
+   * `PATCH /sandboxes/{id}`. boat sets the auto-stop deadline to now + `ttlSeconds`
+   * (https://docs.boat.dev/api/reference/sandboxes/update-sandbox.md). With `extendOnly` the deadline
+   * only moves later, so several managers extending one sandbox can never shorten it.
+   */
+  async updateSandbox(id: string, input: { ttlSeconds: number; extendOnly?: boolean }): Promise<BoatSandbox> {
+    // No retry loop: the reaper calls this every tick, so a failure is simply retried on the next one.
+    const res = await this.request("PATCH", `/sandboxes/${encodeURIComponent(id)}`, input);
+    return res.sandbox ?? res;
   }
 
   /** Permanently deletes the sandbox and its snapshots. */
