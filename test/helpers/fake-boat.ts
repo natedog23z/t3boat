@@ -62,7 +62,7 @@ export class FakeBoat implements BoatApi {
       return { exitCode, stdout: exitCode ? "boom\n" : "[t3boat] install done\n", stderr: "" };
     }
     if (command.includes("/.well-known/t3/environment")) return { exitCode: 0, stdout: "{}", stderr: "" };
-    if (command.includes("git clone")) {
+    if (command.includes(" clone --quiet ")) {
       const head =
         typeof this.opts.headSha === "function"
           ? this.opts.headSha(command)

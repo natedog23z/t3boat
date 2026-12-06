@@ -124,14 +124,20 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   can be cloned. Other hosts, local paths, unparseable URLs and URLs carrying credentials (`user:pass@`,
   `token@`, any ssh user other than `git`) are rejected. This also applies to the default (the current project's
   origin). Stored and displayed repos are `owner/repo`.
+- **No redirects**: clone and every fetch in the setup step run with `-c http.followRedirects=false` (clone also
+  stores it in the checkout's config). GitHub redirects transferred or renamed repos, so over https such a redirect
+  fails the setup (a guard failure: the sandbox is deleted) instead of cloning a repo now owned by someone else.
+  ssh can't be controlled client-side: an ssh URL follows GitHub renames/transfers. **https is recommended.**
 - **Redaction**: one redactor (`src/redact.ts`) runs on every string that leaves the process or is saved:
   progress and log lines, errors, MCP tool and CLI output, `boat_sandbox_exec` output and `state.json`. It strips
   userinfo from any `scheme://user[:pass]@host` in the text (whatever characters the password has) and masks
   `user:secret@host` scp forms and GitHub token shapes (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`,
   `x-access-token:`). Records in a `state.json` written by an older version are cleaned on load and the file is
   rewritten.
-- **Cleanup**: when setup fails, the boat delete runs first; a failing state write can't skip it, and a failing
-  delete is appended to the original error instead of replacing it (the record is kept so the reaper retries).
+- **Cleanup**: when setup fails, the boat delete is the first thing that runs, before any state write, progress
+  callback or unlink. Progress callbacks can't throw into create, state writes in cleanup are best effort, and a
+  failing delete is appended to the original error instead of replacing it (the record is kept so the reaper
+  retries).
 - **Ref rules**: `ref` must be a 40-hex SHA or a name of `[A-Za-z0-9._/-]`, 1-200 chars, not starting with `-` or
   `/`, without `..`, `//` or `@{`, and not ending with `/`, `.` or `.lock` (`REF_RE` in `src/guards.ts`).
   Values are still shell-quoted on the VM, and the ref is resolved to a commit

@@ -40,7 +40,7 @@ describe("commit guard", () => {
     assert.equal(s.expectedSha, SHA);
     assert.equal(s.environmentId, "env_1");
     assert.deepEqual(boat.deleted, []);
-    const clone = boat.commands.find((c) => c.includes("git clone"))!;
+    const clone = boat.commands.find((c) => c.includes(" clone --quiet "))!;
     assert.match(clone, new RegExp(`checkout --quiet --detach '${SHA}'`));
     const saved = JSON.parse(readFileSync(join(state.dir, "state.json"), "utf8"));
     assert.equal(saved[0].headSha, SHA);
@@ -74,7 +74,7 @@ describe("commit guard", () => {
     assert.equal(s.headSha, DEFAULT_HEAD);
     assert.equal(s.expectedSha, undefined);
     assert.equal(s.ref, "feature/x");
-    const clone = boat.commands.find((c) => c.includes("git clone"))!;
+    const clone = boat.commands.find((c) => c.includes(" clone --quiet "))!;
     assert.match(clone, /rev-parse --verify --quiet --end-of-options 'feature\/x\^\{commit\}'/);
     assert.doesNotMatch(clone, /--detach '[0-9a-f]{40}'/);
   });
@@ -116,7 +116,7 @@ describe("T3BOAT_KEEP_FAILED", () => {
     const boat = new FakeBoat();
     const exec = boat.exec.bind(boat);
     boat.exec = async (id, command, t) => {
-      if (command.includes("git clone")) throw new Error("boat 503: unavailable");
+      if (command.includes(" clone --quiet ")) throw new Error("boat 503: unavailable");
       return exec(id, command, t);
     };
     const manager = new SandboxManager(boat, {
@@ -146,7 +146,7 @@ describe("repo URL is never echoed", () => {
     assert.ok(!msgs.some((m) => m.includes(URL_)));
     assert.ok(!readFileSync(join(state.dir, "state.json"), "utf8").includes(URL_));
     // the clone itself still gets the real URL
-    assert.ok(boat.commands.some((c) => c.includes(`git clone --quiet -- '${URL_}'`)));
+    assert.ok(boat.commands.some((c) => c.includes(`clone --quiet -c http.followRedirects=false -- '${URL_}'`)));
   });
   it("redacts the URL from clone failure output", async () => {
     const { manager } = setup({ cloneExitCode: 128, cloneStdout: `fatal: repository '${URL_}' not found\n` });
@@ -169,7 +169,7 @@ describe("cleanup ordering", () => {
       writeState: () => {
         writes++;
         // Start failing once the clone step ran: every write in the failure path throws.
-        if (boat.commands.some((c) => c.includes("git clone"))) failing = true;
+        if (boat.commands.some((c) => c.includes(" clone --quiet "))) failing = true;
         if (failing) throw new Error("EROFS: read-only file system");
       },
     });
@@ -204,6 +204,45 @@ describe("cleanup ordering", () => {
     );
     // record kept for the reaper
     assert.equal(manager.list()[0]?.sandboxId, "sbx_1");
+  });
+});
+
+describe("failure path with a throwing progress callback", () => {
+  it("deletes first and surfaces the original guard error", async () => {
+    const order: string[] = [];
+    const boat = new FakeBoat({ cloneExitCode: 128, cloneStdout: "fatal: couldn't find remote ref\n" });
+    const exec = boat.exec.bind(boat);
+    boat.exec = async (id, command, t) => {
+      if (command.includes(" clone --quiet ")) order.push("clone");
+      return exec(id, command, t);
+    };
+    const del = boat.deleteSandbox.bind(boat);
+    boat.deleteSandbox = async (id) => {
+      order.push("delete");
+      return del(id);
+    };
+    const manager = new SandboxManager(boat, {
+      t3: new FakeT3(),
+      stateDir: state.dir,
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_KEEP_FAILED: "1" },
+      writeState: () => {
+        order.push("state");
+      },
+    });
+    let calls = 0;
+    const throwing = () => {
+      calls++;
+      order.push("progress");
+      throw new Error("callback exploded");
+    };
+    await assert.rejects(
+      create(manager, { repo: REPO, ref: "main", expectedSha: SHA }, throwing),
+      (e: Error) => e instanceof CommitGuardError && /clone\/checkout failed/.test(e.message) && !/exploded/.test(e.message),
+    );
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+    assert.ok(calls > 3, "callback was called (and threw) throughout");
+    const afterClone = order.slice(order.indexOf("clone") + 1);
+    assert.equal(afterClone[0], "delete", `first step after the failed clone must be the delete: ${order.join(",")}`);
   });
 });
 
@@ -336,11 +375,24 @@ describe("pre-VM rejection", () => {
 describe("projectSetupCommand", () => {
   it("quotes inputs, guards the clone with --, and prints HEAD", () => {
     const cmd = projectSetupCommand(REPO, "main", "/home/user/t3boat", SHA);
-    assert.match(cmd, /git clone --quiet -- 'https:\/\/github.com\/natedog23z\/t3boat.git' '\/home\/user\/t3boat'/);
+    assert.match(
+      cmd,
+      /git -c http\.followRedirects=false clone --quiet -c http\.followRedirects=false -- 'https:\/\/github.com\/natedog23z\/t3boat.git' '\/home\/user\/t3boat'/,
+    );
     assert.match(cmd, /remote get-url origin/);
     assert.match(cmd, new RegExp(`fetch --quiet origin '${SHA}'`));
     assert.match(cmd, /echo "T3BOAT_HEAD=\$\(git -C '\/home\/user\/t3boat' rev-parse HEAD\)"/);
   });
+  it("never follows redirects on clone or any fetch", () => {
+    const cmd = projectSetupCommand(REPO, "feature/x", "/home/user/t3boat", SHA);
+    const network = cmd.match(/git [^;&|]*?\b(clone|fetch)\b/g) ?? [];
+    assert.equal(network.filter((m) => m.includes(" clone")).length, 1);
+    assert.equal(network.filter((m) => m.includes(" fetch")).length, 2);
+    for (const m of network) assert.match(m, /^git -c http\.followRedirects=false /, m);
+    // nothing else talks to the remote
+    assert.doesNotMatch(cmd, /\b(pull|ls-remote|remote update|submodule)\b/);
+  });
+
   it("single-quotes hostile input (defence in depth)", () => {
     const cmd = projectSetupCommand(REPO, "x'; rm -rf / #", "/d");
     assert.ok(cmd.includes(`'x'\\''; rm -rf / #'`));

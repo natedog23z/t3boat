@@ -170,7 +170,11 @@ export class SandboxManager {
       this.save();
       return undefined;
     } catch (e) {
-      process.stderr.write(`[t3boat] could not write state: ${errorMessage(e)}\n`);
+      try {
+        process.stderr.write(`[t3boat] could not write state: ${errorMessage(e)}\n`);
+      } catch {
+        // nothing left to report to
+      }
       return e;
     }
   }
@@ -183,7 +187,11 @@ export class SandboxManager {
 
   /** `update` that never throws (cleanup paths). */
   private tryUpdate(s: ManagedSandbox, patch: Partial<ManagedSandbox>) {
-    Object.assign(s, redactDeep(patch));
+    try {
+      Object.assign(s, redactDeep(patch));
+    } catch {
+      // keep the record as is
+    }
     this.trySave();
   }
 
@@ -208,7 +216,14 @@ export class SandboxManager {
   }
 
   async create(opts: CreateOptions, report: Progress = () => {}): Promise<ManagedSandbox> {
-    const progress: Progress = (m) => report(redact(m));
+    // Progress is advisory: a throwing callback must never skip cleanup or replace a real error.
+    const progress: Progress = (m) => {
+      try {
+        report(redact(m));
+      } catch {
+        // ignore
+      }
+    };
     // Owner allowlist, ref/sha syntax and size cap: all checked before any VM exists.
     validateCreateInput(opts, this.env);
     if (opts.expectedSha) opts = { ...opts, expectedSha: opts.expectedSha.toLowerCase() };
@@ -259,22 +274,51 @@ export class SandboxManager {
       await this.provision(s, { ...opts, env }, t3Version, progress);
       return s;
     } catch (caught) {
-      const err = caught instanceof Error ? caught : new Error(String(caught));
-      // Output from the VM or boat can echo URLs or tokens; redact before anything else sees it.
-      err.message = redactRepo(err.message, opts.repo);
       // A commit-guard failure always deletes the VM: it must never be used at the wrong commit.
-      const keep = this.env.T3BOAT_KEEP_FAILED === "1" && !(err instanceof CommitGuardError);
+      const keep = this.env.T3BOAT_KEEP_FAILED === "1" && !(caught instanceof CommitGuardError);
+      // 1. The boat delete comes first: no state write and no callback runs before it.
+      let deleteFailed = false;
+      let deleteError: unknown;
+      if (!keep) {
+        try {
+          await this.boat.deleteSandbox(s.sandboxId);
+        } catch (d) {
+          deleteFailed = true;
+          deleteError = d;
+        }
+      }
+      // 2. Then the (redacted) error, notifications and state. None of this may throw or replace `err`.
+      const err = caught instanceof Error ? caught : new Error(String(caught));
+      try {
+        // Output from the VM or boat can echo URLs or tokens.
+        err.message = redactRepo(err.message, opts.repo);
+      } catch {
+        // keep the message as is
+      }
+      const say = progress; // already non-throwing
       if (keep) {
-        progress(`setup failed, keeping sandbox ${s.sandboxId} for debugging (reaper deletes it later)`);
+        say(`setup failed, keeping sandbox ${s.sandboxId} for debugging (reaper deletes it later)`);
+        this.tryUpdate(s, { phase: "failed", error: err.message });
+      } else if (deleteFailed) {
+        err.message += `\n(also: deleting sandbox ${s.sandboxId} failed: ${errorMessage(deleteError)}; the reaper retries)`;
+        say(`setup failed, deleting sandbox ${s.sandboxId} failed too`);
         this.tryUpdate(s, { phase: "failed", error: err.message });
       } else {
-        progress(`setup failed, deleting sandbox: ${err.message}`);
-        // Delete first; state persistence can't skip it, and a delete error can't hide `err`.
-        try {
-          await this.destroy(s.sandboxId);
-        } catch (d) {
-          err.message += `\n(also: deleting sandbox ${s.sandboxId} failed: ${errorMessage(d)}; the reaper retries)`;
-          this.tryUpdate(s, { phase: "failed", error: err.message });
+        say(`setup failed, sandbox deleted: ${err.message}`);
+        let unlinked = true;
+        if (s.environmentId) {
+          try {
+            await this.t3.unlink(s.environmentId);
+          } catch (u) {
+            unlinked = false;
+            say(`unlinking ${s.environmentId} failed (the reaper retries): ${errorMessage(u)}`);
+          }
+        }
+        if (unlinked) {
+          this.sandboxes.delete(s.sandboxId);
+          this.trySave();
+        } else {
+          this.tryUpdate(s, { phase: "destroying", error: err.message });
         }
       }
       throw err;
