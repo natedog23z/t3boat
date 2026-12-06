@@ -297,7 +297,11 @@ server.registerTool(
         env: process.env,
         strict: strict === true || process.env.T3BOAT_DOCTOR_STRICT === "1",
       });
-      return { ...text(`${formatDoctor(report)}\n\n${JSON.stringify(report, null, 2)}`), ...(report.ok ? {} : { isError: true }) };
+      // Summary and report as two parts: the summary text is redacted, the report is redacted before serialising.
+      return {
+        content: [...text(formatDoctor(report)).content, ...text(report).content],
+        ...(report.ok ? {} : { isError: true }),
+      };
     } catch (e) {
       return fail(e);
     }

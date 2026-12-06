@@ -383,16 +383,22 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   - Anthropic keys and Claude OAuth tokens (`sk-ant-…`, the shape of `CLAUDE_CODE_OAUTH_TOKEN`) and OpenAI keys
     (`sk-…`, `sk-proj-…`);
   - credential assignments: for any name the env guard treats as a credential (same rule, any case), everything
-    after `NAME=`, `"name": ` (JSON), `NAME:` (upper-case env names, `X-Header-Names`, keys at the start of a line)
-    is masked **to the end of the line**. The value is not parsed, so quotes, apostrophes, spaces, backslashes and
-    comments can't leave a suffix visible; the rest of that line is over-masked on purpose;
+    after a label with `=` or `:` (`NAME=`, `"name": `, `password: `, `Secret = `; any case, anywhere in the line,
+    e.g. after a log prefix such as `2026-12-06 INFO`) is masked **to the end of the line**, never past a line
+    break. The value is not parsed, so quotes, apostrophes, spaces, backslashes and comments can't leave a suffix
+    visible; the rest of that line is over-masked on purpose. An empty value (`DB_PASSWORD=`) is left as is, and
+    only a value that is exactly `***` counts as already masked;
+  - PEM private keys: from `-----BEGIN … PRIVATE KEY-----` through the matching `END` line, body included (an
+    unterminated block is masked to the end of the text);
   - HTTP auth schemes with their credential: `Basic …`, `Bearer …`, `Token …`, `Negotiate …` (when the credential
     looks like one, so prose such as "token expired" stays) and `Digest k=v, …` to the end of the line;
   - T3 pairing credentials: `"credential"`/`"pairingCode"`/`"token"`-style JSON fields (the output of
     `t3 auth pairing create --json`), `--pairing-code` arguments, `code=`/`token=` URL parameters, and the literal
     pairing code in any error from a local `t3` subprocess;
   - email addresses (account identities in upstream errors); `git@host` and `user@host:path` ssh remotes are kept;
-  - in structured values (tool JSON, state), the whole value of any credential-named key.
+  - in structured values (tool JSON, state), the whole value of any credential-named key. Structured results
+    (such as `exec` output) are redacted string by string **before** they are serialised, so masking can never
+    swallow an escaped newline or a closing quote and the printed JSON always parses.
 
   Every pattern runs in linear time (bounded quantifiers, run-start anchors): 256 KiB of base64, hex or random
   text redacts in milliseconds (tested). Records written by an older version (a legacy `state.json` or a per-sandbox file) are

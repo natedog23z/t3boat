@@ -90,11 +90,11 @@ export const CREDENTIAL_KEY_RE = { test: (k: string) => isCredentialName(k) };
 const ASSIGNMENT = /(?<![A-Za-z0-9_.-])(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,127})\1([ \t]{0,8})([=:])([ \t]{0,8})/g;
 
 /**
- * Masks everything after `NAME=` / `NAME:` / `"name": ` to the end of the line, for credential-like names. No
- * value parsing: quotes, apostrophes, spaces, backslashes and comments in the value are all masked (the rest of
- * that line is over-masked on purpose). `=` always counts; `:` counts for quoted keys (JSON), upper-case env names,
- * hyphenated header names, keys at the start of a line (YAML, headers), or when a quoted value follows.
- * A value that is already the mask is left alone.
+ * Masks everything after a credential label (`NAME=`, `name: `, `"name": `, `Secret = `; any case, anywhere in
+ * the line, e.g. after a log prefix) to the end of that line, never across a line break. No value parsing:
+ * quotes, apostrophes, spaces, backslashes and comments in the value are all masked (the rest of that line is
+ * over-masked on purpose). An empty value is left alone; a value that is exactly the mask is left alone, but one
+ * that merely starts with `***` is masked whole.
  */
 function maskAssignments(text: string): string {
   let out = "";
@@ -107,25 +107,22 @@ function maskAssignments(text: string): string {
       // Continue right after the name, so a later name on the same line is still seen.
       ASSIGNMENT.lastIndex = m!.index + quote!.length + name!.length;
     };
-    if (!isCredentialName(name!)) {
+    // Not a label: a non-credential name, `x-access-token:` (its own pattern keeps the `@host`), or a past-tense
+    // prose word such as "unauthorized:" / "passed:".
+    if (!isCredentialName(name!) || /^x-access-token$/i.test(name!) || /^[A-Za-z][a-z]*ed$/.test(name!)) {
       skip();
       continue;
     }
-    const rest = text.slice(end, end + 4);
-    if (sep === ":") {
-      let i = m.index - 1;
-      while (i >= 0 && (text[i] === " " || text[i] === "\t")) i--;
-      const atLineStart = i < 0 || text[i] === "\n";
-      const ok = quote !== "" || /^[A-Z][A-Z0-9_]*$/.test(name!) || name!.includes("-") || atLineStart || /^["']/.test(rest);
-      // `scheme://` is a URL, not an assignment.
-      if (!ok || rest.startsWith("//")) {
-        skip();
-        continue;
-      }
+    // `scheme://` is a URL, not an assignment.
+    if (sep === ":" && text.startsWith("//", end)) {
+      skip();
+      continue;
     }
-    let eol = text.indexOf("\n", end);
-    if (eol < 0) eol = text.length;
-    if (eol === end || /^["']?\*\*\*/.test(rest)) {
+    // The value runs to the end of the line and never past it (\n or \r).
+    let eol = end;
+    while (eol < text.length && text[eol] !== "\n" && text[eol] !== "\r") eol++;
+    // Nothing to mask (an empty value), or the whole value is already exactly the mask.
+    if (eol === end || text.slice(end, eol).trimEnd() === MASK) {
       skip();
       continue;
     }
@@ -146,9 +143,35 @@ const URL_PARAM = /([?&#](?:code|token|access_token|credential|pairing[_-]?code|
  */
 const EMAIL = /(?<![A-Za-z0-9._%+-])(?!git@)[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}(?![A-Za-z0-9-]|:[^\s])/g;
 
+const PEM_BEGIN = /-----BEGIN ((?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY)-----/y;
+
+/**
+ * PEM private keys: everything from `-----BEGIN … PRIVATE KEY-----` through the matching `-----END … PRIVATE KEY-----`
+ * (body lines included) becomes the mask; an unterminated block is masked to the end of the input. Linear: each
+ * BEGIN is looked at once and the END search resumes after the block it closes.
+ */
+function maskPemKeys(text: string): string {
+  let out = "";
+  let last = 0;
+  for (let i = text.indexOf("-----BEGIN ", 0); i >= 0; i = text.indexOf("-----BEGIN ", i + 1)) {
+    if (i < last) continue;
+    PEM_BEGIN.lastIndex = i;
+    const m = PEM_BEGIN.exec(text);
+    if (!m) continue;
+    const endMarker = `-----END ${m[1]}-----`;
+    const j = text.indexOf(endMarker, i + m[0].length);
+    const stop = j < 0 ? text.length : j + endMarker.length;
+    out += text.slice(last, i) + MASK;
+    last = stop;
+    if (j < 0) break;
+    i = stop - 1;
+  }
+  return out + text.slice(last);
+}
+
 /** Every secret pattern (no email masking). */
 function redactSecrets(text: string): string {
-  let out = text.replace(URL_USERINFO, "$1").replace(SCP_SECRET, `$1$2:${MASK}@`);
+  let out = maskPemKeys(text).replace(URL_USERINFO, "$1").replace(SCP_SECRET, `$1$2:${MASK}@`);
   out = out.replace(X_ACCESS_TOKEN, (m) => `x-access-token:${MASK}${m.endsWith("@") ? "@" : ""}`);
   for (const re of TOKENS) out = out.replace(re, MASK);
   out = out
@@ -198,7 +221,11 @@ export function redactDeep<T>(value: T): T {
 
 /** The single output chokepoint: any value as redacted text (strings as is, others as pretty JSON). */
 export function redactedText(value: unknown): string {
-  return redact(typeof value === "string" ? value : (JSON.stringify(redactDeep(value), null, 2) ?? String(value)));
+  if (typeof value === "string") return redact(value);
+  // Structured values: every string (and credential-named key's value) is redacted BEFORE serialising, and the
+  // JSON text is not redacted again, so line-based masking can never eat an escaped newline or closing quote.
+  const json = JSON.stringify(redactDeep(value), null, 2);
+  return json === undefined ? redact(String(value)) : json;
 }
 
 /** Message of any thrown value, redacted. */

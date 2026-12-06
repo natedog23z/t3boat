@@ -12,6 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { SandboxManager } from "../src/sandboxes.ts";
 import { FakeBoat, FakeT3 } from "./helpers/fake-boat.ts";
+import { ROUND4_KEPT, ROUND4_SECRETS, ROUND4_STDOUT } from "./helpers/round4.ts";
 
 const server = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 
@@ -56,7 +57,15 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
         if (req.method === "POST" && req.url === "/sandboxes/sbx_1/commands") {
           const cmd = JSON.parse(body || "{}").command ?? "";
           // Only the test's own command returns secrets; reaper scans get an unreadable listing.
-          res.end(JSON.stringify(cmd === "print-secrets" ? { ok: true, exitCode: 0, stdout: SECRET_OUTPUT, stderr: `token ${OAT}` } : { ok: true, exitCode: 1, stdout: "", stderr: "" }));
+          res.end(
+            JSON.stringify(
+              cmd === "print-secrets"
+                ? { ok: true, exitCode: 0, stdout: SECRET_OUTPUT, stderr: `token ${OAT}` }
+                : cmd === "print-round4"
+                  ? { ok: true, exitCode: 0, stdout: ROUND4_STDOUT, stderr: ROUND4_STDOUT }
+                  : { ok: true, exitCode: 1, stdout: "", stderr: "" },
+            ),
+          );
         } else if (req.url === "/ai-proxy") {
           if (proxyMode === "email") {
             res.statusCode = 500;
@@ -115,6 +124,18 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
     assert.match(out, /\\"credential\\":\*\*\*/);
     // JSON escaping survives redaction
     assert.doesNotThrow(() => JSON.parse(out));
+  });
+
+  it("boat_sandbox_exec: empty assignments, lowercase/prefixed labels and PEM keys (QA round 4)", async () => {
+    const r = await client.callTool({ name: "boat_sandbox_exec", arguments: { id: "sbx_1", command: "print-round4" } });
+    const out = textOf(r);
+    assert.equal(r.isError, undefined, out);
+    const parsed = JSON.parse(out);
+    for (const s of ROUND4_SECRETS) assert.ok(!out.includes(s), `leaked ${s}: ${out}`);
+    for (const stream of [parsed.stdout, parsed.stderr]) {
+      const lines = String(stream).split("\n");
+      for (const k of ROUND4_KEPT) assert.ok(lines.includes(k), `lost ${k}: ${stream}`);
+    }
   });
 
   it("errors that echo input", async () => {

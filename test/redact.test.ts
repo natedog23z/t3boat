@@ -241,3 +241,59 @@ describe("redact: HTTP auth schemes", () => {
     assert.equal(looksLikeSecret("basically fine"), false);
   });
 });
+
+describe("redact: QA round 4", async () => {
+  const { PEM_BODY, PW, ROUND4_KEPT, ROUND4_SECRETS, ROUND4_STDOUT } = await import("./helpers/round4.ts");
+
+  it("an empty credential assignment never swallows the next line", () => {
+    assert.equal(redact("DB_PASSWORD=\nserver healthy"), "DB_PASSWORD=\nserver healthy");
+    assert.equal(redact("DB_PASSWORD=\r\nnext"), "DB_PASSWORD=\r\nnext");
+    assert.equal(redact("A_TOKEN=x\r\nnext"), `A_TOKEN=${MASK}\r\nnext`);
+  });
+
+  it("redactedText of an exec-shaped result is valid JSON with later lines intact", () => {
+    const out = redactedText({ ok: true, exitCode: 0, stdout: ROUND4_STDOUT, stderr: "" });
+    const parsed = JSON.parse(out);
+    for (const s of ROUND4_SECRETS) assert.ok(!out.includes(s), `leaked ${s}: ${out}`);
+    const lines = parsed.stdout.split("\n");
+    for (const k of ROUND4_KEPT) assert.ok(lines.includes(k), `lost ${k}: ${parsed.stdout}`);
+    assert.equal(parsed.exitCode, 0);
+  });
+
+  const labels: [string, string][] = [
+    [`2026-12-06 INFO password: ${PW}`, `2026-12-06 INFO password: ${MASK}`],
+    [`[app] Secret = x${PW}`, `[app] Secret = ${MASK}`],
+    [`token: abc`, `token: ${MASK}`],
+    [`Api_Key=${PW} more`, `Api_Key=${MASK}`],
+    [`log line passwd:${PW}\nnext`, `log line passwd:${MASK}\nnext`],
+  ];
+  for (const [input, want] of labels) it(`masks ${JSON.stringify(input)}`, () => assert.equal(redact(input), want));
+  for (const k of ["status: ok", "token expired", "boat 401 unauthorized: try again", "tests passed: 5", "see https://x.example/token"]) {
+    it(`leaves ${JSON.stringify(k)}`, () => assert.equal(redact(k), k));
+  }
+
+  it("PEM private keys: BEGIN through END, body included", () => {
+    const pem = ["-----BEGIN RSA PRIVATE KEY-----", ...PEM_BODY, "-----END RSA PRIVATE KEY-----"].join("\n");
+    assert.equal(redact(`before\n${pem}\nafter`), `before\n${MASK}\nafter`);
+    const plain = ["-----BEGIN PRIVATE KEY-----", ...PEM_BODY, "-----END PRIVATE KEY-----"].join("\n");
+    assert.equal(redact(`${plain}\nmid\n${plain}`), `${MASK}\nmid\n${MASK}`);
+    assert.equal(redact(`x\n-----BEGIN OPENSSH PRIVATE KEY-----\n${PEM_BODY[0]}\nno end`), `x\n${MASK}`);
+    const cert = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    assert.equal(redact(cert), cert);
+  });
+
+  it("a value that merely starts with *** is still masked", () => {
+    assert.equal(redact(`API_PASSWORD=***tail-${PW}`), `API_PASSWORD=${MASK}`);
+    assert.equal(redact(`API_PASSWORD=${MASK}`), `API_PASSWORD=${MASK}`);
+  });
+
+  it("stays linear on adversarial PEM and label input (256 KiB < 500 ms each)", () => {
+    const rep = (s: string) => s.repeat(Math.ceil(262144 / s.length));
+    for (const input of [rep("-----BEGIN "), rep("-----BEGIN RSA PRIVATE KEY-----\n"), rep("-----BEGIN A B C D E F "), rep("x password: \n"), rep("password:a ")]) {
+      const t = performance.now();
+      redact(input);
+      const ms = performance.now() - t;
+      assert.ok(ms < 500, `${JSON.stringify(input.slice(0, 24))}: ${ms} ms`);
+    }
+  });
+});
