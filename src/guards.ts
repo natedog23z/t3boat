@@ -135,6 +135,7 @@ export interface GuardedInput {
   ref?: string;
   expectedSha?: string;
   size?: string;
+  env?: Record<string, unknown>;
 }
 
 /** All pre-VM checks for a create request. Throws on the first problem. */
@@ -152,4 +153,45 @@ export function validateCreateInput(input: GuardedInput, env: NodeJS.ProcessEnv 
   }
   if (input.repo !== undefined) assertRepoAllowed(input.repo, env);
   assertSizeAllowed(input.size, env);
+  assertNoCredentialEnv(input.env);
+}
+
+/**
+ * Env names that hold local credentials. None of them may reach a sandbox by any path: AI credentials
+ * come from boat's AI credentials proxy (placeholders) or the boat environment, never from this machine.
+ */
+export const CREDENTIAL_ENV_NAMES = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "OPENAI_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "BOAT_API_KEY",
+] as const;
+const CREDENTIAL_ENV_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|_KEY|CREDENTIALS?)$/i;
+/** Prefixes reserved for provider logins (Codex auth, Claude Code OAuth) and proxy routing. */
+const CREDENTIAL_ENV_PREFIX_RE = /^(CODEX_|CLAUDE_CODE_OAUTH|ANTHROPIC_|OPENAI_)/i;
+
+/** True when an env var name looks like it carries a credential. */
+export function isCredentialEnvKey(name: string): boolean {
+  const k = name.trim();
+  return (
+    (CREDENTIAL_ENV_NAMES as readonly string[]).includes(k.toUpperCase()) ||
+    CREDENTIAL_ENV_RE.test(k) ||
+    CREDENTIAL_ENV_PREFIX_RE.test(k) ||
+    /OAUTH|AUTH_TOKEN/i.test(k)
+  );
+}
+
+/** Throws (naming the keys, never their values) when `env` holds credential-like keys. */
+export function assertNoCredentialEnv(env: Record<string, unknown> | undefined): void {
+  if (!env) return;
+  const bad = Object.keys(env).filter(isCredentialEnvKey);
+  if (bad.length) {
+    throw new Error(
+      `env must not carry credentials (${bad.map((k) => redact(k)).join(", ")}): t3boat never sends local credentials to a sandbox. ` +
+        "AI credentials come from boat's AI credentials proxy (dashboard: Agents & Proxying; `boat ai proxy on`) or the boat environment's secrets.",
+    );
+  }
 }

@@ -58,17 +58,49 @@ Requires Node ≥ 22.16 and T3 Code 0.1.7 or later.
    palette. A Claude instance with its own config directory (*Settings → Providers*, `CLAUDE_CONFIG_DIR`) reads its
    own MCP config: run `CLAUDE_CONFIG_DIR=<that dir> claude mcp add …` for it.
 
-4. **Check the setup**: `BOAT_API_KEY=boat_… npx t3code-boat doctor` reports your `t3` CLI and version, whether linked
-   environments are on, and whether the boat key works.
+4. **Check the setup**: `BOAT_API_KEY=boat_… npx t3code-boat doctor` (or the `boat_doctor` tool) checks, without
+   printing secrets: the boat key is set and accepted, boat's AI credentials proxy is on, `T3BOAT_FORWARD_ENV` is not
+   set, your `t3` CLI and version, whether linked environments are on, and the effective owner allowlist, size cap and
+   TTL ceiling. It exits non-zero (the tool returns an error) when anything fails or the proxy state is unknown, with a
+   `fix:` hint per problem. See *Doctor* below.
 5. **Ask an orchestrator thread** to run something on a sandbox, e.g. *"Boot a boat sandbox and delegate the test
    fixes to it."* The server's instructions tell the agent the flow.
 
 ### Credentials on the sandbox
 
-By default a sandbox gets what your boat environment holds: the Claude/ChatGPT logins from boat's
-*Agents & Proxying* page, and your GitHub connection for cloning private repos. Agents on the sandbox can use those.
-To pass something extra, list local env vars in `T3BOAT_FORWARD_ENV`, for example
-`T3BOAT_FORWARD_ENV=CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token` makes a subscription token).
+t3boat never sends credentials from your machine to a sandbox. A sandbox gets what your boat account and environment
+hold: the Claude/ChatGPT sign-ins and API keys from boat's *Agents & Proxying* page, and your GitHub connection for
+cloning private repos.
+
+**Turn on boat's AI credentials proxy** (dashboard: *Agents & Proxying* → *Proxying*, or `boat ai proxy on`;
+`boat --org <org> ai proxy on` for an organization wallet). With it on, a sandbox only gets placeholder keys and
+the proxy URL; boat swaps in the real key per request, so nothing an agent on the VM can read is worth stealing.
+Without it the VM holds your real keys and sign-ins. `t3boat doctor` checks the switch.
+
+- `T3BOAT_FORWARD_ENV` is **removed**. If it is set, t3boat ignores it and logs one warning (the variable's name
+  only, never values); `doctor` fails until you unset it.
+- A create request's `env` may not carry credential-like keys: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `BOAT_API_KEY`, other
+  `ANTHROPIC_*`/`OPENAI_*` names, anything with `OAUTH`, and any name ending in `TOKEN`, `SECRET`, `PASSWORD`,
+  `API_KEY` or `_KEY`. Such a request is rejected before a VM exists (the error names the keys, not the values), and
+  the env file written to the VM is filtered again as a backstop. `CLAUDE_CODE_OAUTH_TOKEN` reaches the VM by no path.
+- Need a non-AI secret on the sandbox? Put it in the boat environment's secrets (`boat env set-var`), and pick that
+  environment with `boatEnvironment`.
+
+### Doctor
+
+| Check | Fails when |
+| - | - |
+| `boatKeySet` / `boatKeyAccepted` | `BOAT_API_KEY` is missing, or boat rejects it (`GET /sandboxes?limit=1` answers 401) |
+| `aiProxy` | `GET /ai-proxy` reports `enabled: false` (**fail**), or cannot be read (**unknown**, also a failure): that endpoint needs a key with `account.admin`, so a `--preset ci` key gets 403. Then check with `boat ai proxy` yourself |
+| `forwardEnvUnset` | `T3BOAT_FORWARD_ENV` is set |
+| `t3Cli` / `linkedEnvironments` | the local `t3` CLI is missing or linked environments are off (informational with `T3BOAT_SKIP_LINK=1`) |
+
+It also prints the number of linked environments and the effective settings: allowed owners, max size and TTL
+ceiling. The proxy check reads the switch of the account in scope (your active wallet, the same one sandbox creates
+bill to). boat also proxies a sandbox when the *other* relevant switch is on (the owner of its credential profile or
+the paying organization), so an "off" here can be a false alarm for an organization setup; turning on the switch
+`doctor` reads is always enough.
 
 ## Tools
 
@@ -79,6 +111,7 @@ To pass something extra, list local env vars in `T3BOAT_FORWARD_ENV`, for exampl
 | `boat_sandbox_destroy` | Unlink + permanently delete now (running or parked). A protected sandbox needs `force: true`. |
 | `boat_sandbox_configure` | Change `keepAlive`. (`idleMinutes` is accepted but deprecated: no effect.) |
 | `boat_sandbox_exec` | Run a shell command on the VM (debugging). |
+| `boat_doctor` | Setup check (see *Doctor*); returns an error result when something fails or the proxy state is unknown. |
 
 ## Agent skill
 
@@ -291,7 +324,7 @@ manage each other's sandboxes without overwriting each other's records:
 | `BOAT_API_BASE` | `https://boat.dev/api/v1` |
 | `T3BOAT_T3_VERSION` | local `t3 --version`, so both ends match (installed with `t3.codes/install.sh`) |
 | `T3BOAT_T3_CLI` / `T3BOAT_T3_HOME` | `t3` on PATH, else `~/.t3/bin/t3` (desktop app shim) / the CLI's default `~/.t3` (`T3CODE_HOME`) |
-| `T3BOAT_FORWARD_ENV` | comma-separated local env vars to inject into each sandbox |
+| `T3BOAT_FORWARD_ENV` | **removed**: ignored with a warning (see *Credentials on the sandbox*) |
 | `T3BOAT_REAP_INTERVAL_SECONDS` | `60`; the TTL/scan tick |
 | `T3BOAT_TTL_MINUTES` | `30`; default initial TTL: an idle sandbox parks about this long after its last renewal |
 | `T3BOAT_TTL_EXTEND_MARGIN_MINUTES` | `max(10, 2 × reap interval)`; renew a busy sandbox's TTL when less than this is left |
@@ -322,10 +355,20 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   fails the setup (a guard failure: the sandbox is deleted) instead of cloning a repo now owned by someone else.
   ssh can't be controlled client-side: an ssh URL follows GitHub renames/transfers. **https is recommended.**
 - **Redaction**: one redactor (`src/redact.ts`) runs on every string that leaves the process or is saved:
-  progress and log lines, errors, MCP tool and CLI output, `boat_sandbox_exec` output and every state record. It strips
-  userinfo from any `scheme://user[:pass]@host` in the text (whatever characters the password has) and masks
-  `user:secret@host` scp forms and GitHub token shapes (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`,
-  `x-access-token:`). Records written by an older version (a legacy `state.json` or a per-sandbox file) are
+  stderr log lines, progress messages (also MCP progress notifications), errors, every MCP tool result (one
+  `redactedText` chokepoint, including `boat_sandbox_exec`, `boat_sandbox_list` and `boat_doctor`), CLI output,
+  errors from local `t3` subprocesses, and every state record. It strips userinfo from any `scheme://user[:pass]@host`
+  in the text (whatever characters the password has) and masks:
+  - `user:secret@host` scp forms and GitHub tokens (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`, `x-access-token:`);
+  - boat API keys (`boat_…`, older `box_…`) and `Authorization: <scheme> …` / `Bearer …` values;
+  - Anthropic keys and Claude OAuth tokens (`sk-ant-…`, the shape of `CLAUDE_CODE_OAUTH_TOKEN`) and OpenAI keys
+    (`sk-…`, `sk-proj-…`);
+  - `NAME=value` / `NAME: value` for credential-like env names (ending in `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`,
+    `_KEY`, …);
+  - T3 pairing credentials: `"credential"`/`"pairingCode"`/`"token"`-style JSON fields (the output of
+    `t3 auth pairing create --json`), `--pairing-code` arguments, `code=`/`token=` URL parameters, and the literal
+    pairing code in any error from a local `t3` subprocess;
+  - in structured values (tool JSON, state), the whole value of any credential-named key. Records written by an older version (a legacy `state.json` or a per-sandbox file) are
   cleaned on load and rewritten; the legacy file is removed after migration.
 - **Cleanup**: when setup fails, the boat delete is the first thing that runs, before any state write, progress
   callback or unlink. Progress callbacks can't throw into create, state writes in cleanup are best effort, and a

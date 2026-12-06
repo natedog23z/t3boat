@@ -1,0 +1,129 @@
+// MCP level: the compiled server (`dist/index.js`) over stdio, against a 127.0.0.1 boat mock. Tool results
+// that contain secrets (command output, echoed input, doctor output) come back redacted.
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { type Server, createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { SandboxManager } from "../src/sandboxes.ts";
+import { FakeBoat, FakeT3 } from "./helpers/fake-boat.ts";
+
+const server = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+
+const KEY = `boat_${"Mk4Nq8".repeat(6)}`;
+const OAT = `sk-ant-oat01-${"Hj5Kl6".repeat(10)}`;
+const OAI = `sk-proj-${"Vb3Nm4".repeat(8)}`;
+const GH = `ghp_${"A1b2C3d4".repeat(5)}`;
+const PAIR = "Pz8-Qx7-Rw6-PAIR";
+
+const SECRET_OUTPUT = [
+  `CLAUDE_CODE_OAUTH_TOKEN=${OAT}`,
+  `OPENAI_API_KEY=${OAI}`,
+  `remote: https://x-access-token:${GH}@github.com/natedog23z/t3boat.git`,
+  `{"credential":"${PAIR}","label":"t3boat t"}`,
+  `curl -H "Authorization: Bearer ${KEY}" https://boat.dev/api/v1/sandboxes`,
+].join("\n");
+
+const allSecrets = [KEY, OAT, OAI, GH, PAIR];
+const textOf = (r: any): string => (r.content as { type: string; text: string }[]).map((c) => c.text).join("\n");
+
+describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/index.js missing (run npm run build)" }, () => {
+  let http: Server;
+  let dir: string;
+  let client: Client;
+
+  before(async () => {
+    dir = mkdtempSync(join(tmpdir(), "t3boat-mcp-"));
+    // A managed sandbox record (keepAlive, so the reaper leaves it alone), written by the real manager.
+    const seed = new SandboxManager(new FakeBoat(), { t3: new FakeT3(), stateDir: dir, env: { T3BOAT_T3_VERSION: "0.0.0-test" } });
+    await seed.create({ name: "t", keepAlive: true });
+
+    http = createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        if (req.method === "POST" && req.url === "/sandboxes/sbx_1/commands") {
+          const cmd = JSON.parse(body || "{}").command ?? "";
+          // Only the test's own command returns secrets; reaper scans get an unreadable listing.
+          res.end(JSON.stringify(cmd === "print-secrets" ? { ok: true, exitCode: 0, stdout: SECRET_OUTPUT, stderr: `token ${OAT}` } : { ok: true, exitCode: 1, stdout: "", stderr: "" }));
+        } else if (req.url === "/ai-proxy") {
+          res.end(JSON.stringify({ ok: true, enabled: false, org: false, accountId: "usr_1" }));
+        } else if (req.url?.startsWith("/sandboxes/sbx_1")) {
+          res.end(JSON.stringify({ ok: true, sandbox: { id: "sbx_1", state: "ready" } }));
+        } else {
+          res.end(JSON.stringify({ ok: true, sandboxes: [], pageInfo: { hasMore: false } }));
+        }
+      });
+    });
+    await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [server],
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: dir,
+        BOAT_API_KEY: KEY,
+        BOAT_API_BASE: base,
+        T3BOAT_STATE_DIR: dir,
+        T3BOAT_SKIP_LINK: "1",
+        T3BOAT_T3_CLI: join(dir, "no-t3"),
+        T3BOAT_T3_HOME: join(dir, "t3home"),
+        T3BOAT_REAP_INTERVAL_SECONDS: "3600",
+      },
+      stderr: "ignore",
+    });
+    client = new Client({ name: "t3boat-test", version: "0.0.0" });
+    await client.connect(transport);
+  });
+
+  after(async () => {
+    await client?.close().catch(() => {});
+    await new Promise<void>((r) => http.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("lists boat_doctor", async () => {
+    const { tools } = await client.listTools();
+    assert.ok(tools.some((t) => t.name === "boat_doctor"));
+  });
+
+  it("boat_sandbox_exec output", async () => {
+    const r = await client.callTool({ name: "boat_sandbox_exec", arguments: { id: "sbx_1", command: "print-secrets" } });
+    const out = textOf(r);
+    assert.equal(r.isError, undefined, out);
+    for (const s of allSecrets) assert.ok(!out.includes(s), `leaked ${s.slice(0, 12)}…: ${out}`);
+    assert.match(out, /CLAUDE_CODE_OAUTH_TOKEN=\*\*\*/);
+    assert.match(out, /\\"credential\\":\\"\*\*\*\\"/);
+  });
+
+  it("errors that echo input", async () => {
+    const r = await client.callTool({ name: "boat_sandbox_exec", arguments: { id: OAT, command: "true" } });
+    const out = textOf(r);
+    assert.equal(r.isError, true);
+    assert.match(out, /no managed sandbox \*\*\*/);
+    assert.ok(!out.includes(OAT));
+  });
+
+  it("boat_sandbox_list", async () => {
+    const out = textOf(await client.callTool({ name: "boat_sandbox_list", arguments: { refresh: false } }));
+    assert.match(out, /sbx_1/);
+    for (const s of allSecrets) assert.ok(!out.includes(s));
+  });
+
+  it("boat_doctor fails clearly when the proxy is off, without printing the key", async () => {
+    const r = await client.callTool({ name: "boat_doctor", arguments: {} });
+    const out = textOf(r);
+    assert.equal(r.isError, true);
+    assert.match(out, /FAIL +aiProxy/);
+    assert.match(out, /boat ai proxy on/);
+    assert.ok(!out.includes(KEY));
+  });
+});

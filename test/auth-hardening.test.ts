@@ -1,0 +1,119 @@
+// No local credential forwarding: T3BOAT_FORWARD_ENV is ignored (one warning, name only), credential-like
+// env keys are rejected before any VM exists, and CLAUDE_CODE_OAUTH_TOKEN never reaches the VM.
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { assertNoCredentialEnv, isCredentialEnvKey } from "../src/guards.ts";
+import { FORWARD_ENV_WARNING, SandboxManager } from "../src/sandboxes.ts";
+import { FakeBoat, FakeT3, tempStateDir } from "./helpers/fake-boat.ts";
+
+const OAUTH = `sk-ant-oat01-${"Zq9".repeat(20)}`;
+const ANTHROPIC = `sk-ant-api03-${"Ab1".repeat(20)}`;
+const GH = `ghp_${"A1b2C3d4".repeat(5)}`;
+
+let state: ReturnType<typeof tempStateDir>;
+beforeEach(() => {
+  state = tempStateDir();
+});
+afterEach(() => state.cleanup());
+
+function setup(env: NodeJS.ProcessEnv = {}) {
+  const boat = new FakeBoat();
+  const warnings: string[] = [];
+  const manager = new SandboxManager(boat, {
+    t3: new FakeT3(),
+    stateDir: state.dir,
+    env: { T3BOAT_T3_VERSION: "0.0.0-test", ...env },
+    warn: (m) => warnings.push(m),
+  });
+  return { boat, manager, warnings };
+}
+
+/** Everything sent to the fake boat (create bodies, written files, commands) as one string. */
+const sentToBoat = (boat: FakeBoat) => JSON.stringify(boat.calls);
+const envFileWrites = (boat: FakeBoat) => boat.calls.filter((c) => c.method === "writeFile" && String(c.args[1]).endsWith("/env"));
+
+describe("T3BOAT_FORWARD_ENV", () => {
+  it("is ignored: no listed var reaches boat, and one warning names only the variable", async () => {
+    const { boat, manager, warnings } = setup({
+      T3BOAT_FORWARD_ENV: "CLAUDE_CODE_OAUTH_TOKEN,GH_TOKEN,FOO",
+      CLAUDE_CODE_OAUTH_TOKEN: OAUTH,
+      GH_TOKEN: GH,
+      FOO: "plain-value-xyz",
+    });
+    assert.deepEqual(warnings, [FORWARD_ENV_WARNING]);
+    for (const w of warnings) {
+      assert.ok(!w.includes(OAUTH) && !w.includes(GH) && !w.includes("plain-value-xyz"));
+      assert.match(w, /T3BOAT_FORWARD_ENV is set but ignored/);
+      assert.match(w, /AI credentials proxy/);
+    }
+    const s = await manager.create({ name: "t" });
+    assert.equal(s.phase, "ready");
+    assert.equal(boat.created[0]!.env, undefined);
+    assert.deepEqual(envFileWrites(boat), []);
+    const sent = sentToBoat(boat);
+    for (const secret of [OAUTH, GH, "plain-value-xyz"]) assert.ok(!sent.includes(secret), "forwarded value reached boat");
+  });
+
+  it("warns once per manager, not per create", async () => {
+    const { manager, warnings } = setup({ T3BOAT_FORWARD_ENV: "" });
+    await manager.create({ name: "a" });
+    await manager.create({ name: "b" });
+    assert.equal(warnings.length, 1);
+  });
+
+  it("no warning when unset", () => {
+    assert.deepEqual(setup().warnings, []);
+  });
+});
+
+describe("credential-like env keys", () => {
+  const bad = [
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_AUTH",
+    "CODEX_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "BOAT_API_KEY",
+    "NPM_TOKEN",
+    "MY_SECRET",
+    "DB_PASSWORD",
+    "STRIPE_KEY",
+    "aws_secret_access_key",
+    "github_token",
+  ];
+  for (const k of bad) it(`${k} is credential-like`, () => assert.equal(isCredentialEnvKey(k), true));
+  for (const k of ["FOO", "NODE_ENV", "PATH_PREFIX", "KEYBOARD", "LOG_LEVEL"]) {
+    it(`${k} is not`, () => assert.equal(isCredentialEnvKey(k), false));
+  }
+
+  it("assertNoCredentialEnv names keys, never values", () => {
+    assert.throws(
+      () => assertNoCredentialEnv({ CLAUDE_CODE_OAUTH_TOKEN: OAUTH, FOO: "x" }),
+      (e: Error) => /CLAUDE_CODE_OAUTH_TOKEN/.test(e.message) && !e.message.includes(OAUTH) && /AI credentials proxy/.test(e.message),
+    );
+  });
+
+  it("create rejects them before any boat call", async () => {
+    const { boat, manager } = setup();
+    await assert.rejects(
+      manager.create({ name: "t", env: { CLAUDE_CODE_OAUTH_TOKEN: OAUTH, ANTHROPIC_API_KEY: ANTHROPIC } }),
+      (e: Error) => /must not carry credentials/.test(e.message) && !e.message.includes(OAUTH) && !e.message.includes(ANTHROPIC),
+    );
+    assert.deepEqual(boat.calls, []);
+  });
+
+  it("plain env still reaches the VM env file, never CLAUDE_CODE_OAUTH_TOKEN", async () => {
+    const { boat, manager } = setup({ CLAUDE_CODE_OAUTH_TOKEN: OAUTH });
+    await manager.create({ name: "t", env: { FOO: "bar" } });
+    const writes = envFileWrites(boat);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0]!.args[2], "FOO='bar'\n");
+    assert.deepEqual(boat.created[0]!.env, { FOO: "bar" });
+    const sent = sentToBoat(boat);
+    assert.ok(!sent.includes("CLAUDE_CODE_OAUTH_TOKEN"));
+    assert.ok(!sent.includes(OAUTH));
+  });
+});

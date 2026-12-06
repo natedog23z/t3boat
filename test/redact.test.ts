@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { MASK, errorMessage, redact, redactDeep } from "../src/redact.ts";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MASK, errorMessage, redact, redactDeep, redactWith, redactedText } from "../src/redact.ts";
+import { LocalT3, secretArgs } from "../src/t3local.ts";
 
 const GHP = `ghp_${"A1b2C3d4".repeat(5)}`;
 const PAT = `github_pat_${"11ABCDEFG0_".repeat(4)}`;
@@ -45,5 +49,93 @@ describe("redact", () => {
   it("errorMessage redacts", () => {
     assert.equal(errorMessage(new Error(`boat 401: bad key ${GHP}`)), `boat 401: bad key ${MASK}`);
     assert.equal(errorMessage("https://a:b@h.example"), "https://h.example");
+  });
+});
+
+describe("redact: credential shapes (auth hardening)", () => {
+  const BOAT = `boat_${"Kx7pQ2".repeat(6)}`;
+  const BOX = `box_${"Zz9Yy8".repeat(5)}`;
+  const ANT = `sk-ant-api03-${"Ab1_Cd2-".repeat(8)}`;
+  const OAT = `sk-ant-oat01-${"Qw3Er4".repeat(10)}`;
+  const OAI = `sk-proj-${"Ty5Ui6".repeat(8)}`;
+  const OAI_OLD = `sk-${"Op7As8".repeat(8)}`;
+  const PAIR = "Xk2P-9fQz-77Lm";
+
+  const masked: [string, string, string][] = [
+    ["boat key", `boat 401 for key ${BOAT}`, `boat 401 for key ${MASK}`],
+    ["legacy box key", `key=${BOX}`, `key=${MASK}`],
+    ["Authorization: Bearer", `Authorization: Bearer ${BOAT}`, `Authorization: Bearer ${MASK}`],
+    ["Authorization: Bearer opaque", "authorization: Bearer abc.def-ghi_jkl", `authorization: Bearer ${MASK}`],
+    ["bare Bearer", "sent Bearer abcdefgh12345678 to boat", `sent Bearer ${MASK} to boat`],
+    ["Anthropic API key", `x ${ANT} y`, `x ${MASK} y`],
+    ["Claude OAuth token", `token ${OAT}`, `token ${MASK}`],
+    ["OpenAI project key", OAI, MASK],
+    ["OpenAI legacy key", `(${OAI_OLD})`, `(${MASK})`],
+    ["CLAUDE_CODE_OAUTH_TOKEN env line", "CLAUDE_CODE_OAUTH_TOKEN=whatever-shape-1", `CLAUDE_CODE_OAUTH_TOKEN=${MASK}`],
+    ["quoted env line", "export ANTHROPIC_API_KEY='abc def'", `export ANTHROPIC_API_KEY=${MASK}`],
+    ["GH_TOKEN env line", 'GH_TOKEN="abc"', `GH_TOKEN=${MASK}`],
+    ["BOAT_API_KEY env line", "BOAT_API_KEY: abc123", `BOAT_API_KEY: ${MASK}`],
+    ["custom secret env line", "DB_PASSWORD=hunter2 NODE_ENV=prod", `DB_PASSWORD=${MASK} NODE_ENV=prod`],
+    ["pairing JSON", `{"id":"p_1","credential":"${PAIR}","expiresAt":"2026-12-06T00:00:00Z"}`, `{"id":"p_1","credential":"${MASK}","expiresAt":"2026-12-06T00:00:00Z"}`],
+    ["pairing JSON (pretty)", `{\n  "pairingCode": "${PAIR}",\n  "label": "t3boat x"\n}`, `{\n  "pairingCode": "${MASK}",\n  "label": "t3boat x"\n}`],
+    ["pairing URL fragment", `open https://h.example/pair#token=${PAIR}`, `open https://h.example/pair#token=${MASK}`],
+    ["pairing URL query", `https://h.example/pair?code=${PAIR}&x=1`, `https://h.example/pair?code=${MASK}&x=1`],
+    ["--pairing-code arg", `t3 environment link https://h.example --pairing-code ${PAIR} --access auto`, `t3 environment link https://h.example --pairing-code ${MASK} --access auto`],
+    ["--pairing-code= arg", `--pairing-code=${PAIR}`, `--pairing-code=${MASK}`],
+  ];
+  for (const [name, input, want] of masked) it(`masks ${name}`, () => assert.equal(redact(input), want));
+
+  const keep = [
+    "boat_sandbox_configure",
+    "boat_sandbox_create failed",
+    "sandbox bx_aaaaaaaa is ready",
+    "T3BOAT_FORWARD_ENV is set but ignored",
+    "Authorization header missing",
+    "progress token expired",
+    "idempotencyKey reused",
+    "sk-short",
+  ];
+  for (const k of keep) it(`leaves ${JSON.stringify(k)}`, () => assert.equal(redact(k), k));
+
+  it("redactDeep masks values under credential-named keys", () => {
+    const v = redactDeep({ credential: "Xk2P-9fQz", nested: { apiKey: "a", accessToken: "b", GH_TOKEN: "c", pairing_code: "d" }, label: "keep", exitCode: 0 });
+    assert.deepEqual(v, { credential: MASK, nested: { apiKey: MASK, accessToken: MASK, GH_TOKEN: MASK, pairing_code: MASK }, label: "keep", exitCode: 0 });
+  });
+
+  it("redactWith masks literal secrets of unknown shape", () => {
+    assert.equal(redactWith(`error: pairing code ${PAIR} was already used`, [PAIR]), `error: pairing code ${MASK} was already used`);
+  });
+
+  it("redactedText covers strings and values", () => {
+    assert.equal(redactedText(`k ${BOAT}`), `k ${MASK}`);
+    assert.equal(redactedText({ stdout: `CLAUDE_CODE_OAUTH_TOKEN=${OAT}\n` }), JSON.stringify({ stdout: `CLAUDE_CODE_OAUTH_TOKEN=${MASK}\n` }, null, 2));
+  });
+});
+
+describe("t3local subprocess errors", () => {
+  it("never include the pairing code or credential output", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3boat-t3local-"));
+    const fake = join(dir, "t3");
+    // A fake `t3` that echoes its arguments and a pairing payload to stderr, then fails.
+    writeFileSync(fake, `#!/bin/sh\necho "refused: $*" >&2\necho '{"credential":"LEAKED-PAIR-1","token":"sk-ant-oat01-${"Q".repeat(30)}"}' >&2\nexit 3\n`);
+    chmodSync(fake, 0o755);
+    const prev = process.env.T3BOAT_T3_CLI;
+    process.env.T3BOAT_T3_CLI = fake;
+    try {
+      const t3 = new LocalT3();
+      const code = "S3cr3tPairCode";
+      await assert.rejects(t3.link("https://h.example", code, "auto"), (e: Error) => {
+        assert.match(e.message, /`t3 environment link` failed/);
+        assert.ok(!e.message.includes(code), e.message);
+        assert.ok(!e.message.includes("LEAKED-PAIR-1"), e.message);
+        assert.ok(!e.message.includes("QQQQQQQQQQ"), e.message);
+        return true;
+      });
+      assert.deepEqual(secretArgs(["environment", "link", "u", "--pairing-code", code, "--token=abc"]), [code, "abc"]);
+    } finally {
+      if (prev === undefined) delete process.env.T3BOAT_T3_CLI;
+      else process.env.T3BOAT_T3_CLI = prev;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -6,7 +6,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { BoatClient } from "./boat.ts";
 import { REF_RE, SHA_RE, SIZES } from "./guards.ts";
-import { errorMessage, redact, redactDeep } from "./redact.ts";
+import { formatDoctor, runDoctor } from "./doctor.ts";
+import { errorMessage, redact, redactedText } from "./redact.ts";
 import { type ManagedSandbox, SandboxManager } from "./sandboxes.ts";
 
 const log = (msg: string) => process.stderr.write(`[t3boat] ${redact(msg)}\n`);
@@ -17,7 +18,8 @@ if (!apiKey) {
   process.exit(1);
 }
 const intervalSeconds = Number(process.env.T3BOAT_REAP_INTERVAL_SECONDS ?? 60) || 60;
-const manager = new SandboxManager(new BoatClient(apiKey, process.env.BOAT_API_BASE), { reapIntervalSeconds: intervalSeconds });
+const boatClient = new BoatClient(apiKey, process.env.BOAT_API_BASE);
+const manager = new SandboxManager(boatClient, { reapIntervalSeconds: intervalSeconds, warn: log });
 
 function currentRepoOrigin(): string | undefined {
   try {
@@ -54,9 +56,9 @@ const summary = (s: ManagedSandbox) => ({
   error: s.error,
 });
 
-// Everything returned to the MCP client goes through the redactor.
+// Everything returned to the MCP client goes through the redactor (`redactedText` is the one chokepoint).
 const text = (value: unknown) => ({
-  content: [{ type: "text" as const, text: redact(typeof value === "string" ? value : JSON.stringify(redactDeep(value), null, 2)) }],
+  content: [{ type: "text" as const, text: redactedText(value) }],
 });
 const fail = (e: unknown) => ({ ...text(`Error: ${errorMessage(e)}`), isError: true });
 
@@ -234,6 +236,27 @@ server.registerTool(
   async ({ id, command, timeoutSeconds }) => {
     try {
       return text(await manager.exec(id, command, timeoutSeconds ?? 60));
+    } catch (e) {
+      return fail(e);
+    }
+  },
+);
+
+server.registerTool(
+  "boat_doctor",
+  {
+    title: "Check the t3boat setup",
+    description:
+      "Checks, without printing secrets: the boat key is set and accepted, boat's AI credentials proxy is on (so sandboxes never hold real AI keys), " +
+      "T3BOAT_FORWARD_ENV is not set, local T3 Code linking works, and the effective owner allowlist, size cap and TTL ceiling. " +
+      "Fails when the proxy is off or cannot be read.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  },
+  async () => {
+    try {
+      const report = await runDoctor({ boat: boatClient, t3: manager.t3, env: process.env });
+      return { ...text(`${formatDoctor(report)}\n\n${JSON.stringify(report, null, 2)}`), ...(report.ok ? {} : { isError: true }) };
     } catch (e) {
       return fail(e);
     }

@@ -7,8 +7,10 @@
 import { parseArgs } from "node:util";
 import { BoatClient } from "./boat.ts";
 import type { Size } from "./guards.ts";
-import { errorMessage, redact, redactDeep } from "./redact.ts";
+import { formatDoctor, runDoctor } from "./doctor.ts";
+import { errorMessage, redact, redactedText } from "./redact.ts";
 import { SandboxManager, validateMinutes } from "./sandboxes.ts";
+import { LocalT3 } from "./t3local.ts";
 
 /** A plain number of minutes ("30", "90.5"); anything else ("30m", "", "1e3") is rejected. */
 function parseMinutes(flag: string, value: string | undefined): number | undefined {
@@ -35,9 +37,25 @@ const { positionals, values } = parseArgs({
 const [cmd, ...rest] = positionals;
 // Everything printed goes through the redactor.
 const log = (m: string) => process.stderr.write(`[t3boat] ${redact(m)}\n`);
-const print = (v: unknown) => console.log(redact(JSON.stringify(redactDeep(v), null, 2)));
+const print = (v: unknown) => console.log(redactedText(v));
 
 const apiKey = process.env.BOAT_API_KEY;
+if (cmd === "doctor") {
+  // Runs without a key too, and never builds a SandboxManager (no state migration, no warnings twice).
+  try {
+    const report = await runDoctor({
+      boat: apiKey ? new BoatClient(apiKey, process.env.BOAT_API_BASE) : undefined,
+      t3: new LocalT3(),
+      env: process.env,
+    });
+    print(report);
+    process.stderr.write(`${redact(formatDoctor(report))}\n`);
+    process.exit(report.ok ? 0 : 1);
+  } catch (e) {
+    log(`doctor failed: ${errorMessage(e)}`);
+    process.exit(1);
+  }
+}
 if (!apiKey) {
   log("BOAT_API_KEY is not set");
   process.exit(1);
@@ -46,15 +64,6 @@ const m = new SandboxManager(new BoatClient(apiKey, process.env.BOAT_API_BASE));
 
 try {
   switch (cmd) {
-    case "doctor": {
-      const out: Record<string, unknown> = { t3Cli: m.t3.cli, t3Home: m.t3.home };
-      out.t3Version = await m.t3.version().catch((e) => `error: ${e.message}`);
-      out.linkedEnvironmentsEnabled = m.t3.linkedEnvironmentsEnabled();
-      out.links = await m.t3.list().catch((e) => `error: ${e.message}`);
-      out.boat = await m.boat.listSandboxes("t3boat=1").then((s) => `ok, ${s.length} labelled sandbox(es)`, (e) => `error: ${e.message}`);
-      print(out);
-      break;
-    }
     case "create": {
       // Parsed and range-checked before any VM is created.
       const minutes = {
