@@ -87,8 +87,11 @@ export const NO_REDIRECTS = "http.followRedirects=false";
  * Clones the repo (with the same origin URL as locally, so T3 matches the project by repository identity),
  * checks out `ref` and/or `expectedSha`, prints `T3BOAT_HEAD=<sha>` with the real HEAD, and registers the project.
  *
- * - An existing checkout at `dir` is reused only if its `origin` URL equals `repo`; otherwise the step fails
- *   with `T3BOAT_GUARD=origin-mismatch`.
+ * - An existing checkout at `dir` is reused only if its effective `origin` fetch and push URLs equal `repo`;
+ *   otherwise the step fails with `T3BOAT_GUARD=origin-mismatch`.
+ * - A fresh clone probes git's URL rewrite config (`url.*.insteadOf` / `pushInsteadOf`) before cloning and
+ *   verifies the cloned checkout's effective `origin` fetch and push URLs afterward; any rewrite or mismatch
+ *   fails closed with `T3BOAT_GUARD=origin-mismatch`.
  * - `ref` is resolved to a commit with `rev-parse --verify --end-of-options <ref>^{commit}` (remote branch first,
  *   then any local ref/tag/sha, then a fetch), and only that resolved commit is checked out, so a ref can never
  *   be read as a pathspec.
@@ -106,10 +109,28 @@ export function projectSetupCommand(
   // allowlisted URL clone a repo now owned by someone else. A redirect fails the step instead.
   const fetch = `git -c ${NO_REDIRECTS} -C ${sh(dir)} fetch --quiet`;
   const verify = (rev: string) => `${git} rev-parse --verify --quiet --end-of-options ${sh(`${rev}^{commit}`)}`;
+  // Verify the effective fetch and push origin URLs (git applies url.*.insteadOf / pushInsteadOf here).
+  const checkOrigin = (target: string) =>
+    `[ -d ${target}/.git ] &&` +
+    ` [ "$(git -C ${target} remote get-url origin 2>/dev/null)" = ${sh(repo)} ] &&` +
+    ` [ "$(git -C ${target} remote get-url --all origin 2>/dev/null)" = ${sh(repo)} ] &&` +
+    ` [ "$(git -C ${target} remote get-url --push --all origin 2>/dev/null)" = ${sh(repo)} ]`;
+  // Probe git's active config before cloning so url.*.insteadOf / pushInsteadOf cannot rewrite the clone URL
+  // (e.g. https -> ssh or another owner) while keeping credential helpers intact for private https repos.
+  const preCloneCheck =
+    `{ t3b_p=$(mktemp -d) && {` +
+    ` git init -q "$t3b_p" 2>/dev/null &&` +
+    ` git -C "$t3b_p" remote add origin ${sh(repo)} 2>/dev/null &&` +
+    ` ${checkOrigin('"$t3b_p"')};` +
+    ` t3b_ok=$?; rm -rf "$t3b_p"; [ "$t3b_ok" = 0 ]; } ||` +
+    ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: git config rewrites the requested repo URL" >&2; false; }; }`;
+  const postCloneCheck =
+    `{ ${checkOrigin(sh(dir))} ||` +
+    ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: cloned checkout origin does not match the requested repo" >&2; false; }; }`;
   const steps = [
     `export PATH="$HOME/.local/bin:$PATH"`,
     `{ if [ -e ${sh(dir)} ]; then` +
-      ` [ -d ${sh(dir)}/.git ] && [ "$(${git} remote get-url origin 2>/dev/null)" = ${sh(repo)} ] ||` +
+      ` ${checkOrigin(sh(dir))} ||` +
       ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: checkout dir exists and its origin is not the requested repo" >&2; false; };` +
       // A checkout restored from a snapshot is as old as the bake: fetch every branch and tag first, so a
       // branch ref resolves to today's remote tip (not the baked one) and a newer pinned commit is present.
@@ -117,7 +138,7 @@ export function projectSetupCommand(
         ? ` ${fetch} --prune --tags origin '+refs/heads/*:refs/remotes/origin/*' ||` +
           ` { echo "t3boat: fetching the restored checkout failed" >&2; false; };`
         : "") +
-      ` else git -c ${NO_REDIRECTS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)}; fi; }`,
+      ` else ${preCloneCheck} && git -c ${NO_REDIRECTS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)} && ${postCloneCheck}; fi; }`,
   ];
   if (ref) {
     // A branch name gets a local branch at the remote tip; anything else is checked out detached.

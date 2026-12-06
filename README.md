@@ -175,10 +175,14 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   across every server on the state dir, and only by the one process holding `<stateDir>/gc.lock` (a pass that
   finds it held skips). The lock has live-owner semantics: it is taken over only when its holder's pid is dead
   (same host) or it has not been refreshed for 6 hours; the holder refreshes it before every sandbox and again
-  immediately before each DELETE (checking both its token on disk and that the 6-hour stale window has not elapsed).
-  A stalled holder that loses or expires its lock aborts without mutating state, sending DELETE, logging a deletion,
-  or counting it. It decides from boat's state and the record's age only (no thread scan), and **only ever DELETEs a
-  sandbox boat reports `archived` at that moment**:
+  immediately before each DELETE (checking both its token on disk and that the 6-hour stale window has not elapsed),
+  and re-checks after each await so a holder that detects it lost or expired its lock stops without forgetting,
+  logging or counting the deletion. **Known residual risk:** two narrow file-lock races remain, and both only matter
+  after a 6-hour stall: (1) a pause between `refresh()` and sending `DELETE` can let a replacement take over before
+  `DELETE` lands, and (2) `refresh()`'s check-then-rename can race a concurrent takeover right at the 6-hour boundary.
+  Both are accepted residual risk because the sandbox was already eligible and `DELETE` is idempotent. It decides
+  from boat's state and the record's age only (no thread scan), and **only ever DELETEs a sandbox boat reports
+  `archived` at that moment**:
   - `parked` for longer than `T3BOAT_PARKED_GC_HOURS` (default 24): DELETE only when boat's `stoppedAt` on
     **both** GC reads equals the pinned one, at least the grace has passed since `parkedAt` (this manager's first
     sight of the park) **and** since `stoppedAt`. A pass that has to record anything (a new park, a pin) never
@@ -544,8 +548,9 @@ manage each other's sandboxes without overwriting each other's records:
   `destroying` stays decided.
 - **GC lock and stamps.** `<stateDir>/gc.lock` (one GC pass at a time; taken without waiting; refreshed by its
   holder before every sandbox and immediately before each DELETE, taken over only from a dead pid or after 6 h
-  without a refresh; a holder whose token was replaced or aged past 6 h aborts without deleting or counting),
-  `gc.json` (when the last pass ran), `starts.json` + `starts.lock` (the shared start-pacing log).
+  without a refresh; a holder that detects its token was replaced or aged past 6 h stops without forgetting or
+  counting — see *Known residual risk* above), `gc.json` (when the last pass ran), `starts.json` + `starts.lock`
+  (the shared start-pacing log).
 - **Legacy migration.** A `state.json` from an older version is migrated once: one process claims it with an
   atomic rename, writes each record (sanitized, see *Redaction*) unless the id already has a record or a
   tombstone, and removes the legacy file. If a write fails, only the rows not yet written are put back for a

@@ -2,7 +2,7 @@
 // how refs resolve on disk: a tracked path can never pass as a ref, reused dirs are checked, etc.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -16,6 +16,7 @@ const gitEnv = {
   GIT_COMMITTER_EMAIL: "test@example.invalid",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_TERMINAL_PROMPT: "0",
+  GIT_SSH_COMMAND: "false",
 };
 
 let root: string;
@@ -32,9 +33,9 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 /** Runs the setup command minus the final `t3 project add` (not installed here). */
-function run(repo: string, ref?: string, sha?: string, dir = join(root, `ws${++n}`)) {
+function run(repo: string, ref?: string, sha?: string, dir = join(root, `ws${++n}`), customHome = home) {
   const cmd = projectSetupCommand(repo, ref, dir, sha).replace(/ && \{ t3 project add .*$/, "");
-  const r = spawnSync("bash", ["-c", cmd], { env: { ...gitEnv, HOME: home }, encoding: "utf8" });
+  const r = spawnSync("bash", ["-c", cmd], { env: { ...gitEnv, HOME: customHome }, encoding: "utf8" });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, dir, head: parseHeadSha(r.stdout), guard: parseGuardFailure(r.stdout) };
 }
 
@@ -131,5 +132,57 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     const r = run(origin, undefined, undefined, dir);
     assert.notEqual(r.status, 0);
     assert.equal(r.guard, "origin-mismatch");
+  });
+
+  it("blocks fresh clone when global url.*.insteadOf rewrites an https repo URL to another repo", () => {
+    const h = join(root, `home-insteadof-${++n}`);
+    mkdirSync(h);
+    const approvedHttps = "https://github.com/natedog23z/t3boat.git";
+    writeFileSync(join(h, ".gitconfig"), `[url "${other}"]\n\tinsteadOf = ${approvedHttps}\n`);
+    const dir = join(root, `ws-insteadof-${++n}`);
+    const r = run(approvedHttps, undefined, undefined, dir, h);
+    assert.notEqual(r.status, 0, "clone must fail closed when insteadOf rewrites the approved https URL");
+    assert.equal(r.guard, "origin-mismatch");
+    assert.equal(r.head, undefined);
+    assert.equal(existsSync(dir), false, "rewritten repo must not be cloned");
+  });
+
+  it("blocks fresh clone when global url.*.insteadOf rewrites https to ssh", () => {
+    const h = join(root, `home-ssh-insteadof-${++n}`);
+    mkdirSync(h);
+    writeFileSync(join(h, ".gitconfig"), `[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n`);
+    const dir = join(root, `ws-ssh-insteadof-${++n}`);
+    const r = run("https://github.com/natedog23z/t3boat.git", undefined, undefined, dir, h);
+    assert.notEqual(r.status, 0);
+    assert.equal(r.guard, "origin-mismatch");
+    assert.equal(r.head, undefined);
+    assert.equal(existsSync(dir), false);
+  });
+
+  it("blocks fresh clone when global url.*.pushInsteadOf rewrites the repo URL", () => {
+    const h = join(root, `home-pushinsteadof-${++n}`);
+    mkdirSync(h);
+    writeFileSync(join(h, ".gitconfig"), `[url "${other}"]\n\tpushInsteadOf = ${origin}\n`);
+    const dir = join(root, `ws-pushinsteadof-${++n}`);
+    const r = run(origin, undefined, undefined, dir, h);
+    assert.notEqual(r.status, 0, "clone must fail closed when pushInsteadOf rewrites the URL");
+    assert.equal(r.guard, "origin-mismatch");
+    assert.equal(r.head, undefined);
+    assert.equal(existsSync(dir), false);
+  });
+
+  it("blocks reused checkout when url.*.insteadOf or pushInsteadOf rewrites its effective origin", () => {
+    const dir = join(root, `reuse-insteadof-${++n}`);
+    const first = run(origin, undefined, undefined, dir);
+    assert.equal(first.status, 0, first.stderr);
+    for (const key of ["insteadOf", "pushInsteadOf"]) {
+      const h = join(root, `home-reuse-${key}-${++n}`);
+      mkdirSync(h);
+      writeFileSync(join(h, ".gitconfig"), `[url "${other}"]\n\t${key} = ${origin}\n`);
+      const r = run(origin, "feat", undefined, dir, h);
+      assert.notEqual(r.status, 0, `reused checkout must fail when ${key} rewrites origin`);
+      assert.equal(r.guard, "origin-mismatch");
+      assert.equal(r.head, undefined);
+    }
   });
 });

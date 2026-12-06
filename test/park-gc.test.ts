@@ -1973,4 +1973,68 @@ describe("issue #7: stale GC owner re-checks lock token before each delete", () 
     assert.ok(!log1.logs.some((l) => /^deleted box-two:/.test(l)), log1.logs.join("\n"));
     assert.ok(log2.logs.some((l) => /^deleted box-two:/.test(l)), log2.logs.join("\n"));
   });
+
+  it("stale owner that loses the lock during unlink does not forget, count, or log a deletion", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const s = await oldParked(m1, boat, "stale-unlink");
+
+    let releaseUnlink!: () => void;
+    const stallUnlink = new Promise<void>((r) => (releaseUnlink = r));
+    let enteredUnlink!: () => void;
+    const atUnlink = new Promise<void>((r) => (enteredUnlink = r));
+    t3.unlink = async () => {
+      enteredUnlink();
+      await stallUnlink;
+    };
+
+    const log1 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atUnlink;
+    // Lock ages past 6h and another owner takes over gc.lock while m1 is stalled in unlink.
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    writeFileSync(join(state.dir, "gc.lock"), JSON.stringify({ pid: process.pid, token: "replacement", at: Date.now() }));
+    releaseUnlink();
+    const c1 = await p1;
+
+    assert.equal(c1, 0, "stale owner must not count a deletion after losing the lock during unlink");
+    assert.equal(records().length, 1, "stale owner must not call forget() after losing the lock during unlink");
+    assert.equal(records()[0]!.sandboxId, s.sandboxId);
+    assert.ok(!log1.logs.some((l) => /^deleted /.test(l)), log1.logs.join("\n"));
+    assert.ok(log1.logs.some((l) => /GC lock was lost while unlinking/.test(l)), log1.logs.join("\n"));
+  });
+
+  it("stale owner whose unlink fails after losing the lock does not count or log a deletion", async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const boat = new FakeBoat();
+    const t3 = new FakeT3();
+    const m1 = manager(boat, {}, t3);
+    const s = await oldParked(m1, boat, "stale-unlink-err");
+
+    let releaseUnlink!: () => void;
+    const stallUnlink = new Promise<void>((r) => (releaseUnlink = r));
+    let enteredUnlink!: () => void;
+    const atUnlink = new Promise<void>((r) => (enteredUnlink = r));
+    t3.unlink = async () => {
+      enteredUnlink();
+      await stallUnlink;
+      throw new Error("t3 busy");
+    };
+
+    const log1 = collect();
+    const p1 = m1.gc(log1.log, { force: true });
+    await atUnlink;
+    mock.timers.tick(GC_LOCK_STALE_MS + MIN);
+    writeFileSync(join(state.dir, "gc.lock"), JSON.stringify({ pid: process.pid, token: "replacement", at: Date.now() }));
+    releaseUnlink();
+    const c1 = await p1;
+
+    assert.equal(c1, 0, "stale owner must not count after losing the lock during a failed unlink");
+    assert.equal(records().length, 1);
+    assert.equal(records()[0]!.sandboxId, s.sandboxId);
+    assert.ok(!log1.logs.some((l) => /^deleted /.test(l)), log1.logs.join("\n"));
+    assert.ok(log1.logs.some((l) => /GC lock was lost while unlinking/.test(l)), log1.logs.join("\n"));
+  });
 });

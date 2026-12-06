@@ -2532,9 +2532,17 @@ export class SandboxManager {
       try {
         await this.t3.unlink(s.environmentId);
       } catch (e) {
+        if (!lock.held()) {
+          say(`GC lock was lost while unlinking ${s.name}; not counting`);
+          return false;
+        }
         // The VM is gone; the record stays "destroying" and the next pass (boat 404) retries the unlink.
         say(`deleted ${s.name}, but unlinking ${s.environmentId} failed (retrying next pass): ${errorMessage(e)}`);
         return true;
+      }
+      if (!lock.held()) {
+        say(`GC lock was lost while unlinking ${s.name}; not forgetting or counting`);
+        return false;
       }
     }
     this.forget(s);

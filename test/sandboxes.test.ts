@@ -439,6 +439,13 @@ describe("projectSetupCommand", () => {
     assert.match(cmd, new RegExp(`fetch --quiet origin '${SHA}'`));
     assert.match(cmd, /echo "T3BOAT_HEAD=\$\(git -C '\/home\/user\/t3boat' rev-parse HEAD\)"/);
   });
+  it("verifies effective origin in the fresh-clone path before and after cloning", () => {
+    const cmd = projectSetupCommand(REPO, "main", "/home/user/t3boat", SHA);
+    const cloneIdx = cmd.indexOf("clone --quiet");
+    assert.ok(cloneIdx > 0);
+    const afterClone = cmd.slice(cloneIdx);
+    assert.match(afterClone, /remote get-url origin.*remote get-url --push --all origin.*T3BOAT_GUARD=origin-mismatch/);
+  });
   it("never follows redirects on clone or any fetch", () => {
     const cmd = projectSetupCommand(REPO, "feature/x", "/home/user/t3boat", SHA);
     const network = cmd.match(/git [^;&|]*?\b(clone|fetch)\b/g) ?? [];
