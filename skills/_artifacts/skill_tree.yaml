@@ -13,15 +13,20 @@ skills:
         path: skills/orchestrate-boat-sandboxes/SKILL.md,
         description: "Use when a T3 Code orchestrator thread should run subagent work on
           a boat.dev cloud sandbox instead of this machine, through the t3boat
-          MCP tools: booting a sandbox, delegating tasks to it with
-          delegate_task, running several tasks on one sandbox, and deleting it
-          when the work is done. Not for subagents that can run locally, and not
-          for driving boat.dev directly without T3 Code.\n",
+          MCP tools: booting a sandbox at an exact commit, delegating tasks to
+          it with delegate_task, running several tasks on one sandbox, keeping
+          it up while waiting on the user, resuming a parked sandbox, baking a
+          snapshot for faster boots, and deleting it when the work is done. Not
+          for subagents that can run locally, and not for driving boat.dev
+          directly without T3 Code.\n",
         sources:
           [
             trevize-dev/t3boat:src/index.ts,
             trevize-dev/t3boat:src/sandboxes.ts,
-            trevize-dev/t3boat:src/bootstrap.ts
+            trevize-dev/t3boat:src/bootstrap.ts,
+            trevize-dev/t3boat:src/guards.ts,
+            trevize-dev/t3boat:src/golden.ts,
+            trevize-dev/t3boat:src/pacing.ts
           ],
         requires: [],
         purpose: "Teach an orchestrating agent the t3boat lifecycle
@@ -30,5 +35,7 @@ skills:
           cloud environment.\n"
       }
   ]
+review:
+  ignore: [ LICENSE, NOTICE, tsconfig.json, .github/workflows/** ]
 distribution:
   mode: none

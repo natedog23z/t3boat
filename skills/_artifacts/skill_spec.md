@@ -16,6 +16,17 @@ in the README, not in skills.
   three tasks; no new skill. The skill's other stale lines (idle deletion, `idleMinutes`)
   stay tracked in issue #2.
 
+- **0.1.0, update (issue #2, after the epic's slices).** Rewrote the skill from the code
+  at `main` f179dc0 (commit guard, owner allowlist, size cap, credential-free env,
+  TTL reaper and parking, GC, start pacing, golden boot and resume, doctor). Removed the
+  stale idle-deletion guidance (`idleMinutes` is deprecated and does nothing; idle
+  sandboxes park at their TTL and are deleted by the GC after 24 h). New tasks: boot at
+  an exact commit, keep a sandbox up while waiting on the user, resume a parked sandbox,
+  bake a snapshot. Same single skill. Added `src/guards.ts`, `src/golden.ts` and
+  `src/pacing.ts` to its sources. Added `test/skill-doc.test.ts`: it checks that the
+  tools the skill names exist and that the defaults it states match the source; it
+  passes on the new skill and fails 3 of 5 checks on the old one.
+
 ## Decisions
 
 - **One skill.** The tool surface is five MCP tools with one lifecycle; splitting it would
@@ -31,9 +42,23 @@ in the README, not in skills.
   #13's credential-forwarding fallback was rejected because it would loosen that
   isolation). The skill tells the agent to preflight the repo on the Boat environment.
 
+- **Operator setup stays out of the skill (issue #2).** `boat_doctor`, the CLI
+  (`src/cli.ts`), redaction (`src/redact.ts`), state files (`src/state.ts`), local T3
+  linking (`src/t3local.ts`) and boat HTTP calls (`src/boat.ts`) are for whoever installs
+  t3boat; they are documented in the README. The skill names `boat_doctor` only as a
+  diagnostic step.
+- **Review ignore list (issue #2).** `LICENSE`, `NOTICE`, `tsconfig.json` and the CI
+  workflow change no agent-facing behavior, so `skill_tree.yaml` ignores them for review.
+  Tests stay reviewable: they are evidence of behavior changes.
+- **Size cap and allowlist are user settings.** The skill tells the agent to report an
+  owner or size refusal, not work around it.
+
 ## Source evidence
 
-- Lifecycle, idle and TTL defaults, `projectId` capture: `src/sandboxes.ts`.
+- Lifecycle, TTL renewal, parking, the UNKNOWN ceiling, GC grace and their defaults,
+  `projectId` capture, resume: `src/sandboxes.ts`.
+- Owner allowlist, ssh rejection, size cap and boat machine names, commit-guard errors:
+  `src/guards.ts`. Start pacing: `src/pacing.ts`. Snapshots and keep count: `src/golden.ts`.
 - Tool names, parameters and descriptions: `src/index.ts`.
 - Repo checkout, origin spellings and the `repo-not-on-boat-env` guard:
   `projectSetupCommand` in `src/bootstrap.ts`, `githubOriginForms` and
@@ -46,4 +71,9 @@ in the README, not in skills.
 ## Remaining work
 
 - Executable task checks: needs a boat account and a T3 Code with linked environments in CI.
-- Revisit when sleep/resume or lifetime extension is added (see README known limits).
+- Sleep/resume and lifetime extension shipped (golden boot, park/GC slices) and are now
+  covered.
+- Decide whether to cover accounts without boat's AI credentials proxy (the `env`
+  description and `boat_doctor` assume the proxy is on).
+- Discovery checks for the revised description were not run (no isolated consumer
+  session with Intent setup available here).

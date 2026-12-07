@@ -17,9 +17,27 @@ skills:
             Boot a sandbox and delegate a task to it,
             Preflight a repo on the Boat environment before booting,
             Run several tasks in parallel on one sandbox,
-            Clean up a sandbox when the work is done
+            Clean up a sandbox when the work is done,
+            Boot at an exact commit (expectedSha) for review,
+            Keep a sandbox up while a thread waits on the user,
+            Resume a parked sandbox,
+            Bake a snapshot for faster boots
           ],
-        covers: []
+        covers:
+          [
+            boat_sandbox_create,
+            boat_sandbox_destroy,
+            boat_sandbox_resume,
+            boat_sandbox_list,
+            boat_sandbox_configure,
+            boat_sandbox_exec,
+            boat_bake,
+            boat_doctor
+          ]
       }
   ]
-gaps: []
+gaps:
+  - Fresh-consumer task runs are not automated; they need a boat account and a T3 Code
+    with linked environments.
+  - Plans without boat's AI credentials proxy (new accounts below boat's top plan) are not
+    covered by the skill; boat_doctor fails with an admin key when the proxy is off.
