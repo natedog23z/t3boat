@@ -15,6 +15,8 @@ export interface FakeBoatOptions {
   cloneExitCode?: number;
   /** Replaces the clone step's whole stdout. */
   cloneStdout?: string;
+  /** The clone step's stderr (default empty). */
+  cloneStderr?: string;
   /** Exit code of install.sh (non-zero = a non-guard setup failure). */
   installExitCode?: number;
 }
@@ -128,7 +130,7 @@ export class FakeBoat implements BoatApi {
       return {
         exitCode: this.opts.cloneExitCode ?? 0,
         stdout: this.opts.cloneStdout ?? `${HEAD_MARKER}${head}\nAdded project 11111111-2222-3333-4444-555555555555 (repo) at /home/user/repo.\n`,
-        stderr: "",
+        stderr: this.opts.cloneStderr ?? "",
       };
     }
     if (command.includes("auth pairing create")) return { exitCode: 0, stdout: '{"credential":"PAIRCODE"}', stderr: "" };
