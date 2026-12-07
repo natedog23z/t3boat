@@ -78,8 +78,8 @@ boat env add-repo <env> <owner>/<repo>
 Boat then clones it into `/home/user/<repo>` with an `https://github.com/<owner>/<repo>.git` origin and its own
 credential helper. t3boat reuses that checkout (`https://github.com/<owner>/<repo>`, with or without `.git` or a
 trailing slash, names the same repo), verifies the origin and checks out and verifies the exact commit
-(`expectedSha`). Pass the environment as `boatEnvironment` (a plain name of `[A-Za-z0-9._-]`; other names are
-shown as `<env>` in error messages). The checkout dir is `/home/user/<repo name>` taken from the URL you pass
+(`expectedSha`). Pass the environment as `boatEnvironment`. Error messages show it only when it is a plain name
+(a letter or digit, then up to 99 of `[A-Za-z0-9._-]`); any other name is shown as `<env>`. The checkout dir is `/home/user/<repo name>` taken from the URL you pass
 (`.git` and a trailing slash dropped): the path is case-sensitive, so spell the repo name in its real case.
 
 - **Private repos need Boat's clone.** t3boat runs git with global/system config off and credential prompts off,
@@ -90,9 +90,13 @@ shown as `<env>` in error messages). The checkout dir is `/home/user/<repo name>
   `boatEnvironment`). The sandbox is deleted, as for every commit-guard failure.
 - **Public repos may fall back** to t3boat's unauthenticated clone (same hardened git: no redirects, no
   global/system config, origin and exact-commit checks), so they work without the preflight. That fallback is
-  really unauthenticated: every clone/fetch t3boat runs resets credential helpers (`-c credential.helper=`, which
-  also drops a helper in Boat's repo-local config), the askpass program and extra HTTP headers, unsets
-  `GIT_ASKPASS`/`SSH_ASKPASS`, and for https runs with `HOME` pointing nowhere (no `~/.netrc`). Adding them to the
+  really unauthenticated. A fetch into an existing checkout runs from a pristine, empty scratch git dir
+  (`GIT_DIR` is a temp dir; `GIT_OBJECT_DIRECTORY` writes the objects into the checkout) against the requested URL,
+  so none of Boat's repo-local config applies: no credential helper, `http.<url>.extraHeader`,
+  `http.<url>.followRedirects`, `remote.origin.*` or include, URL-scoped or not. The remote-tracking branches and
+  tags are copied back afterwards. Every clone/fetch t3boat runs also resets credential helpers, the askpass program
+  and extra HTTP headers on the command line, unsets `GIT_ASKPASS`/`SSH_ASKPASS`, and for https runs with `HOME`
+  pointing nowhere (no `~/.netrc`). Adding them to the
   environment is still faster and preferred.
 
 t3boat does not forward credentials (for example a `credential.helper` from your global git config) into its git:

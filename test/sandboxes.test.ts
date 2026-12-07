@@ -522,7 +522,7 @@ describe("projectSetupCommand", () => {
       /HOME=\/nonexistent\/t3boat git -c http\.followRedirects=false -c credential\.helper= -c core\.askPass= -c http\.extraHeader= clone --quiet -c http\.followRedirects=false -- 'https:\/\/github.com\/natedog23z\/t3boat.git' '\/home\/user\/t3boat'/,
     );
     assert.match(cmd, /remote get-url \$2 origin/);
-    assert.match(cmd, new RegExp(`fetch --quiet origin '${SHA}'`));
+    assert.match(cmd, new RegExp(`fetch --quiet 'https://github.com/natedog23z/t3boat.git' '${SHA}'`));
     assert.match(cmd, /echo "T3BOAT_HEAD=\$\(git -C '\/home\/user\/t3boat' rev-parse HEAD\)"/);
   });
   it("disables system/global git config and verifies effective origin after cloning", () => {

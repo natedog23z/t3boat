@@ -343,10 +343,34 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
       ["blank push url", (d) => git(d, "config", "--add", "remote.origin.pushurl", "")],
     ];
     for (const [name, setup] of cases) {
-      const r = run("https://github.com/natedog23z/t3boat", undefined, c.a, precloned(ok, setup));
+      const dir = precloned(ok, setup);
+      // Some git versions ignore an empty pushurl entirely (the push URL is then the valid fetch URL): harmless.
+      const push = spawnSync("git", ["-C", dir, "remote", "get-url", "--push", "--all", "origin"], { env: gitEnv, encoding: "utf8" }).stdout;
+      if (name === "blank push url" && push === `${ok}\n`) continue;
+      const r = run("https://github.com/natedog23z/t3boat", undefined, c.a, dir);
       assert.equal(r.guard, "origin-mismatch", name);
       assert.equal(r.head, undefined, name);
     }
+  });
+
+  it("fetches a commit the pre-clone lacks through the scratch dir, and checks it out", () => {
+    const dir = join(root, `preclone-new-${++n}`);
+    git(root, "clone", "-q", origin, dir);
+    // origin moves on after the pre-clone
+    git(origin, "checkout", "-q", "feat");
+    writeFileSync(join(origin, "new.txt"), `new ${n}\n`);
+    git(origin, "add", "new.txt");
+    git(origin, "commit", "-q", "-m", "new");
+    const fresh = git(origin, "rev-parse", "HEAD");
+    git(origin, "checkout", "-q", "main");
+    const r = run(origin, undefined, fresh, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.head, fresh);
+    // and a branch name that only exists on the remote now
+    git(origin, "branch", `late-${n}`, fresh);
+    const b = run(origin, `late-${n}`, undefined, dir);
+    assert.equal(b.status, 0, b.stderr);
+    assert.equal(b.head, fresh);
   });
 
   it("QA r1: a repo named <x>.git is not the same as <x> (shell agrees with normalizeGitHubHttpsUrl)", () => {
@@ -391,7 +415,8 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
       server = createServer((req, res) => {
         hits.push(`${req.method} ${req.url}`);
         if (req.headers.authorization !== undefined || req.headers["x-t3boat-secret"] !== undefined) authSeen.push(String(req.url));
-        if (req.url?.startsWith("/private/")) res.writeHead(401, { "WWW-Authenticate": 'Basic realm="GitHub"' }).end();
+        if (req.url?.startsWith("/moved/")) res.writeHead(307, { Location: `${base}/evil${req.url.slice("/moved".length)}` }).end();
+        else if (req.url?.startsWith("/private/")) res.writeHead(401, { "WWW-Authenticate": 'Basic realm="GitHub"' }).end();
         else res.writeHead(404).end();
       });
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -487,6 +512,44 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
       const refresh = await runAsync(url, "main", c.a, dir, credEnv, { refresh: true });
       assert.equal(refresh.guard, "repo-not-on-boat-env");
       assert.deepEqual(authSeen.slice(before), [], "no credential or extra header may reach the remote");
+    });
+
+    it("QA r2: URL-scoped http.<url>.extraHeader and credential.<url>.helper in the pre-clone are never used", async () => {
+      const url = `${base}/private/repo.git`;
+      const dir = precloned(url, (d) => {
+        for (const scope of [url, `${base}/`, `${base}/private/`]) {
+          git(d, "config", "--add", `http.${scope}.extraHeader`, "X-T3boat-Secret: dummy");
+          git(d, "config", "--add", `credential.${scope}.helper`, `!f() { echo username=dummy; echo password=dummy; }; f`);
+        }
+        git(d, "config", "include.path", join(d, ".git", "extra.config"));
+        writeFileSync(join(d, ".git", "extra.config"), `[http "${url}"]\n\textraHeader = Authorization: Basic ZHVtbXk6ZHVtbXk=\n`);
+      });
+      const before = authSeen.length;
+      const fetch = await runAsync(url, "not-here", "1".repeat(40), dir);
+      assert.equal(fetch.guard, "repo-not-on-boat-env");
+      const refresh = await runAsync(url, "main", c.a, dir, {}, { refresh: true });
+      assert.equal(refresh.guard, "repo-not-on-boat-env");
+      const refreshDefault = await runAsync(url, undefined, undefined, dir, {}, { refresh: true });
+      assert.equal(refreshDefault.guard, "repo-not-on-boat-env");
+      assert.deepEqual(authSeen.slice(before), [], "no credential or extra header may reach the remote");
+    });
+
+    it("QA r2: a URL-scoped http.<url>.followRedirects=true in the pre-clone cannot re-enable redirects", async () => {
+      const url = `${base}/moved/repo.git`;
+      const dir = precloned(url, (d) => {
+        git(d, "config", `http.${url}.followRedirects`, "true");
+        git(d, "config", `http.${base}/.followRedirects`, "true");
+      });
+      const before = hits.length;
+      for (const [ref, sha, opts] of [["main", c.a, { refresh: true }], [undefined, "1".repeat(40), {}], [undefined, undefined, { refresh: true }]] as const) {
+        const r = await runAsync(url, ref, sha, dir, {}, opts);
+        assert.notEqual(r.status, 0);
+        assert.equal(r.guard, "repo-not-on-boat-env");
+        assert.equal(r.head, undefined);
+      }
+      const evil = hits.slice(before).filter((h) => h.includes("/evil/"));
+      assert.deepEqual(evil, [], "the redirect target must never be contacted");
+      assert.ok(hits.slice(before).some((h) => h.includes("/moved/")), "the origin itself was asked");
     });
 
     it("an origin mismatch is reported before any fetch (refresh never runs on a foreign checkout)", async () => {
