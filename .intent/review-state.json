@@ -3,36 +3,42 @@
   "baseline": "b33cc2277a6bb20d1e9e386be5b90ed76ffeca24",
   "items": {
     "skill:skills/orchestrate-boat-sandboxes/SKILL.md": {
-      "fingerprint": "b3729a153e6743b7d8ea99cc9d6d5bcdd2d60b8fdb9db0a19841e39b2599b41b",
+      "fingerprint": "1fbbbb17cd1ba77617d1aa8505afd9f44e14c03fcc6a6a376c9ca18bbe831a79",
       "snapshot": {
-        "skills/orchestrate-boat-sandboxes/SKILL.md": "0f94e55a9be62cbf5d711826423a37fdaa0965ef425fa918c297fa3c0a7d913e",
-        "src/bootstrap.ts": "401be8e907e4c52ffbda24fe8063bb829364be7e82c3b4583602ee0b4305ad0c",
-        "src/index.ts": "6037e4a9dd202d724e9e4913be047ec2e3919ed5d245046f0eb6ab0207956315",
-        "src/sandboxes.ts": "1ffd1d7704d40af209366aa0ea25d1ab05505f6a15922d1b1cc98a48ae2822e0"
+        "skills/orchestrate-boat-sandboxes/SKILL.md": "5593f43edb77c5ef18ad4cf905843019d44c417bd001202e67840358247e4a2d",
+        "src/bootstrap.ts": "e436079137755d536446148c40b8b6ec398297365edd3e48ca2ae073b2ad4a0e",
+        "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
+        "src/guards.ts": "81cdab0a00fbb370455677921cc8e18e2b8cc303395509e5be9215b6228865fa",
+        "src/index.ts": "ab92c50e94a98b15200248f5e410eb9fb5eabf433882f51595d8c9a65df75329",
+        "src/pacing.ts": "0a9b113507544e88f8d43c493879add23386aeffd7d418ef4b5672589993b024",
+        "src/sandboxes.ts": "68029bb396d68ecd19c5d5f2370da8e1cbcbb70f2a4264b7dcd22a369f731e20"
       },
-      "head": "366c62bb4b19690d1fb3c58bf777d981497156dd",
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
       "outcome": "updated",
-      "reason": "Renamed the npm package to t3code-boat (npm rejected t3boat); guidance unchanged.",
+      "reason": "Rewrote the skill from the current source: idle sandboxes now park at their TTL and are deleted by the GC (idleMinutes is a no-op), TTL renews while busy or waiting up to the ceiling, plus resume, bake, owner allowlist, size cap, credential-free env, start pacing and commit-guard failures. Added guards/golden/pacing to sources.",
       "evidence": [
-        "Changed: skills/orchestrate-boat-sandboxes/SKILL.md at 366c62bb4b19690d1fb3c58bf777d981497156dd"
+        "Source at main f179dc0: src/index.ts tool definitions and MCP instructions, src/sandboxes.ts defaults (TTL 30, ceiling 480, UNKNOWN 90, GC 24 h), src/guards.ts, src/golden.ts (keep 2), src/pacing.ts. node --test test/skill-doc.test.ts: 5/5 pass on the new skill, 3 of 5 fail on the old one; npm test all pass; intent validate skills: pass. Fresh-consumer and discovery runs: not run (no isolated consumer session with Intent setup available)."
       ]
     },
     "planning:skills/_artifacts": {
-      "fingerprint": "7e9dcf346662ddf2f862dc3aeb50d245d432f491cd8a0c5e4434558b2ad1ee1b",
+      "fingerprint": "dd394ccdaad5b6732631cbfb7e9419df8ad477ed5e8f72868060e025be454361",
       "snapshot": {
-        "skills/_artifacts/domain_map.yaml": "9ba5256735a5bd88b269df92663f234d0cb7c0b7ce8b7a859d8122ad6875a7cf",
-        "skills/_artifacts/skill_spec.md": "b5c1a19be0776407818012a1d3aac8f49f278d0aef03e807e059aca0a9f41510",
-        "skills/_artifacts/skill_tree.yaml": "ab9171b9e438d78efdad24ffbba577fb5fc9bcfaf1292c4ff48a463715d56980",
-        "skills/orchestrate-boat-sandboxes/SKILL.md": "0f94e55a9be62cbf5d711826423a37fdaa0965ef425fa918c297fa3c0a7d913e",
-        "src/bootstrap.ts": "401be8e907e4c52ffbda24fe8063bb829364be7e82c3b4583602ee0b4305ad0c",
-        "src/index.ts": "6037e4a9dd202d724e9e4913be047ec2e3919ed5d245046f0eb6ab0207956315",
-        "src/sandboxes.ts": "1ffd1d7704d40af209366aa0ea25d1ab05505f6a15922d1b1cc98a48ae2822e0"
+        "skills/_artifacts/domain_map.yaml": "ab5f3d1f4b658cb007e20bccfaab1d18a57f603ad678e9c3c84953c773622a08",
+        "skills/_artifacts/skill_spec.md": "356a9e40d60fdadfa6b56d61c74f8decf8f4ca709c3c743b179472c67e158a5d",
+        "skills/_artifacts/skill_tree.yaml": "c61471a7392b844d04eb6e178bb425056253cccaea0e98eeecf1f73eabfc14dc",
+        "skills/orchestrate-boat-sandboxes/SKILL.md": "5593f43edb77c5ef18ad4cf905843019d44c417bd001202e67840358247e4a2d",
+        "src/bootstrap.ts": "e436079137755d536446148c40b8b6ec398297365edd3e48ca2ae073b2ad4a0e",
+        "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
+        "src/guards.ts": "81cdab0a00fbb370455677921cc8e18e2b8cc303395509e5be9215b6228865fa",
+        "src/index.ts": "ab92c50e94a98b15200248f5e410eb9fb5eabf433882f51595d8c9a65df75329",
+        "src/pacing.ts": "0a9b113507544e88f8d43c493879add23386aeffd7d418ef4b5672589993b024",
+        "src/sandboxes.ts": "68029bb396d68ecd19c5d5f2370da8e1cbcbb70f2a4264b7dcd22a369f731e20"
       },
-      "head": "366c62bb4b19690d1fb3c58bf777d981497156dd",
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
       "outcome": "updated",
-      "reason": "Renamed the npm package to t3code-boat (npm rejected t3boat); guidance unchanged.",
+      "reason": "domain_map: four new tasks, covers list and two gaps; skill_spec: issue #2 batch entry, decisions (operator setup out of skill, review ignore list, settings are user decisions), source evidence and remaining work; skill_tree: synced description and sources, review.ignore added.",
       "evidence": [
-        "Changed: skills/_artifacts/domain_map.yaml, skills/_artifacts/skill_tree.yaml, skills/orchestrate-boat-sandboxes/SKILL.md at 366c62bb4b19690d1fb3c58bf777d981497156dd"
+        "All three documents edited in this change and parsed by intent maintainer sync and review; node --test test/skill-doc.test.ts: 5/5 pass on the new skill, 3 of 5 fail on the old one; npm test all pass; intent validate skills: pass. Fresh-consumer and discovery runs: not run (no isolated consumer session with Intent setup available)."
       ]
     },
     "source:.gitignore": {
@@ -72,15 +78,291 @@
       ]
     },
     "source:README.md": {
-      "fingerprint": "2ff4338bf4f3800991ec800fa095fbb8dfd39ab09f60318c3064fb051501a315",
+      "fingerprint": "453acac5f92bd4b7f6a2fc9bcf470772dae2fccdd7d1082ac6f9151bf0f33cc2",
       "snapshot": {
-        "README.md": "f26796ac5c692bd827b49ac534aa0b6d267c0611741f475bab894c1f809dbc2f"
+        "README.md": "10477d1d7a8fb4f974679f7df6ed652837566c7d240d0ad7180635568980974f"
       },
-      "head": "366c62bb4b19690d1fb3c58bf777d981497156dd",
-      "outcome": "updated",
-      "reason": "Renamed the npm package to t3code-boat (npm rejected t3boat); guidance unchanged.",
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Operator documentation, maintained separately from the agent skill.",
       "evidence": [
-        "Changed: README.md at 366c62bb4b19690d1fb3c58bf777d981497156dd"
+        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+      ]
+    },
+    "source:src/boat.ts": {
+      "fingerprint": "3a461672ac311ba1f98101d23ad7ffaabbb3f5577b74f6e733e2eff1379660f0",
+      "snapshot": {
+        "src/boat.ts": "e968f57fce05c12f58e01bce43d2295ed956a0e72eee97ab26f57d5d508bcc87"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "boat HTTP client; agents never call it directly. Its behavior reaches agents only through the tool results already covered.",
+      "evidence": [
+        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+      ]
+    },
+    "source:src/cli.ts": {
+      "fingerprint": "4f3bd2dacb80565a7f9a2913c730496f3acea17009beec73213804c2098965e4",
+      "snapshot": {
+        "src/cli.ts": "dcd2b155bc8fe168e70e58b71798c789229270066ac08c08f432a4a874862dc1"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Operator CLI (doctor, bake, list from a shell); documented in the README, not agent-facing.",
+      "evidence": [
+        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+      ]
+    },
+    "source:src/doctor.ts": {
+      "fingerprint": "e6fc38e2f4dbcbaee6b9a9b994c7acce1f694210b86286cd27d0268ef1f54a50",
+      "snapshot": {
+        "src/doctor.ts": "83f1d9812103732b1c0a923ade216af71ecc522745efae73030eaa0555567954"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Operator health check; the skill names boat_doctor only as a diagnostic step, which stays accurate.",
+      "evidence": [
+        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+      ]
+    },
+    "source:src/redact.ts": {
+      "fingerprint": "81949f7a034b84e140943461c398bb54fce95dad7a7634cb344b68ebfd800256",
+      "snapshot": {
+        "src/redact.ts": "71430ca7f5834f08e4b7e764a8d61ced632e213bc32da03c2b3d24906447dbc2"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Secret redaction of tool output; no agent action depends on it.",
+      "evidence": [
+        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+      ]
+    },
+    "source:src/state.ts": {
+      "fingerprint": "bb69210f55796bb791fc32d42340caf2812479dd9a5f542ebd212b8cf6ec1f3c",
+      "snapshot": {
+        "src/state.ts": "61fd381ea5bb5a34d737a02c27aab4a38d5a8968a1f0516f4a00547e40e3a981"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Local state-file storage; internal.",
+      "evidence": [
+        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+      ]
+    },
+    "source:src/t3local.ts": {
+      "fingerprint": "4fcb29c7b2d066de89b770bbfc51d04efe1f6a8610ac419270465b4707fb8eef",
+      "snapshot": {
+        "src/t3local.ts": "12fb3440f0be612d91d5049f02f6fbe84c20e9bbf63d73adc65c6fa43417176b"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Local T3 CLI linking used by the server; internal.",
+      "evidence": [
+        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+      ]
+    },
+    "source:test/auth-hardening.test.ts": {
+      "fingerprint": "775ae243b3712ab991806119c76e1fdb0a774eeb4c4a536e949fa4370cff7b8b",
+      "snapshot": {
+        "test/auth-hardening.test.ts": "fe95bbb1119e80b3e146b643e40dd6a245d3571747f079f7aa42e0f4d40da085"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/cli-create.test.ts": {
+      "fingerprint": "14b440f5def17afcb2f29a6cd654a27b9b7974dcfcd2bba865501897e40b3269",
+      "snapshot": {
+        "test/cli-create.test.ts": "a36bf48b56e14c8c9e52b5d574326611d45fb12745266e387bf15eb1388fccd1"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/cli-exec.test.ts": {
+      "fingerprint": "c74571289a52a35daf27c772acd32e96282a7e5064053815b2aeb01defbb365f",
+      "snapshot": {
+        "test/cli-exec.test.ts": "0be721e2e737a9068170c27fd6af0b23d1d915afcbea5c2f41ed1bd9f260c069"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/cli-legacy-state.test.ts": {
+      "fingerprint": "9a498e4fcf64e7d35cdb28ed441d74cf67b904bc5f961cb576f96a7327131434",
+      "snapshot": {
+        "test/cli-legacy-state.test.ts": "4ecdee4f45e0c58c15c909c93bd2d0cd1aa26ca14d0faf1dbc05c79b59a8ee33"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/doctor.test.ts": {
+      "fingerprint": "090a5e73c26c9eb3ff6cf2d27d589f1aa0c0ac1d2e2605f702bb5e62f73e0dfb",
+      "snapshot": {
+        "test/doctor.test.ts": "04c2b299c7b88699197e750435a8bba74c55e038556aa2111abed63335be7525"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/golden-boot.test.ts": {
+      "fingerprint": "2f2edb6ef6a82dbeb11accb493d5039f1f33ee67d54ca998861e313547a6ef1c",
+      "snapshot": {
+        "test/golden-boot.test.ts": "f1584c4f9a1ea9187056e2128cfbef869a7a1d79957bf8a34704902ed506a814"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/guards.test.ts": {
+      "fingerprint": "6a0e9e6ba12388a7a2355c431746c828992390e135306200ca1bb6a2f29532a9",
+      "snapshot": {
+        "test/guards.test.ts": "4a951fe5506506707f3a4e952095566aede69858e9c7c58300cd629108eb9ec1"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/helpers/fake-boat.ts": {
+      "fingerprint": "7449457f1424893b7dea397bcc3cec7d3610e0108ea847c073ea465ada8317c6",
+      "snapshot": {
+        "test/helpers/fake-boat.ts": "728c50323698c4ebd66355672182998ab110f0246a54848d6d406f0d52898c68"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/helpers/round4.ts": {
+      "fingerprint": "34661b2b3269c9a6c89d2a9a5f1ba75ba54b288591a0de8f5575338028416226",
+      "snapshot": {
+        "test/helpers/round4.ts": "58d1fd46b61c8de36cbdc12aad8ec783422e8eb068bf5f4dad010e2a6c38f122"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/mcp-golden.test.ts": {
+      "fingerprint": "438660329a8b2e155a16c88b8eb1b51ed9665169966b02090e3fb85f1e624aff",
+      "snapshot": {
+        "test/mcp-golden.test.ts": "3ee95d5d08d19d88b6fbd44eb6203d85e7db63a4151e926c22cafd5f6618300b"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/mcp-redaction.test.ts": {
+      "fingerprint": "95bd1fac78ebf243c1b8872107c055323f97e72fab174a516f4ca4006bfe249d",
+      "snapshot": {
+        "test/mcp-redaction.test.ts": "96679bfa3a86344a6b1dde3d99d459a50162fca8f26acf30d57a0f9c1a06559a"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/park-gc.test.ts": {
+      "fingerprint": "44ad9a4d2bdd61fdc07eb4ef62c4fb6a0695296eaadc1202e743633e3ad08337",
+      "snapshot": {
+        "test/park-gc.test.ts": "5a789a2e0b10bd8b53da8065d1dec8021b217ad18171708a41c740bbf0ff2e09"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/redact.test.ts": {
+      "fingerprint": "44e770538705f595768881a6025d554f39da12c7b0f3171b970259244a133b2e",
+      "snapshot": {
+        "test/redact.test.ts": "2ab6fb92dd8e981da14c565b36657e5f48f3356a3855dd343b7cc238595034cf"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/sandboxes.test.ts": {
+      "fingerprint": "c35c85e321be937c19c228d703121288dc28d6153997917d91aa2ac4190200f2",
+      "snapshot": {
+        "test/sandboxes.test.ts": "6d10cb836e01f36a86e3b0f8f0dde1ce2ca17312861a7bb823331d5e2da939df"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/setup-shell.test.ts": {
+      "fingerprint": "d6461833ec8cccb404a072fa63cf44a15401a0aab512453039bac789f4bf6eb6",
+      "snapshot": {
+        "test/setup-shell.test.ts": "41342a60bc899132c3fa086c750d56c943e889d7e95a1296078a3ecacf9079fa"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/skill-doc.test.ts": {
+      "fingerprint": "2109ef5e9031bf9676d77d4987b85ec8164f47ab20e901619350104047188b83",
+      "snapshot": {
+        "test/skill-doc.test.ts": "254536fee7fe9a9b8f48661cb40704f462bb749a0f6b3f1457f4e87007def455"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; new skill check"
+      ]
+    },
+    "source:test/ttl-reaper.test.ts": {
+      "fingerprint": "518a260942b3ed58f1333f9ce5e3364283db2329a671c147a8fd3839eb5f9705",
+      "snapshot": {
+        "test/ttl-reaper.test.ts": "286ac297bec2e31d00c398b3877ce45bba489a245ab86396dd5f281d1d6d3a58"
+      },
+      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "outcome": "out-of-scope",
+      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "evidence": [
+        "Reviewed against the skill rewrite at main f179dc0; existing test"
       ]
     }
   }
