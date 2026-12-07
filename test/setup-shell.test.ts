@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { parseGuardFailure, parseHeadSha, projectSetupCommand } from "../src/bootstrap.ts";
+import { parseGitFailure, parseGuardFailure, parseHeadSha, projectSetupCommand } from "../src/bootstrap.ts";
 
 const gitEnv = {
   ...process.env,
@@ -41,8 +41,9 @@ function run(
   sha?: string,
   dir = join(root, `ws${++n}`),
   extraEnv: NodeJS.ProcessEnv = {},
+  opts: { refresh?: boolean } = {},
 ) {
-  const cmd = projectSetupCommand(repo, ref, dir, sha).replace(/ && \{ t3 project add .*$/, "");
+  const cmd = projectSetupCommand(repo, ref, dir, sha, opts).replace(/ && \{ t3 project add .*$/, "");
   const r = spawnSync("bash", ["-c", cmd], { env: { ...gitEnv, HOME: home, ...extraEnv }, encoding: "utf8" });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, dir, head: parseHeadSha(r.stdout), guard: parseGuardFailure(r.stdout) };
 }
@@ -54,8 +55,9 @@ function runAsync(
   sha?: string,
   dir = join(root, `ws${++n}`),
   extraEnv: NodeJS.ProcessEnv = {},
+  opts: { refresh?: boolean } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string; dir: string; head: string | undefined; guard: string | undefined }> {
-  const cmd = projectSetupCommand(repo, ref, dir, sha).replace(/ && \{ t3 project add .*$/, "");
+  const cmd = projectSetupCommand(repo, ref, dir, sha, opts).replace(/ && \{ t3 project add .*$/, "");
   return new Promise((resolve) => {
     const child = spawn("bash", ["-c", cmd], { env: { ...gitEnv, HOME: home, ...extraEnv } });
     let stdout = "";
@@ -109,7 +111,9 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     const r = run(origin, "README.md");
     assert.notEqual(r.status, 0);
     assert.equal(r.head, undefined);
-    assert.match(r.stderr, /ref not found/);
+    assert.match(r.stderr, /ref or commit not found/);
+    assert.equal(r.guard, "repo-not-on-boat-env");
+    assert.deepEqual(parseGitFailure(r.stdout), { step: "fetch", cause: "missing" });
   });
 
   it("branch: checked out as a local branch at the remote tip", () => {
@@ -141,6 +145,10 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     const r = run(origin, undefined, "0".repeat(40));
     assert.notEqual(r.status, 0);
     assert.equal(r.head, undefined);
+    // A commit neither local nor on the reachable remote: the same guard, cause "missing".
+    assert.equal(r.guard, "repo-not-on-boat-env");
+    assert.deepEqual(parseGitFailure(r.stdout), { step: "fetch", cause: "missing" });
+    assert.match(r.stderr, /ref or commit not found/);
   });
 
   it("reuses an existing checkout only when its origin matches", () => {
@@ -271,5 +279,216 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
       assert.equal(r.guard, "origin-mismatch");
       assert.equal(r.head, undefined);
     }
+  });
+  /** A checkout of `origin` whose origin URL is then set to `url` (no network: everything is local). */
+  function precloned(url: string, setup?: (dir: string) => void): string {
+    const dir = join(root, `preclone-${++n}`);
+    git(root, "clone", "-q", origin, dir);
+    git(dir, "remote", "set-url", "origin", url);
+    setup?.(dir);
+    return dir;
+  }
+
+  it("reuses a Boat pre-clone whose origin is another spelling of the requested GitHub repo", () => {
+    const spellings = [
+      "https://github.com/natedog23z/t3boat.git",
+      "https://github.com/natedog23z/t3boat",
+      "https://github.com/natedog23z/t3boat/",
+      "https://github.com/natedog23z/t3boat.git/",
+      "https://GitHub.com/NateDog23z/T3boat.git",
+    ];
+    for (const originUrl of spellings) {
+      for (const requested of ["https://github.com/natedog23z/t3boat", "https://github.com/natedog23z/t3boat.git", "https://github.com/natedog23z/t3boat/"]) {
+        const dir = precloned(originUrl);
+        // c.a is a local object: no fetch, so no network.
+        const r = run(requested, undefined, c.a, dir);
+        assert.equal(r.status, 0, `${originUrl} vs ${requested}: ${r.stderr}`);
+        assert.equal(r.guard, undefined);
+        assert.equal(r.head, c.a);
+      }
+    }
+  });
+
+  it("refuses a pre-clone whose origin is another repo, owner, transport, or carries credentials/extra parts", () => {
+    const wrong = [
+      "https://github.com/natedog23z/other.git",
+      "https://github.com/someone/t3boat.git",
+      "https://x-access-token:ghp_secret@github.com/natedog23z/t3boat.git",
+      "https://natedog23z@github.com/natedog23z/t3boat.git",
+      "git@github.com:natedog23z/t3boat.git",
+      "ssh://git@github.com/natedog23z/t3boat.git",
+      "http://github.com/natedog23z/t3boat.git",
+      "https://github.com:443/natedog23z/t3boat.git",
+      "https://github.com/natedog23z/t3boat/extra",
+      "https://github.com/natedog23z/t3boat.git?x=1",
+      "https://github.com/natedog23z/t3boat#x",
+      "https://github.com/natedog23z/t3boat//",
+      "https://github.com.evil.com/natedog23z/t3boat.git",
+    ];
+    for (const originUrl of wrong) {
+      const dir = precloned(originUrl);
+      const r = run("https://github.com/natedog23z/t3boat", undefined, c.a, dir);
+      assert.notEqual(r.status, 0, originUrl);
+      assert.equal(r.guard, "origin-mismatch", originUrl);
+      assert.equal(r.head, undefined);
+    }
+  });
+
+  it("QA r1: a URL value ending in a newline, or an extra blank URL, is not the requested origin", () => {
+    const ok = "https://github.com/natedog23z/t3boat.git";
+    const cases: [string, (d: string) => void][] = [
+      ["trailing newline", (d) => git(d, "config", "remote.origin.url", `${ok}\n`)],
+      ["two trailing newlines", (d) => git(d, "config", "remote.origin.url", `${ok}\n\n`)],
+      ["blank second url", (d) => git(d, "config", "--add", "remote.origin.url", "")],
+      ["blank push url", (d) => git(d, "config", "--add", "remote.origin.pushurl", "")],
+    ];
+    for (const [name, setup] of cases) {
+      const dir = precloned(ok, setup);
+      // Some git versions (e.g. 2.52) hide an empty pushurl from get-url: the raw-config check still fails it.
+      const r = run("https://github.com/natedog23z/t3boat", undefined, c.a, dir);
+      assert.equal(r.guard, "origin-mismatch", name);
+      assert.equal(r.head, undefined, name);
+    }
+  });
+
+  it("fetches a commit the pre-clone lacks from origin, and checks it out", () => {
+    const dir = join(root, `preclone-new-${++n}`);
+    git(root, "clone", "-q", origin, dir);
+    // origin moves on after the pre-clone
+    git(origin, "checkout", "-q", "feat");
+    writeFileSync(join(origin, "new.txt"), `new ${n}\n`);
+    git(origin, "add", "new.txt");
+    git(origin, "commit", "-q", "-m", "new");
+    const fresh = git(origin, "rev-parse", "HEAD");
+    git(origin, "checkout", "-q", "main");
+    const r = run(origin, undefined, fresh, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.head, fresh);
+    // and a branch name that only exists on the remote now
+    git(origin, "branch", `late-${n}`, fresh);
+    const b = run(origin, `late-${n}`, undefined, dir);
+    assert.equal(b.status, 0, b.stderr);
+    assert.equal(b.head, fresh);
+  });
+
+  it("QA r1: a repo named <x>.git is not the same as <x> (shell agrees with normalizeGitHubHttpsUrl)", () => {
+    const r = run("https://github.com/natedog23z/t3boat.git.git", undefined, c.a, precloned("https://github.com/natedog23z/t3boat.git"));
+    assert.equal(r.guard, "origin-mismatch");
+    assert.equal(r.head, undefined);
+    const same = run("https://github.com/natedog23z/t3boat.git.git", undefined, c.a, precloned("https://github.com/natedog23z/t3boat.git.git/"));
+    assert.equal(same.status, 0, same.stderr);
+  });
+
+  it("still checks every fetch URL and the push URLs after normalizing", () => {
+    const ok = "https://github.com/natedog23z/t3boat.git";
+    const cases: [string, (d: string) => void][] = [
+      ["second fetch url", (d) => git(d, "remote", "set-url", "--add", "origin", "https://github.com/someone/t3boat.git")],
+      ["push url elsewhere", (d) => git(d, "remote", "set-url", "--push", "origin", "https://github.com/someone/t3boat.git")],
+      ["push url with credentials", (d) => git(d, "remote", "set-url", "--push", "origin", "https://u:p@github.com/natedog23z/t3boat.git")],
+      ["local insteadOf", (d) => git(d, "config", "url.https://github.com/someone/.insteadOf", "https://github.com/natedog23z/")],
+      ["local pushInsteadOf", (d) => git(d, "config", "url.https://github.com/someone/.pushInsteadOf", "https://github.com/natedog23z/")],
+    ];
+    for (const [name, setup] of cases) {
+      const r = run("https://github.com/natedog23z/t3boat", undefined, c.a, precloned(ok, setup));
+      assert.equal(r.guard, "origin-mismatch", name);
+      assert.equal(r.head, undefined, name);
+    }
+    // A push URL that is just another spelling of the same repo is fine.
+    const r = run(
+      "https://github.com/natedog23z/t3boat",
+      undefined,
+      c.a,
+      precloned(ok, (d) => git(d, "remote", "set-url", "--push", "origin", "https://github.com/natedog23z/t3boat/")),
+    );
+    assert.equal(r.status, 0, r.stderr);
+  });
+
+  describe("repo-not-on-boat-env (no network: local spy server or a dead proxy)", () => {
+    const offline = { https_proxy: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1", no_proxy: "127.0.0.1", NO_PROXY: "127.0.0.1" };
+    let server: ReturnType<typeof createServer>;
+    let base: string;
+    const hits: string[] = [];
+    before(async () => {
+      server = createServer((req, res) => {
+        hits.push(`${req.method} ${req.url}`);
+        if (req.url?.startsWith("/private/")) res.writeHead(401, { "WWW-Authenticate": 'Basic realm="GitHub"' }).end();
+        else res.writeHead(404).end();
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+    after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    it("missing dir + clone needing credentials: guard + clone:auth, never prompts", async () => {
+      const r = await runAsync(`${base}/private/repo.git`, undefined, c.a, undefined, { GIT_TERMINAL_PROMPT: "1" });
+      assert.notEqual(r.status, 0);
+      assert.equal(r.guard, "repo-not-on-boat-env");
+      assert.deepEqual(parseGitFailure(r.stdout), { step: "clone", cause: "auth" });
+      assert.equal(r.head, undefined);
+      // The script itself turns prompts off, whatever the caller's env says.
+      assert.match(r.stderr, /terminal prompts disabled/);
+      assert.equal(existsSync(r.dir), false);
+    });
+
+    it("missing dir + repository not found: guard + clone:auth", async () => {
+      const r = await runAsync(`${base}/gone/repo.git`);
+      assert.equal(r.guard, "repo-not-on-boat-env");
+      assert.deepEqual(parseGitFailure(r.stdout), { step: "clone", cause: "auth" });
+    });
+
+    it("missing dir + GitHub unreachable: guard + clone:network", async () => {
+      const r = await runAsync("https://github.com/natedog23z/not-on-this-env.git", undefined, undefined, undefined, offline);
+      assert.notEqual(r.status, 0);
+      assert.equal(r.guard, "repo-not-on-boat-env");
+      assert.deepEqual(parseGitFailure(r.stdout), { step: "clone", cause: "network" });
+      assert.equal(r.head, undefined);
+    });
+
+    it("pre-clone lacking expectedSha + fetch needing credentials: guard + fetch:auth", async () => {
+      const url = `${base}/private/repo.git`;
+      const r = await runAsync(url, undefined, "1".repeat(40), precloned(url));
+      assert.equal(r.guard, "repo-not-on-boat-env");
+      assert.deepEqual(parseGitFailure(r.stdout), { step: "fetch", cause: "auth" });
+      assert.equal(r.head, undefined);
+    });
+
+    it("pre-clone lacking the ref + fetch needing credentials: guard + fetch:auth", async () => {
+      const url = `${base}/private/repo.git`;
+      const r = await runAsync(url, "not-pushed-yet", undefined, precloned(url));
+      assert.equal(r.guard, "repo-not-on-boat-env");
+      assert.deepEqual(parseGitFailure(r.stdout), { step: "fetch", cause: "auth" });
+      assert.equal(r.head, undefined);
+    });
+
+    it("pre-clone lacking expectedSha + GitHub unreachable: guard + fetch:network", async () => {
+      const url = "https://github.com/natedog23z/t3boat.git";
+      const r = await runAsync(url, undefined, "1".repeat(40), precloned(url), offline);
+      assert.equal(r.guard, "repo-not-on-boat-env");
+      assert.deepEqual(parseGitFailure(r.stdout), { step: "fetch", cause: "network" });
+    });
+
+    it("pre-clone with the commit present needs no fetch, even with no network", async () => {
+      const url = "https://github.com/natedog23z/t3boat.git";
+      const r = await runAsync("https://github.com/natedog23z/t3boat", undefined, c.b, precloned(url), offline);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.head, c.b);
+    });
+
+    it("restored snapshot checkout that cannot be refreshed: guard + refresh:auth", async () => {
+      const url = `${base}/private/repo.git`;
+      const r = await runAsync(url, "main", c.a, precloned(url), {}, { refresh: true });
+      assert.equal(r.guard, "repo-not-on-boat-env");
+      assert.deepEqual(parseGitFailure(r.stdout), { step: "refresh", cause: "auth" });
+      assert.equal(r.head, undefined);
+    });
+
+    it("an origin mismatch is reported before any fetch (refresh never runs on a foreign checkout)", async () => {
+      const before = hits.length;
+      const dir = precloned(`${base}/private/other.git`);
+      const r = await runAsync(`${base}/private/repo.git`, "main", c.a, dir, {}, { refresh: true });
+      assert.equal(r.guard, "origin-mismatch");
+      assert.equal(parseGitFailure(r.stdout), undefined);
+      assert.equal(hits.length, before, "no request may be made for a mismatched checkout");
+    });
   });
 });

@@ -73,6 +73,38 @@ export function parseGitHubRepo(url: string): { owner: string; name: string } | 
   return p ? { owner: p.owner, name: p.name } : undefined;
 }
 
+/** Strict https GitHub URL: no surrounding whitespace, credentials, port, query, fragment or extra path. */
+const STRICT_HTTPS_GITHUB_URL_RE = new RegExp(`^https://github\\.com/${OWNER}/${NAME}(?:\\.git)?/?$`, "i");
+
+/**
+ * The canonical identity of an https GitHub repo URL: `https://github.com/<owner>/<name>` in lower case,
+ * with any `.git` suffix and trailing slash dropped. GitHub treats owner and name case-insensitively, like
+ * the owner allowlist. Undefined for anything else: ssh and http URLs, URLs with credentials (`user:token@`),
+ * a port, a query or fragment, extra path segments or surrounding whitespace.
+ */
+export function normalizeGitHubHttpsUrl(url: string): string | undefined {
+  const m = url.match(STRICT_HTTPS_GITHUB_URL_RE);
+  if (!m || m[2] === "." || m[2] === "..") return undefined;
+  return `https://github.com/${m[1]}/${m[2]}`.toLowerCase();
+}
+
+/**
+ * The origin URL spellings that name the same https GitHub repo as `repo`, in lower case: with and without
+ * `.git`, with and without a trailing slash. Boat pre-clones with a `.git` origin, while callers often pass
+ * the URL without it. Undefined when `repo` is not a strict https GitHub URL (then only the exact string matches).
+ */
+export function githubOriginForms(repo: string): string[] | undefined {
+  const c = normalizeGitHubHttpsUrl(repo);
+  // Keep only spellings that normalize back to this repo: for a repo named `r.git`, `.../r.git` names `r`.
+  return c ? [c, `${c}.git`, `${c}/`, `${c}.git/`].filter((f) => normalizeGitHubHttpsUrl(f) === c) : undefined;
+}
+
+/** True when both URLs are strict https GitHub URLs naming the same repo (see `normalizeGitHubHttpsUrl`). */
+export function sameGitHubRepo(a: string, b: string): boolean {
+  const na = normalizeGitHubHttpsUrl(a);
+  return na !== undefined && na === normalizeGitHubHttpsUrl(b);
+}
+
 /** `owner/name` for display and state; never the raw URL. */
 export function repoLabel(repo: string): string {
   const p = parseGitHubRepo(repo);
@@ -106,6 +138,59 @@ export class CommitGuardError extends Error {
     super(`commit guard: ${message}`);
     this.name = "CommitGuardError";
   }
+}
+
+/**
+ * Commit-guard code for "Boat did not provide the code": the checkout is missing or lacks the requested
+ * ref/commit and t3boat's credential-free clone/fetch failed. Boat owns the authenticated clone.
+ */
+export const REPO_NOT_ON_BOAT_ENV = "repo-not-on-boat-env";
+
+/** Boat environment names shown in messages; anything else is shown as the `<env>` placeholder. */
+const BOAT_ENV_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+/** What a `repo-not-on-boat-env` failure reports about the git step that failed. */
+export interface RepoNotOnBoatEnvInput {
+  repo: string;
+  dir: string;
+  boatEnvironment?: string;
+  /** The failed step and coarse cause (from the `T3BOAT_GITFAIL=` marker), when known. */
+  failure?: { step: "clone" | "fetch" | "refresh"; cause: "auth" | "network" | "redirect" | "missing" | "other" };
+  ref?: string;
+  expectedSha?: string;
+}
+
+/**
+ * The message for the `repo-not-on-boat-env` commit-guard failure: Boat did not provide the code and t3boat's
+ * credential-free git could not fetch it. Names the fix (`boat env add-repo <env> <owner>/<repo>`), with the
+ * actual Boat environment when one was given (and is a plain name), else the `<env>` placeholder.
+ */
+export function repoNotOnBoatEnvMessage(input: RepoNotOnBoatEnvInput): string {
+  const label = repoLabel(input.repo);
+  const env = input.boatEnvironment && BOAT_ENV_NAME_RE.test(input.boatEnvironment) ? input.boatEnvironment : "<env>";
+  const want = [
+    ...(input.ref ? [`ref ${input.ref}`] : []),
+    ...(input.expectedSha ? [`commit ${input.expectedSha}`] : []),
+  ].join(" / ");
+  const where = {
+    clone: `there is no checkout at ${input.dir} (Boat did not pre-clone it)`,
+    fetch: `the checkout at ${input.dir} does not contain ${want || "the requested commit"}`,
+    refresh: `the snapshot checkout at ${input.dir} could not be refreshed from GitHub`,
+  }[input.failure?.step ?? "clone"];
+  const cause = {
+    auth: "git needed credentials or GitHub reported the repository as not found (a private or inaccessible repo)",
+    network: "git could not reach GitHub (network or proxy error)",
+    redirect: "GitHub answered with a redirect (repo renamed or transferred?), and redirects are refused",
+    missing: "the remote has no such ref or commit (not pushed yet?)",
+    other: "the credential-free clone/fetch failed",
+  }[input.failure?.cause ?? "other"];
+  return (
+    `${REPO_NOT_ON_BOAT_ENV}: ${label} is not available from the Boat environment: ${where}, ` +
+    `and t3boat cannot fetch it itself (its git runs without credentials; Boat owns the authenticated clone). ` +
+    `Add the repo to the Boat environment with \`boat env add-repo ${env} ${label}\`, then retry` +
+    `${input.failure?.step === "clone" ? "" : " (if it is already there, make sure the commit is pushed)"}. ` +
+    `Cause: ${cause}.`
+  );
 }
 
 /**

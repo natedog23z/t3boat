@@ -10,7 +10,7 @@ environments* beta).
 ```
 orchestrator thread ──boat_sandbox_create──▶ t3boat ──boat API──▶ VM: t3.codes/install.sh (same version) + claude/codex
                                                     │                 t3 serve :3773 → public HTTPS (boat host)
-                                                    │                 git clone <repo> + t3 project add
+                                                    │                 reuse Boat's pre-clone (else git clone) + t3 project add
                                                     └─local t3 CLI──▶ t3 environment link <url> --pairing-code …
 orchestrator ──delegate_task(target.environmentId)──▶ thread runs on the VM, wakes the parent when done
 t3boat tick (every 60 s) ──t3 thread list on VM──▶ busy / waiting / unknown → PATCH ttlSeconds (extendOnly, ≤ ceiling)
@@ -65,6 +65,36 @@ Requires Node ≥ 22.16 and T3 Code 0.1.7 or later.
    A proxy state the key cannot read is a warning unless you pass `--strict`. See *Doctor* below.
 5. **Ask an orchestrator thread** to run something on a sandbox, e.g. *"Boot a boat sandbox and delegate the test
    fixes to it."* The server's instructions tell the agent the flow.
+
+### Repo preflight
+
+Boat owns the authenticated clone; t3boat's own git never has credentials. Before an epic or swarm run, add each
+repo to the Boat environment the sandboxes use (idempotent, safe to run every time):
+
+```bash
+boat env add-repo <env> <owner>/<repo>
+```
+
+Boat then clones it into `/home/user/<repo>` with an `https://github.com/<owner>/<repo>.git` origin and its own
+credential helper. t3boat reuses that checkout (`https://github.com/<owner>/<repo>`, with or without `.git` or a
+trailing slash, names the same repo), verifies the origin and checks out and verifies the exact commit
+(`expectedSha`). Pass the environment as `boatEnvironment`. Error messages show it only when it is a plain name
+(a letter or digit, then up to 99 of `[A-Za-z0-9._-]`); any other name is shown as `<env>`. The checkout dir is `/home/user/<repo name>` taken from the URL you pass
+(`.git` and a trailing slash dropped): the path is case-sensitive, so spell the repo name in its real case.
+
+- **Private repos need Boat's clone.** t3boat runs git with global/system config off and credential prompts off,
+  so it cannot clone a private repo or fetch a commit Boat's checkout lacks. When the checkout is missing (or lacks
+  the ref/commit, or a restored snapshot checkout can't be refreshed) and t3boat's own clone/fetch
+  fails, create fails with the commit-guard code `repo-not-on-boat-env` and the fix: run
+  `boat env add-repo <env> <owner>/<repo>`, then retry (the message names your environment when you passed
+  `boatEnvironment`). The sandbox is deleted, as for every commit-guard failure.
+- **Public repos may fall back** to t3boat's unauthenticated clone (same hardened git: no redirects, no
+  global/system config, origin and exact-commit checks), so they work without the preflight. That fallback is
+  not given credentials by t3boat. Adding them to the
+  environment is still faster and preferred.
+
+t3boat does not forward credentials (for example a `credential.helper` from your global git config) into its git:
+that would undo the isolation that keeps ambient `insteadOf` rewrites out of the clone.
 
 ### Credentials on the sandbox
 
@@ -122,7 +152,7 @@ and no reaper or GC runs.
 
 | Tool | What it does |
 | - | - |
-| `boat_sandbox_create` | Boots and links a sandbox, from the newest matching baked snapshot when there is one (see *Golden boot*). Returns `environmentId` and `projectId` for `delegate_task`'s `target`, plus `bootPath` (`snapshot` or `cold`), `snapshot` / `coldReason` and per-phase `boot.timing`. `snapshot: false` always boots cold. 1–4 min cold. |
+| `boat_sandbox_create` | Boots and links a sandbox, from the newest matching baked snapshot when there is one (see *Golden boot*). Returns `environmentId` and `projectId` for `delegate_task`'s `target`, plus `bootPath` (`snapshot` or `cold`), `snapshot` / `coldReason` and per-phase `boot.timing`. `snapshot: false` always boots cold. 1–4 min cold. Reuses Boat's pre-clone of the repo (see *Repo preflight*); pass `boatEnvironment` for an environment that has it. |
 | `boat_bake` | Bakes a golden snapshot (T3 at the local version, Claude Code and Codex CLIs, optionally a repo's dependencies) on a protected sandbox, verifies `t3`, `claude` and `codex`, then deletes that sandbox once the snapshot is ready. |
 | `boat_sandbox_resume` | Resumes a parked sandbox and re-inits T3 in it (restarts `t3 serve`, new pairing, re-link; a new `environmentId` may be returned). |
 | `boat_sandbox_list` | Managed sandboxes, their remote threads and statuses, and the snapshot catalogue. |
@@ -395,6 +425,8 @@ is unchanged.
   `ref` and no `expectedSha`, the remote's **default branch** is resolved after the fetch
   (`git remote set-head origin --auto`) and its tip is checked out on that branch, so the create never runs on the
   baked commit. `headSha` reports the resolved tip; if the default branch can't be resolved, the create fails.
+  If the refresh fetch itself fails (for example a private repo t3boat's git cannot reach), the create fails with
+  `repo-not-on-boat-env` (see *Repo preflight*), and the sandbox is deleted.
   Then the dependency step, then expose, pair and link;
 - dependencies are reinstalled **only when the lockfile hash changed** since the bake (or a lockfile appeared). A
   base snapshot has no baked dependencies, so a repo create on it installs none, as on a cold boot. A failed
@@ -648,13 +680,31 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   before checkout, so a file path can never be taken for a ref.
 - **Size cap**: `size` maps to boat's sandbox `type`, which is always sent (`small` when `size` is omitted).
   Requests above `T3BOAT_MAX_SIZE` are rejected. There is no concurrency cap.
-- **Commit guard** (after checkout, on the VM): an existing checkout dir is reused only if its `origin` equals
-  the requested repo. After the checkout the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
+- **Commit guard** (after checkout, on the VM): an existing checkout dir (normally Boat's pre-clone of an
+  environment repo) is reused only if its `origin` names the requested repo: the effective fetch URL, every fetch
+  URL (`--all`) and every push URL (`--push --all`) must each equal one of the requested repo's accepted spellings.
+  For an https GitHub repo those are precomputed in TypeScript (`githubOriginForms` in `src/guards.ts`): lower case,
+  with and without `.git`, with and without one trailing slash; git's output is lower-cased and compared exactly
+  (a shell `case` on quoted literals, no regex in the shell). Spellings that would name another repo are left out
+  (for a repo literally named `x.git`, `.../x.git` names `x`). git's output is captured byte for byte (a sentinel
+  keeps trailing newlines), so each check must print exactly one URL line. Anything else fails with
+  `origin-mismatch`: another owner or repo, credentials in the URL (`user:token@`), a port, a query or fragment, an
+  extra path segment, ssh or http, a URL ending in a newline, or a second (even blank) URL. The raw
+  `remote.origin.url` / `remote.origin.pushurl` config is checked for empty values too, since some git versions
+  (e.g. 2.52) hide an empty `pushurl` from `get-url`. An allowed ssh repo must match exactly. A fresh clone is checked the same way. After the checkout the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
   `boat_sandbox_create` / `boat_sandbox_list` (and the CLI). Pass `expectedSha` (full 40-hex SHA,
   `--expected-sha` on the CLI) to pin the checkout: that commit is checked out (after `ref`, if given), and if HEAD
   differs (or cannot be read) the create fails and the sandbox is deleted. The whole clone/checkout/HEAD step is
   guarded this way, pinned or not: if it fails for any reason (unknown ref or SHA, failed fetch, transport error)
-  the sandbox is deleted even with `T3BOAT_KEEP_FAILED=1`, which only keeps sandboxes for other setup failures. Without `expectedSha`, `ref` (branch, tag or SHA) is checked
+  the sandbox is deleted even with `T3BOAT_KEEP_FAILED=1`, which only keeps sandboxes for other setup failures.
+- **Repo not on the Boat environment**: when the checkout dir is missing, or the ref/`expectedSha` is not in its
+  local objects, or a restored snapshot checkout can't be refreshed, t3boat tries its own clone/fetch (no
+  credentials, `GIT_TERMINAL_PROMPT=0`, the same hardening as above). If that fails, the guard code is
+  `repo-not-on-boat-env` and the error starts with the fix (`boat env add-repo <env> <owner>/<repo>`, then retry);
+  git's own output (such as "could not read Username") only follows as detail. The cause is classed cheaply from
+  git's message: credentials needed or repo not found, network, redirect, missing (the remote has no such ref or
+  commit: not pushed yet?), or other. t3boat's own clone/fetch never sends credentials (see *Repo preflight*).
+  See *Repo preflight*. Without `expectedSha`, `ref` (branch, tag or SHA) is checked
   out and `headSha` tells you what it resolved to, so QA can record it and a merge can be pinned to it.
 
 ## CLI

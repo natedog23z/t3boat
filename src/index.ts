@@ -104,7 +104,8 @@ const server = new McpServer(
     instructions: [
       "t3boat runs T3 Code subagent work on boat.dev cloud sandboxes, each linked to this T3 Code as an environment.",
       "Use a sandbox for isolation, heavy installs or extra parallel capacity; a local subagent is cheaper for small tasks (booting takes 1-4 min and bills per second).",
-      "1. boat_sandbox_create (omit repo to clone this project's origin; push local changes first and pass the branch as ref). It returns environmentId and projectId, and bootPath: snapshot (a baked golden snapshot, much faster) or cold (with coldReason).",
+      "Repo preflight: Boat owns the authenticated clone. Before a run, add each repo to the Boat environment (`boat env add-repo <env> <owner>/<repo>`, idempotent) and pass boatEnvironment; t3boat reuses that checkout and verifies the exact commit. Its own git has no credentials: a private repo missing from the environment fails with repo-not-on-boat-env (public repos may fall back to an unauthenticated clone).",
+      "1. boat_sandbox_create (omit repo to use this project's origin; push local changes first and pass the branch as ref). It returns environmentId and projectId, and bootPath: snapshot (a baked golden snapshot, much faster) or cold (with coldReason).",
       '2. delegate_task with target: { environmentId, projectId } and a self-contained prompt. Do not pass isolation: "worktree" (unsupported there). Several tasks can share one sandbox.',
       "3. boat_sandbox_destroy when no more work is planned. Otherwise, once idle, its TTL is no longer renewed and boat parks (stops) it; a parked sandbox is deleted after T3BOAT_PARKED_GC_HOURS (default 24). Parked sandboxes are not resumed automatically.",
       "While a thread is busy, its TTL is renewed automatically up to maxTtlMinutes from creation (T3BOAT_TTL_HARD_CEILING_MINUTES, default 480); at that ceiling boat parks it even mid-task.",
@@ -129,7 +130,9 @@ server.registerTool(
   {
     title: "Boot a boat.dev sandbox as a T3 Code environment",
     description:
-      "Creates a boat.dev VM, installs and starts a T3 Code server on it, clones the repo and links the VM to this T3 Code as an environment. " +
+      "Creates a boat.dev VM, installs and starts a T3 Code server on it, checks out the repo and links the VM to this T3 Code as an environment. " +
+      "The repo checkout is Boat's pre-clone in /home/user/<name> (add the repo to the Boat environment first: `boat env add-repo <env> <owner>/<repo>`); its origin must name the repo (.git suffix, trailing slash and case aside) and the exact commit is verified. " +
+      "t3boat's own git has no credentials: if the checkout is missing or lacks the ref/commit and its own clone/fetch fails (as it does for a private repo it cannot reach), create fails with the commit-guard code repo-not-on-boat-env and the sandbox is deleted. " +
       "Takes 1-4 minutes. Returns environmentId: pass it as target.environmentId to delegate_task (no isolation:\"worktree\"). " +
       "Also returns projectId (the clone on the sandbox): pass it as target.projectId. " +
       "Lifecycle: while a thread runs or waits on the user, the TTL is renewed up to maxTtlMinutes from creation; once idle it is not renewed and boat parks (stops) the sandbox; a parked sandbox is deleted after T3BOAT_PARKED_GC_HOURS (default 24). Creates are paced to boat's start limits (they queue, not fail).",
@@ -138,7 +141,7 @@ server.registerTool(
         .string()
         .optional()
         .describe(
-          'GitHub https URL to clone (owner must be in T3BOAT_ALLOWED_OWNERS; ssh URLs are rejected by default unless T3BOAT_ALLOW_SSH_REPOS=1). Defaults to the current project\'s origin. "none" skips cloning.',
+          'GitHub https URL of the repo, with or without .git (owner must be in T3BOAT_ALLOWED_OWNERS; ssh URLs are rejected by default unless T3BOAT_ALLOW_SSH_REPOS=1). Private repos must be on the Boat environment (boatEnvironment). Defaults to the current project\'s origin. "none" skips the checkout.',
         ),
       ref: z
         .string()
@@ -174,7 +177,7 @@ server.registerTool(
         .optional()
         .describe("Broadest runtime mode agents here may use there. Default full-access."),
       size: z.enum(SIZES).optional().describe("boat machine size, capped by T3BOAT_MAX_SIZE (default small)."),
-      boatEnvironment: z.string().optional().describe("boat environment (repos/secrets/credentials preset). Default: the account's base."),
+      boatEnvironment: z.string().optional().describe("boat environment (repos/secrets/credentials preset) whose pre-cloned repo is reused; named in the repo-not-on-boat-env fix (shown only if it is a letter or digit followed by up to 99 of [A-Za-z0-9._-], else as <env>). Default: the account's base."),
       env: z
         .record(z.string(), z.string())
         .optional()
@@ -222,7 +225,7 @@ server.registerTool(
       ref: z.string().regex(REF_RE, "ref must be a 40-hex SHA or a branch/tag name of [A-Za-z0-9._/-]").optional().describe("Branch, tag or commit to bake at."),
       expectedSha: z.string().regex(SHA_RE, "expectedSha must be a full 40-hex commit id").optional().describe("Exact commit to bake at."),
       size: z.enum(SIZES).optional().describe("boat machine size, capped by T3BOAT_MAX_SIZE (default small)."),
-      boatEnvironment: z.string().optional().describe("boat environment for the bake sandbox."),
+      boatEnvironment: z.string().optional().describe("boat environment for the bake sandbox (a private repo must be on it: `boat env add-repo <env> <owner>/<repo>`)."),
     },
   },
   async (args, extra) => {

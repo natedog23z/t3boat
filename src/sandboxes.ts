@@ -30,6 +30,7 @@ import {
   lockfileCommand,
   mayEndWithQuestion,
   pairingCommand,
+  parseGitFailure,
   parseGuardFailure,
   parseHeadSha,
   parseLockfile,
@@ -43,11 +44,14 @@ import {
 } from "./bootstrap.ts";
 import {
   CommitGuardError,
+  REPO_NOT_ON_BOAT_ENV,
+  repoNotOnBoatEnvMessage,
   DEFAULT_SIZE,
   type Size,
   displayRepo,
   ENV_NAME_RE,
   isCredentialEnvEntry,
+  parseGitHubRepo,
   redactRepo,
   repoLabel,
   validateCreateInput,
@@ -635,9 +639,13 @@ function sanitizeRecord(s: ManagedSandbox): ManagedSandbox {
   return clean;
 }
 
-/** Repo URL → directory name, e.g. git@github.com:a/b.git → b */
+/**
+ * Repo URL → directory name, e.g. git@github.com:a/b.git → b. For a GitHub URL it is the parsed repo name
+ * (`.git` suffix and trailing slash dropped in any letter case), the directory Boat pre-clones into. The name's
+ * own case is kept: the checkout path is case-sensitive, so pass the repo name in its real case.
+ */
 const repoDirName = (repo: string) =>
-  repo.replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop() || "workspace";
+  parseGitHubRepo(repo)?.name ?? (repo.replace(/\/+$/, "").replace(/\.git$/i, "").split(/[/:]/).pop() || "workspace");
 
 /** One parsed `t3 thread list` result (see `threadListCommand`). */
 interface Listing {
@@ -1383,6 +1391,20 @@ export class SandboxManager {
         });
       const output = redactRepo(`${r.stdout}${r.stderr}`, repo);
       const guard = parseGuardFailure(r.stdout);
+      if (guard === REPO_NOT_ON_BOAT_ENV) {
+        // The clear "add the repo to the Boat environment" message comes first; git's own output
+        // (e.g. "could not read Username") is only supporting detail.
+        const failure = parseGitFailure(r.stdout);
+        const message = repoNotOnBoatEnvMessage({
+          repo,
+          dir,
+          ...(opts.boatEnvironment ? { boatEnvironment: opts.boatEnvironment } : {}),
+          ...(failure ? { failure } : {}),
+          ...(opts.ref ? { ref: opts.ref } : {}),
+          ...(opts.expectedSha ? { expectedSha: opts.expectedSha } : {}),
+        });
+        throw new CommitGuardError(`${message}\n\nsetup output:\n${output}`);
+      }
       if (guard) throw new CommitGuardError(`${guard} in ${dir}:\n${output}`);
       if (r.exitCode !== 0) throw new CommitGuardError(`clone/checkout failed (exit ${r.exitCode}):\n${output}`);
       const headSha = parseHeadSha(r.stdout);

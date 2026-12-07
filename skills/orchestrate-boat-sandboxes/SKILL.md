@@ -34,8 +34,12 @@ subagent for small tasks: a sandbox takes 1–4 minutes to boot and bills per se
 
 ## Core pattern: boot, delegate, finish
 
-1. **Boot.** Call `boat_sandbox_create`. Omit `repo` to clone this project's `origin`;
-   pass `ref` for a branch. It returns `environmentId` and, when it cloned, `projectId`.
+1. **Boot.** Call `boat_sandbox_create`. Omit `repo` to use this project's `origin`;
+   pass `ref` for a branch. It returns `environmentId` and, when it checked out a repo,
+   `projectId`. The checkout is Boat's own clone: add the repo to the Boat environment
+   once before the run (`boat env add-repo <env> <owner>/<repo>`, idempotent) and pass
+   that environment as `boatEnvironment`. t3boat reuses the clone and verifies the exact
+   commit (`expectedSha`).
    Result: `phase` is `"ready"`. On an error the sandbox is already deleted; report the
    error instead of retrying in a loop (common causes: billing, linked environments off).
 2. **Delegate.** Call `delegate_task` with
@@ -63,6 +67,11 @@ must not share a filesystem.
 - **HIGH: no project on the sandbox.** With `repo: "none"`, `delegate_task` finds no
   project there. Clone with `repo`, or pass the `projectId` that `boat_sandbox_create`
   returned.
+- **HIGH: repo not on the Boat environment.** t3boat's own git has no credentials, so a
+  private repo that Boat did not clone fails with the commit-guard code
+  `repo-not-on-boat-env` (the sandbox is deleted). Do not retry the create as is: run the
+  `boat env add-repo <env> <owner>/<repo>` the error names (or ask the user to), then
+  create again with `boatEnvironment`. Public repos may still clone without it.
 - **HIGH: unpushed local changes.** The sandbox clones from the remote. Push the branch
   first and pass it as `ref`, or the remote task works on stale code.
 - **MEDIUM: replying late to a question in a task result.** A task that ends its turn

@@ -15,6 +15,7 @@ skills:
         tasks:
           [
             Boot a sandbox and delegate a task to it,
+            Preflight a repo on the Boat environment before booting,
             Run several tasks in parallel on one sandbox,
             Clean up a sandbox when the work is done
           ],

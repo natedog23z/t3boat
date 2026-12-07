@@ -104,6 +104,92 @@ describe("commit guard", () => {
   });
 });
 
+describe("repo-not-on-boat-env guard", () => {
+  const AUTH_ERR = "t3boat: git said: fatal: could not read Username for 'https://github.com': terminal prompts disabled\n";
+
+  it("missing pre-clone + failed clone: clear add-repo message with the Boat env name, sandbox deleted", async () => {
+    const { boat, manager } = setup({
+      cloneExitCode: 1,
+      cloneStdout: "T3BOAT_GUARD=repo-not-on-boat-env\nT3BOAT_GITFAIL=clone:auth\n",
+      cloneStderr: AUTH_ERR,
+    });
+    await assert.rejects(create(manager, { repo: REPO, expectedSha: SHA, boatEnvironment: "swarm-env" }), (e: Error) => {
+      assert.ok(e instanceof CommitGuardError);
+      const [first] = e.message.split("\n");
+      // The primary line is the Boat guidance, never git's auth error.
+      assert.match(
+        first!,
+        /^commit guard: repo-not-on-boat-env: natedog23z\/t3boat is not available from the Boat environment: there is no checkout at \/home\/user\/t3boat \(Boat did not pre-clone it\)/,
+      );
+      assert.ok(first!.includes("`boat env add-repo swarm-env natedog23z/t3boat`"), first);
+      assert.match(first!, /then retry/);
+      assert.match(first!, /git needed credentials/);
+      assert.doesNotMatch(first!, /could not read Username/);
+      return true;
+    });
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+    assert.equal(manager.list().length, 0);
+    assert.equal(boat.calls.some((c) => c.method === "host"), false);
+  });
+
+  it("pre-clone lacking the SHA + failed fetch: names the commit, <env> placeholder without boatEnvironment", async () => {
+    const { boat, manager } = setup({
+      cloneExitCode: 1,
+      cloneStdout: "T3BOAT_GUARD=repo-not-on-boat-env\nT3BOAT_GITFAIL=fetch:auth\n",
+      cloneStderr: AUTH_ERR,
+    });
+    await assert.rejects(create(manager, { repo: REPO, ref: "main", expectedSha: SHA }), (e: Error) => {
+      const [first] = e.message.split("\n");
+      assert.match(first!, /^commit guard: repo-not-on-boat-env: /);
+      assert.ok(first!.includes(`the checkout at /home/user/t3boat does not contain ref main / commit ${SHA}`), first);
+      assert.ok(first!.includes("`boat env add-repo <env> natedog23z/t3boat`"), first);
+      assert.match(first!, /make sure the commit is pushed/);
+      return true;
+    });
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+
+  it("network cause and a hostile env name (shown as <env>, never echoed)", async () => {
+    const { boat, manager } = setup({
+      cloneExitCode: 1,
+      cloneStdout: "T3BOAT_GUARD=repo-not-on-boat-env\nT3BOAT_GITFAIL=clone:network\n",
+    });
+    await assert.rejects(create(manager, { repo: REPO, boatEnvironment: "x`$(id)`; rm -rf /" }), (e: Error) => {
+      assert.ok(e.message.includes("`boat env add-repo <env> natedog23z/t3boat`"), e.message);
+      assert.doesNotMatch(e.message, /\$\(id\)/);
+      assert.match(e.message, /could not reach GitHub/);
+      return true;
+    });
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+
+  it("QA r1: a case-variant repo URL still targets Boat's pre-clone dir", async () => {
+    const { boat, manager } = setup();
+    await create(manager, { repo: "https://GITHUB.COM/NATEDOG23Z/t3boat.GIT/", expectedSha: SHA });
+    const clone = boat.commands.find((c) => c.includes(" clone --quiet "))!;
+    assert.match(clone, /\[ -e '\/home\/user\/t3boat' \]/);
+  });
+
+  it("missing ref/commit on the remote: the same guard with the 'not pushed yet?' cause", async () => {
+    const { boat, manager } = setup({
+      cloneExitCode: 1,
+      cloneStdout: "T3BOAT_GUARD=repo-not-on-boat-env\nT3BOAT_GITFAIL=fetch:missing\n",
+    });
+    await assert.rejects(create(manager, { repo: REPO, expectedSha: SHA, boatEnvironment: "e1" }), /repo-not-on-boat-env[\s\S]*no such ref or commit \(not pushed yet\?\)/);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+  });
+
+  it("still destroys with T3BOAT_KEEP_FAILED=1, like every commit-guard failure", async () => {
+    const { boat, manager } = setup(
+      { cloneExitCode: 1, cloneStdout: "T3BOAT_GUARD=repo-not-on-boat-env\nT3BOAT_GITFAIL=clone:auth\n" },
+      { T3BOAT_KEEP_FAILED: "1" },
+    );
+    await assert.rejects(create(manager, { repo: REPO }), /commit guard: repo-not-on-boat-env/);
+    assert.deepEqual(boat.deleted, ["sbx_1"]);
+    assert.equal(manager.list().length, 0);
+  });
+});
+
 describe("T3BOAT_KEEP_FAILED", () => {
   const keep = { T3BOAT_KEEP_FAILED: "1" };
   it("still destroys on a HEAD mismatch", async () => {
@@ -435,7 +521,7 @@ describe("projectSetupCommand", () => {
       cmd,
       /git -c http\.followRedirects=false clone --quiet -c http\.followRedirects=false -- 'https:\/\/github.com\/natedog23z\/t3boat.git' '\/home\/user\/t3boat'/,
     );
-    assert.match(cmd, /remote get-url origin/);
+    assert.match(cmd, /remote get-url \$2 origin/);
     assert.match(cmd, new RegExp(`fetch --quiet origin '${SHA}'`));
     assert.match(cmd, /echo "T3BOAT_HEAD=\$\(git -C '\/home\/user\/t3boat' rev-parse HEAD\)"/);
   });
@@ -445,8 +531,13 @@ describe("projectSetupCommand", () => {
     assert.ok(cloneIdx > 0);
     const beforeClone = cmd.slice(0, cloneIdx);
     assert.match(beforeClone, /GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=\/dev\/null/);
+    // The origin check is one shell function covering get-url, get-url --all and get-url --push --all ...
+    assert.match(beforeClone, /t3b_origin_ok\(\) \{ \[ -d "\$1\/\.git" \] && t3b_isorigin "\$\(t3b_url "\$1"\)" && t3b_isorigin "\$\(t3b_url "\$1" --all\)" && t3b_isorigin "\$\(t3b_url "\$1" '--push --all'\)" && t3b_noblank "\$1" remote\.origin\.url && t3b_noblank "\$1" remote\.origin\.pushurl; \}/);
+    assert.match(beforeClone, /t3b_url\(\) \{ \{ git -C "\$1" remote get-url \$2 origin 2>\/dev\/null && printf \.; \}/);
+    // ... run on the reused dir and again after a fresh clone.
+    assert.match(beforeClone, /t3b_origin_ok '\/home\/user\/t3boat' \|\| \{ echo "T3BOAT_GUARD=origin-mismatch"/);
     const afterClone = cmd.slice(cloneIdx);
-    assert.match(afterClone, /remote get-url origin.*remote get-url --push --all origin.*T3BOAT_GUARD=origin-mismatch/);
+    assert.match(afterClone, /t3b_origin_ok '\/home\/user\/t3boat' \|\| \{ echo "T3BOAT_GUARD=origin-mismatch"/);
   });
   it("never follows redirects on clone or any fetch", () => {
     const cmd = projectSetupCommand(REPO, "feature/x", "/home/user/t3boat", SHA);
