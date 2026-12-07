@@ -111,7 +111,9 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     const r = run(origin, "README.md");
     assert.notEqual(r.status, 0);
     assert.equal(r.head, undefined);
-    assert.match(r.stderr, /ref not found/);
+    assert.match(r.stderr, /ref or commit not found/);
+    assert.equal(r.guard, "repo-not-on-boat-env");
+    assert.deepEqual(parseGitFailure(r.stdout), { step: "fetch", cause: "missing" });
   });
 
   it("branch: checked out as a local branch at the remote tip", () => {
@@ -143,9 +145,10 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     const r = run(origin, undefined, "0".repeat(40));
     assert.notEqual(r.status, 0);
     assert.equal(r.head, undefined);
-    // A reachable remote that simply lacks the commit is "not found", not a missing Boat repo.
-    assert.equal(r.guard, undefined);
-    assert.match(r.stderr, /commit not found on the remote/);
+    // A commit neither local nor on the reachable remote: the same guard, cause "missing".
+    assert.equal(r.guard, "repo-not-on-boat-env");
+    assert.deepEqual(parseGitFailure(r.stdout), { step: "fetch", cause: "missing" });
+    assert.match(r.stderr, /ref or commit not found/);
   });
 
   it("reuses an existing checkout only when its origin matches", () => {
@@ -331,6 +334,29 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     }
   });
 
+  it("QA r1: a URL value ending in a newline, or an extra blank URL, is not the requested origin", () => {
+    const ok = "https://github.com/natedog23z/t3boat.git";
+    const cases: [string, (d: string) => void][] = [
+      ["trailing newline", (d) => git(d, "config", "remote.origin.url", `${ok}\n`)],
+      ["two trailing newlines", (d) => git(d, "config", "remote.origin.url", `${ok}\n\n`)],
+      ["blank second url", (d) => git(d, "config", "--add", "remote.origin.url", "")],
+      ["blank push url", (d) => git(d, "config", "--add", "remote.origin.pushurl", "")],
+    ];
+    for (const [name, setup] of cases) {
+      const r = run("https://github.com/natedog23z/t3boat", undefined, c.a, precloned(ok, setup));
+      assert.equal(r.guard, "origin-mismatch", name);
+      assert.equal(r.head, undefined, name);
+    }
+  });
+
+  it("QA r1: a repo named <x>.git is not the same as <x> (shell agrees with normalizeGitHubHttpsUrl)", () => {
+    const r = run("https://github.com/natedog23z/t3boat.git.git", undefined, c.a, precloned("https://github.com/natedog23z/t3boat.git"));
+    assert.equal(r.guard, "origin-mismatch");
+    assert.equal(r.head, undefined);
+    const same = run("https://github.com/natedog23z/t3boat.git.git", undefined, c.a, precloned("https://github.com/natedog23z/t3boat.git.git/"));
+    assert.equal(same.status, 0, same.stderr);
+  });
+
   it("still checks every fetch URL and the push URLs after normalizing", () => {
     const ok = "https://github.com/natedog23z/t3boat.git";
     const cases: [string, (d: string) => void][] = [
@@ -360,9 +386,11 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     let server: ReturnType<typeof createServer>;
     let base: string;
     const hits: string[] = [];
+    const authSeen: string[] = [];
     before(async () => {
       server = createServer((req, res) => {
         hits.push(`${req.method} ${req.url}`);
+        if (req.headers.authorization !== undefined || req.headers["x-t3boat-secret"] !== undefined) authSeen.push(String(req.url));
         if (req.url?.startsWith("/private/")) res.writeHead(401, { "WWW-Authenticate": 'Basic realm="GitHub"' }).end();
         else res.writeHead(404).end();
       });
@@ -432,6 +460,33 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
       assert.equal(r.guard, "repo-not-on-boat-env");
       assert.deepEqual(parseGitFailure(r.stdout), { step: "refresh", cause: "auth" });
       assert.equal(r.head, undefined);
+    });
+
+    it("QA r1: the fallback never sends credentials (askpass, repo-local helper, extraheader, ~/.netrc)", async () => {
+      const url = `${base}/private/repo.git`;
+      const bin = join(root, `askpass-${++n}`);
+      mkdirSync(bin);
+      const askpass = join(bin, "askpass.sh");
+      writeFileSync(askpass, "#!/bin/sh\necho dummy-not-a-secret\n");
+      chmodSync(askpass, 0o755);
+      const h = join(root, `home-netrc-${++n}`);
+      mkdirSync(h);
+      writeFileSync(join(h, ".netrc"), "machine 127.0.0.1 login dummy password dummy\n");
+      const credEnv = { GIT_ASKPASS: askpass, SSH_ASKPASS: askpass, HOME: h };
+      const before = authSeen.length;
+      // Missing dir: clone.
+      const clone = await runAsync(url, undefined, c.a, undefined, credEnv);
+      assert.equal(clone.guard, "repo-not-on-boat-env");
+      // Pre-clone lacking the SHA, with a repo-local helper and Authorization extraheader: fetch.
+      const dir = precloned(url, (d) => {
+        git(d, "config", "credential.helper", `!f() { echo username=dummy; echo password=dummy; }; f`);
+        git(d, "config", "http.extraHeader", "X-T3boat-Secret: dummy");
+      });
+      const fetch = await runAsync(url, undefined, "1".repeat(40), dir, credEnv);
+      assert.equal(fetch.guard, "repo-not-on-boat-env");
+      const refresh = await runAsync(url, "main", c.a, dir, credEnv, { refresh: true });
+      assert.equal(refresh.guard, "repo-not-on-boat-env");
+      assert.deepEqual(authSeen.slice(before), [], "no credential or extra header may reach the remote");
     });
 
     it("an origin mismatch is reported before any fetch (refresh never runs on a foreign checkout)", async () => {

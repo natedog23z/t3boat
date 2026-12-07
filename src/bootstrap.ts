@@ -91,7 +91,7 @@ export const NO_REDIRECTS = "http.followRedirects=false";
 export const GITFAIL_MARKER = "T3BOAT_GITFAIL=";
 
 export type GitFailureStep = "clone" | "fetch" | "refresh";
-export type GitFailureCause = "auth" | "network" | "redirect" | "other";
+export type GitFailureCause = "auth" | "network" | "redirect" | "missing" | "other";
 export interface GitFailure {
   step: GitFailureStep;
   cause: GitFailureCause;
@@ -104,33 +104,46 @@ export interface GitFailure {
  * with/without `.git`, with/without a trailing slash) and git's output is lower-cased before an exact `case`
  * match against single-quoted literals; anything else (a credential, port, query, extra path, ssh URL, a
  * second URL) matches nothing. Any other repo (an allowed ssh URL, a local path in tests) matches exactly.
+ * git's output is captured byte for byte: a `.` sentinel follows it, so command substitution cannot drop
+ * trailing newlines, and each accepted value is `<spelling>\n.` (exactly one URL line, nothing after it). A URL
+ * value ending in a newline or an extra blank URL therefore matches nothing.
  */
 function originCheckFunctions(repo: string): string {
   const forms = githubOriginForms(repo);
   const fold = forms ? ` | LC_ALL=C tr '[:upper:]' '[:lower:]'` : "";
   return (
-    `t3b_isorigin() { case "$1" in ${(forms ?? [repo]).map(sh).join("|")}) return 0;; esac; return 1; } &&` +
-    ` t3b_url() { git -C "$1" remote get-url $2 origin 2>/dev/null${fold}; } &&` +
+    `t3b_nl=$(printf '\\nx') && t3b_nl=\${t3b_nl%x} &&` +
+    ` t3b_isorigin() { case "$1" in ${(forms ?? [repo]).map((f) => `${sh(f)}"$t3b_nl."`).join("|")}) return 0;; esac; return 1; } &&` +
+    ` t3b_url() { { git -C "$1" remote get-url $2 origin 2>/dev/null && printf .; }${fold}; } &&` +
     ` t3b_origin_ok() { [ -d "$1/.git" ] && t3b_isorigin "$(t3b_url "$1")" && t3b_isorigin "$(t3b_url "$1" --all)" &&` +
     ` t3b_isorigin "$(t3b_url "$1" '--push --all')"; }`
   );
 }
 
 /**
- * Shell helper `t3b_gitfail <step> <git stderr>`: classifies a failed clone/fetch. A ref or commit that is
- * simply missing on a reachable remote returns 1 (the caller reports "not found"); anything else prints the
- * `repo-not-on-boat-env` guard and `T3BOAT_GITFAIL=<step>:<cause>` markers, git's last lines on stderr, and
- * returns 0.
+ * Shell helper `t3b_gitfail <step> <git stderr>`: a credential-free clone/fetch failed after local resolution
+ * did not find the code. Prints the `repo-not-on-boat-env` guard and `T3BOAT_GITFAIL=<step>:<cause>` markers
+ * (cause: auth, network, redirect, missing = the remote has no such ref/commit, other) and git's last lines on
+ * stderr. Always returns 0.
  */
 const GITFAIL_FUNCTION =
-  `t3b_gitfail() { case "$2" in *"couldn't find remote ref"*|*"not our ref"*|*"unadvertised object"*|*"no such remote ref"*) return 1;; esac;` +
-  ` case "$2" in` +
+  `t3b_gitfail() { case "$2" in` +
+  ` *"couldn't find remote ref"*|*"not our ref"*|*"unadvertised object"*|*"no such remote ref"*) t3b_cause=missing;` +
+  ` echo "t3boat: ref or commit not found (not local, and the remote has no such ref or commit)" >&2;;` +
   ` *"could not read Username"*|*"could not read Password"*|*"Authentication failed"*|*"terminal prompts disabled"*|*"not found"*|*"returned error: 401"*|*"returned error: 403"*|*"returned error: 404"*|*"Permission denied"*) t3b_cause=auth;;` +
   ` *"returned error: 30"[0-9]*|*"redirect"*) t3b_cause=redirect;;` +
   ` *"Could not resolve"*|*"Failed to connect"*|*"timed out"*|*"Connection refused"*|*"Connection reset"*|*"Network is unreachable"*|*"proxy"*|*"SSL"*|*"TLS"*) t3b_cause=network;;` +
   ` *) t3b_cause=other;; esac;` +
   ` echo "${GUARD_MARKER}${REPO_NOT_ON_BOAT_ENV}"; echo "${GITFAIL_MARKER}$1:$t3b_cause";` +
   ` [ -z "$2" ] || printf '%s\\n' "$2" | tail -n 5 | sed 's/^/t3boat: git said: /' >&2; return 0; }`;
+
+/**
+ * git `-c` options for every clone/fetch t3boat runs itself, after `http.followRedirects=false`: no credential
+ * helper (an empty value resets the list, including a helper in Boat's repo-local config), no askpass program
+ * and no extra HTTP headers (e.g. a repo-local `Authorization` extraheader), so t3boat's fallback never sends
+ * credentials, whatever the sandbox has configured.
+ */
+export const NO_CREDENTIALS = "-c credential.helper= -c core.askPass= -c http.extraHeader=";
 
 /**
  * Clones the repo (with the same origin URL as locally, so T3 matches the project by repository identity),
@@ -159,16 +172,19 @@ export function projectSetupCommand(
   opts: { refresh?: boolean } = {},
 ): string {
   const git = `git -C ${sh(dir)}`;
+  // For https, network git also runs with HOME pointing nowhere, so curl reads no ~/.netrc. (Git config is
+  // isolated separately; an allowed ssh repo keeps HOME for its known_hosts and keys.)
+  const netHome = /^https?:\/\//i.test(repo.trim()) ? `HOME=/nonexistent/t3boat ` : "";
   // Never follow HTTP redirects: GitHub redirects transferred/renamed repos, which would let an
   // allowlisted URL clone a repo now owned by someone else. A redirect fails the step instead.
-  const fetch = `git -c ${NO_REDIRECTS} -C ${sh(dir)} fetch --quiet`;
+  const fetch = `${netHome}git -c ${NO_REDIRECTS} ${NO_CREDENTIALS} -C ${sh(dir)} fetch --quiet`;
   const verify = (rev: string) => `${git} rev-parse --verify --quiet --end-of-options ${sh(`${rev}^{commit}`)}`;
   // Switch off system, global and env git config so user/system url.*.insteadOf, pushInsteadOf,
   // conditional includeIf or init.templateDir cannot load during clone or fetch. For git < 2.32
   // (before GIT_CONFIG_GLOBAL existed), point HOME and XDG_CONFIG_HOME at an empty temp dir until
   // `t3 project add` runs. Never prompt for credentials.
   const noGitConfig =
-    `{ unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR;` +
+    `{ unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS;` +
     ` export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0;` +
     ` t3b_home="$HOME"; t3b_empty=;` +
     ` t3b_gv=$(git --version 2>/dev/null | sed -n 's/^git version \\([0-9]*\\.[0-9]*\\).*/\\1/p');` +
@@ -183,7 +199,7 @@ export function projectSetupCommand(
   // branch ref resolves to today's remote tip (not the baked one) and a newer pinned commit is present.
   const refreshStep = opts.refresh
     ? ` && { t3b_e=$(${fetch} --prune --tags origin '+refs/heads/*:refs/remotes/origin/*' 2>&1) ||` +
-      ` { t3b_gitfail refresh "$t3b_e" || echo "t3boat: fetching the restored checkout failed" >&2; false; }; }`
+      ` { t3b_gitfail refresh "$t3b_e"; false; }; }`
     : "";
   const steps = [
     `export PATH="$HOME/.local/bin:$PATH"`,
@@ -194,9 +210,9 @@ export function projectSetupCommand(
       ` { t3b_origin_ok ${sh(dir)} ||` +
       ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: checkout dir exists and its origin is not the requested repo" >&2; false; }; }` +
       `${refreshStep};` +
-      ` elif t3b_e=$(git -c ${NO_REDIRECTS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)} 2>&1); then` +
+      ` elif t3b_e=$(${netHome}git -c ${NO_REDIRECTS} ${NO_CREDENTIALS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)} 2>&1); then` +
       ` { [ -z "$t3b_e" ] || printf '%s\\n' "$t3b_e" >&2; } && ${postCloneCheck};` +
-      ` else t3b_gitfail clone "$t3b_e" || echo "t3boat: clone failed" >&2; false; fi; }`,
+      ` else t3b_gitfail clone "$t3b_e"; false; fi; }`,
   ];
   if (ref) {
     // A branch name gets a local branch at the remote tip; anything else is checked out detached.
@@ -206,8 +222,7 @@ export function projectSetupCommand(
         `t3b_c=$(${verify(ref)}); then :;` +
         ` elif t3b_e=$(${fetch} origin ${sh(ref)} 2>&1); then` +
         ` t3b_c=$(${verify("FETCH_HEAD")}) || { echo "t3boat: ref not found: "${sh(ref)} >&2; false; };` +
-        ` elif t3b_gitfail fetch "$t3b_e"; then false;` +
-        ` else echo "t3boat: ref not found: "${sh(ref)} >&2; false; fi; }`,
+        ` else t3b_gitfail fetch "$t3b_e"; false; fi; }`,
       `{ if [ -n "$t3b_branch" ]; then ${git} checkout --quiet -B ${sh(ref)} "$t3b_c" &&` +
         ` { ${git} branch --quiet --set-upstream-to=${sh(`origin/${ref}`)} ${sh(ref)} 2>/dev/null || true; };` +
         ` else ${git} checkout --quiet --detach "$t3b_c"; fi; }`,
@@ -216,7 +231,7 @@ export function projectSetupCommand(
   if (opts.refresh && !ref && !expectedSha) {
     // A restored checkout sits on the baked commit: with no ref or sha, move it to the remote default
     // branch's current tip (where a fresh clone would be), as a local branch tracking it.
-    const def = `git -c ${NO_REDIRECTS} -C ${sh(dir)} remote set-head origin --auto`;
+    const def = `${netHome}git -c ${NO_REDIRECTS} ${NO_CREDENTIALS} -C ${sh(dir)} remote set-head origin --auto`;
     steps.push(
       `{ ${def} >/dev/null 2>&1 && t3b_def=$(${git} symbolic-ref --quiet --short refs/remotes/origin/HEAD) &&` +
         ` t3b_def="\${t3b_def#origin/}" && [ -n "$t3b_def" ] && t3b_c=$(${verify("refs/remotes/origin/HEAD")}) &&` +
@@ -229,8 +244,7 @@ export function projectSetupCommand(
     steps.push(
       `{ ${git} cat-file -e ${sh(`${expectedSha}^{commit}`)} 2>/dev/null ||` +
         ` { t3b_e=; if t3b_e=$(${fetch} origin ${sh(expectedSha)} 2>&1); then :;` +
-        ` elif t3b_gitfail fetch "$t3b_e"; then false;` +
-        ` else echo "t3boat: commit not found on the remote: "${sh(expectedSha)} >&2; false; fi; }; }`,
+        ` else t3b_gitfail fetch "$t3b_e"; false; fi; }; }`,
       `${git} checkout --quiet --detach ${sh(expectedSha)}`,
     );
   }
@@ -325,7 +339,7 @@ export function parseGuardFailure(stdout: string): string | undefined {
 
 /** The failed git step and cause `projectSetupCommand` reported with `repo-not-on-boat-env`, or undefined. */
 export function parseGitFailure(stdout: string): GitFailure | undefined {
-  const m = stdout.match(/^T3BOAT_GITFAIL=(clone|fetch|refresh):(auth|network|redirect|other)\s*$/m);
+  const m = stdout.match(/^T3BOAT_GITFAIL=(clone|fetch|refresh):(auth|network|redirect|missing|other)\s*$/m);
   return m ? { step: m[1] as GitFailureStep, cause: m[2] as GitFailureCause } : undefined;
 }
 

@@ -283,6 +283,14 @@ describe("https GitHub origin normalization", () => {
       `${CANON}/`,
       `${CANON}.git/`,
     ]);
+    // A repo literally named t3boat.git: `.../t3boat.git` would name t3boat, so it is not a spelling of it.
+    assert.deepEqual(githubOriginForms("https://github.com/natedog23z/t3boat.git.git"), [
+      `${CANON}.git.git`,
+      `${CANON}.git.git/`,
+    ]);
+    for (const u of ["https://github.com/a/b", "https://github.com/a/b.git.git", "https://github.com/a/x.gitx"]) {
+      for (const f of githubOriginForms(u)!) assert.equal(normalizeGitHubHttpsUrl(f), normalizeGitHubHttpsUrl(u), `${u} -> ${f}`);
+    }
     assert.equal(githubOriginForms("git@github.com:natedog23z/t3boat.git"), undefined);
     assert.equal(githubOriginForms("/tmp/origin"), undefined);
   });

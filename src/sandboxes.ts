@@ -51,6 +51,7 @@ import {
   displayRepo,
   ENV_NAME_RE,
   isCredentialEnvEntry,
+  parseGitHubRepo,
   redactRepo,
   repoLabel,
   validateCreateInput,
@@ -638,9 +639,13 @@ function sanitizeRecord(s: ManagedSandbox): ManagedSandbox {
   return clean;
 }
 
-/** Repo URL → directory name, e.g. git@github.com:a/b.git → b */
+/**
+ * Repo URL → directory name, e.g. git@github.com:a/b.git → b. For a GitHub URL it is the parsed repo name
+ * (`.git` suffix and trailing slash dropped in any letter case), the directory Boat pre-clones into. The name's
+ * own case is kept: the checkout path is case-sensitive, so pass the repo name in its real case.
+ */
 const repoDirName = (repo: string) =>
-  repo.replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop() || "workspace";
+  parseGitHubRepo(repo)?.name ?? (repo.replace(/\/+$/, "").replace(/\.git$/i, "").split(/[/:]/).pop() || "workspace");
 
 /** One parsed `t3 thread list` result (see `threadListCommand`). */
 interface Listing {

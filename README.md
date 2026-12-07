@@ -78,7 +78,9 @@ boat env add-repo <env> <owner>/<repo>
 Boat then clones it into `/home/user/<repo>` with an `https://github.com/<owner>/<repo>.git` origin and its own
 credential helper. t3boat reuses that checkout (`https://github.com/<owner>/<repo>`, with or without `.git` or a
 trailing slash, names the same repo), verifies the origin and checks out and verifies the exact commit
-(`expectedSha`). Pass the environment as `boatEnvironment`.
+(`expectedSha`). Pass the environment as `boatEnvironment` (a plain name of `[A-Za-z0-9._-]`; other names are
+shown as `<env>` in error messages). The checkout dir is `/home/user/<repo name>` taken from the URL you pass
+(`.git` and a trailing slash dropped): the path is case-sensitive, so spell the repo name in its real case.
 
 - **Private repos need Boat's clone.** t3boat runs git with global/system config off and credential prompts off,
   so it cannot clone a private repo or fetch a commit Boat's checkout lacks. When the checkout is missing (or lacks
@@ -87,7 +89,10 @@ trailing slash, names the same repo), verifies the origin and checks out and ver
   `boat env add-repo <env> <owner>/<repo>`, then retry (the message names your environment when you passed
   `boatEnvironment`). The sandbox is deleted, as for every commit-guard failure.
 - **Public repos may fall back** to t3boat's unauthenticated clone (same hardened git: no redirects, no
-  global/system config, origin and exact-commit checks), so they work without the preflight. Adding them to the
+  global/system config, origin and exact-commit checks), so they work without the preflight. That fallback is
+  really unauthenticated: every clone/fetch t3boat runs resets credential helpers (`-c credential.helper=`, which
+  also drops a helper in Boat's repo-local config), the askpass program and extra HTTP headers, unsets
+  `GIT_ASKPASS`/`SSH_ASKPASS`, and for https runs with `HOME` pointing nowhere (no `~/.netrc`). Adding them to the
   environment is still faster and preferred.
 
 t3boat does not forward credentials (for example a `credential.helper` from your global git config) into its git:
@@ -682,9 +687,11 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   URL (`--all`) and every push URL (`--push --all`) must each equal one of the requested repo's accepted spellings.
   For an https GitHub repo those are precomputed in TypeScript (`githubOriginForms` in `src/guards.ts`): lower case,
   with and without `.git`, with and without one trailing slash; git's output is lower-cased and compared exactly
-  (a shell `case` on quoted literals, no regex in the shell). Anything else fails with `origin-mismatch`: another
-  owner or repo, credentials in the URL (`user:token@`), a port, a query or fragment, an extra path segment, ssh or
-  http, or a second URL. An allowed ssh repo must match exactly. A fresh clone is checked the same way. After the checkout the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
+  (a shell `case` on quoted literals, no regex in the shell). Spellings that would name another repo are left out
+  (for a repo literally named `x.git`, `.../x.git` names `x`). git's output is captured byte for byte (a sentinel
+  keeps trailing newlines), so each check must print exactly one URL line. Anything else fails with
+  `origin-mismatch`: another owner or repo, credentials in the URL (`user:token@`), a port, a query or fragment, an
+  extra path segment, ssh or http, a URL ending in a newline, or a second (even blank) URL. An allowed ssh repo must match exactly. A fresh clone is checked the same way. After the checkout the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
   `boat_sandbox_create` / `boat_sandbox_list` (and the CLI). Pass `expectedSha` (full 40-hex SHA,
   `--expected-sha` on the CLI) to pin the checkout: that commit is checked out (after `ref`, if given), and if HEAD
   differs (or cannot be read) the create fails and the sandbox is deleted. The whole clone/checkout/HEAD step is
@@ -695,8 +702,8 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   credentials, `GIT_TERMINAL_PROMPT=0`, the same hardening as above). If that fails, the guard code is
   `repo-not-on-boat-env` and the error starts with the fix (`boat env add-repo <env> <owner>/<repo>`, then retry);
   git's own output (such as "could not read Username") only follows as detail. The cause is classed cheaply from
-  git's message: credentials needed or repo not found, network, redirect, or other. A ref or commit that a
-  reachable remote simply does not have is still reported as "ref not found" / "commit not found on the remote".
+  git's message: credentials needed or repo not found, network, redirect, missing (the remote has no such ref or
+  commit: not pushed yet?), or other. t3boat's own clone/fetch never sends credentials (see *Repo preflight*).
   See *Repo preflight*. Without `expectedSha`, `ref` (branch, tag or SHA) is checked
   out and `headSha` tells you what it resolved to, so QA can record it and a merge can be pinned to it.
 

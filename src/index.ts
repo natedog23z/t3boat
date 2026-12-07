@@ -177,7 +177,7 @@ server.registerTool(
         .optional()
         .describe("Broadest runtime mode agents here may use there. Default full-access."),
       size: z.enum(SIZES).optional().describe("boat machine size, capped by T3BOAT_MAX_SIZE (default small)."),
-      boatEnvironment: z.string().optional().describe("boat environment (repos/secrets/credentials preset) whose pre-cloned repo is reused; named in the repo-not-on-boat-env fix. Default: the account's base."),
+      boatEnvironment: z.string().optional().describe("boat environment (repos/secrets/credentials preset) whose pre-cloned repo is reused; named in the repo-not-on-boat-env fix (plain names of [A-Za-z0-9._-] only, else shown as <env>). Default: the account's base."),
       env: z
         .record(z.string(), z.string())
         .optional()

@@ -95,7 +95,8 @@ export function normalizeGitHubHttpsUrl(url: string): string | undefined {
  */
 export function githubOriginForms(repo: string): string[] | undefined {
   const c = normalizeGitHubHttpsUrl(repo);
-  return c ? [c, `${c}.git`, `${c}/`, `${c}.git/`] : undefined;
+  // Keep only spellings that normalize back to this repo: for a repo named `r.git`, `.../r.git` names `r`.
+  return c ? [c, `${c}.git`, `${c}/`, `${c}.git/`].filter((f) => normalizeGitHubHttpsUrl(f) === c) : undefined;
 }
 
 /** True when both URLs are strict https GitHub URLs naming the same repo (see `normalizeGitHubHttpsUrl`). */
@@ -154,7 +155,7 @@ export interface RepoNotOnBoatEnvInput {
   dir: string;
   boatEnvironment?: string;
   /** The failed step and coarse cause (from the `T3BOAT_GITFAIL=` marker), when known. */
-  failure?: { step: "clone" | "fetch" | "refresh"; cause: "auth" | "network" | "redirect" | "other" };
+  failure?: { step: "clone" | "fetch" | "refresh"; cause: "auth" | "network" | "redirect" | "missing" | "other" };
   ref?: string;
   expectedSha?: string;
 }
@@ -180,6 +181,7 @@ export function repoNotOnBoatEnvMessage(input: RepoNotOnBoatEnvInput): string {
     auth: "git needed credentials or GitHub reported the repository as not found (a private or inaccessible repo)",
     network: "git could not reach GitHub (network or proxy error)",
     redirect: "GitHub answered with a redirect (repo renamed or transferred?), and redirects are refused",
+    missing: "the remote has no such ref or commit (not pushed yet?)",
     other: "the credential-free clone/fetch failed",
   }[input.failure?.cause ?? "other"];
   return (
