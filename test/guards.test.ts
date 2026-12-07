@@ -6,6 +6,7 @@ import {
   allowedOwners,
   assertRepoAllowed,
   assertSizeAllowed,
+  boatType,
   isGitHubSshUrl,
   isValidRef,
   isValidSha,
@@ -320,5 +321,13 @@ describe("repoNotOnBoatEnvMessage", () => {
     const refresh = repoNotOnBoatEnvMessage({ ...base, ref: "main", failure: { step: "refresh", cause: "redirect" } });
     assert.match(refresh, /snapshot checkout at \/home\/user\/t3boat could not be refreshed/);
     assert.match(refresh, /redirect/);
+  });
+});
+
+describe("boatType", () => {
+  it("maps t3boat sizes to boat's --type names", () => {
+    assert.equal(boatType("small"), "small");
+    assert.equal(boatType("medium"), "default");
+    assert.equal(boatType("large"), "large");
   });
 });

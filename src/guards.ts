@@ -230,6 +230,17 @@ export const DEFAULT_MAX_SIZE: Size = "small";
 /** Sent when the caller names no size, so the cap never depends on boat's own default. */
 export const DEFAULT_SIZE: Size = SIZES[0];
 
+/**
+ * boat's own name for each size. boat calls the 4 vCPU / 8 GB machine `default`, not `medium`
+ * (`--type` accepts small | default | large | xlarge), so `medium` must be translated.
+ */
+const BOAT_TYPE: Record<Size, string> = { small: "small", medium: "default", large: "large" };
+
+/** The `type` value boat's API expects for a t3boat size. */
+export function boatType(size: Size): string {
+  return BOAT_TYPE[size];
+}
+
 /** `T3BOAT_MAX_SIZE` (small | medium | large), else small. */
 export function maxSize(env: NodeJS.ProcessEnv = process.env): Size {
   const raw = env.T3BOAT_MAX_SIZE?.trim().toLowerCase();

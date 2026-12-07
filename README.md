@@ -612,7 +612,7 @@ manage each other's sandboxes without overwriting each other's records:
 | `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (never renewed: it parks, then the GC deletes it; a failed bake loses its protection first) |
 | `T3BOAT_ALLOWED_OWNERS` | `natedog23z`; comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
 | `T3BOAT_ALLOW_SSH_REPOS` | unset (https only); `1` = opt in to GitHub ssh URLs (`git@github.com:...`, `ssh://git@github.com/...`) — **weaker**: GitHub follows repository transfers server-side over ssh past the owner allowlist |
-| `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request |
+| `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request. `medium` is sent to boat as its `default` type (4 vCPU, 8 GB); boat's `large` needs a paid plan (not the trial) |
 | `T3BOAT_DOCTOR_STRICT` | `1` = `doctor` / `boat_doctor` treat an unverifiable AI proxy state as a failure |
 | `T3BOAT_SNAPSHOT_MAX_AGE_DAYS` | `7`; a snapshot older than this is stale (see *Golden boot*) |
 | `T3BOAT_SNAPSHOT_STALE` | `warn`; what a create does with a stale snapshot: `warn` (boot cold with a warning) or `rebake` (bake a fresh one first) |

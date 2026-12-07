@@ -502,10 +502,10 @@ describe("pre-VM rejection", () => {
   it("rejects a size above the default cap", () => rejectsWithoutVm({ size: "large" }, /exceeds the cap small/));
   it("rejects a size above an env cap", () =>
     rejectsWithoutVm({ size: "large" }, /exceeds the cap medium/, { T3BOAT_MAX_SIZE: "medium" }));
-  it("passes an allowed size to boat as type", async () => {
+  it("passes an allowed size to boat as type, using boat's name for medium", async () => {
     const { boat, manager } = setup({}, { T3BOAT_MAX_SIZE: "medium" });
     await create(manager, { size: "medium" });
-    assert.equal(boat.created[0]!.type, "medium");
+    assert.equal(boat.created[0]!.type, "default");
   });
   it("always sends an explicit type (small) when no size is given", async () => {
     const { boat, manager } = setup({}, { T3BOAT_MAX_SIZE: "large" });
