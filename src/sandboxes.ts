@@ -47,6 +47,7 @@ import {
   REPO_NOT_ON_BOAT_ENV,
   repoNotOnBoatEnvMessage,
   DEFAULT_SIZE,
+  boatType,
   type Size,
   displayRepo,
   ENV_NAME_RE,
@@ -1188,7 +1189,7 @@ export class SandboxManager {
         idempotencyKey: randomUUID(),
         ...(Object.keys(env).length ? { env } : {}),
         // Always explicit, so the size cap never depends on boat's default machine type.
-        type: opts.size ?? DEFAULT_SIZE,
+        type: boatType((opts.size ?? DEFAULT_SIZE) as Size),
         ...(opts.boatEnvironment ? { environment: opts.boatEnvironment } : {}),
         ...(extra.from ? { from: extra.from } : {}),
         })
