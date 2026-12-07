@@ -344,9 +344,7 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     ];
     for (const [name, setup] of cases) {
       const dir = precloned(ok, setup);
-      // Some git versions ignore an empty pushurl entirely (the push URL is then the valid fetch URL): harmless.
-      const push = spawnSync("git", ["-C", dir, "remote", "get-url", "--push", "--all", "origin"], { env: gitEnv, encoding: "utf8" }).stdout;
-      if (name === "blank push url" && push === `${ok}\n`) continue;
+      // Some git versions (e.g. 2.52) hide an empty pushurl from get-url: the raw-config check still fails it.
       const r = run("https://github.com/natedog23z/t3boat", undefined, c.a, dir);
       assert.equal(r.guard, "origin-mismatch", name);
       assert.equal(r.head, undefined, name);
@@ -371,6 +369,91 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     const b = run(origin, `late-${n}`, undefined, dir);
     assert.equal(b.status, 0, b.stderr);
     assert.equal(b.head, fresh);
+  });
+
+  describe("QA r3: snapshot refresh writes refs back atomically, never through symrefs, never deleting tags", () => {
+    /** A fresh origin (main + side) and a clone of it, so these tests don't disturb the shared fixtures. */
+    function fixture() {
+      const o = join(root, `r3-origin-${++n}`);
+      mkdirSync(o);
+      git(o, "init", "-q", "-b", "main");
+      writeFileSync(join(o, "f.txt"), "1\n");
+      git(o, "add", "f.txt");
+      git(o, "commit", "-q", "-m", "one");
+      git(o, "branch", "side");
+      const d = join(root, `r3-clone-${++n}`);
+      git(root, "clone", "-q", o, d);
+      git(d, "tag", "local-only");
+      return { o, d };
+    }
+    const commit = (repo: string, msg: string) => {
+      writeFileSync(join(repo, "f.txt"), `${msg}\n`);
+      git(repo, "commit", "-q", "-am", msg);
+      return git(repo, "rev-parse", "HEAD");
+    };
+    const refs = (d: string) => git(d, "for-each-ref", "--format=%(refname) %(objectname) %(symref)").split("\n").sort();
+
+    it("a failed ref write leaves every existing ref, tag and origin/HEAD untouched", () => {
+      const { o, d } = fixture();
+      git(o, "branch", "new-branch");
+      commit(o, "two");
+      const before = refs(d);
+      mkdirSync(join(d, ".git", "refs", "remotes", "origin"), { recursive: true });
+      writeFileSync(join(d, ".git", "refs", "remotes", "origin", "new-branch.lock"), "");
+      const r = run(o, "main", undefined, d, {}, { refresh: true });
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /could not update the checkout's refs after the refresh \(left unchanged\)/);
+      assert.deepEqual(refs(d), before);
+      assert.equal(git(d, "rev-parse", "--verify", "refs/remotes/origin/HEAD"), git(d, "rev-parse", "refs/remotes/origin/main"));
+    });
+
+    it("a successful refresh never deletes a local branch through a symref alias, keeps reflogs and local tags", () => {
+      const { o, d } = fixture();
+      git(d, "checkout", "-q", "-b", "mine");
+      const mine = commit(d, "mine");
+      git(d, "checkout", "-q", "main");
+      git(d, "symbolic-ref", "refs/remotes/origin/alias", "refs/heads/mine");
+      commit(o, "two");
+      git(d, "fetch", "-q"); // gives origin/main a reflog entry to keep
+      const reflogBefore = git(d, "reflog", "show", "refs/remotes/origin/main").split("\n").length;
+      assert.ok(reflogBefore >= 1);
+      const tip = commit(o, "three");
+      git(o, "tag", "upstream-tag");
+      git(o, "branch", "-q", "-D", "side");
+      const r = run(o, "main", undefined, d, {}, { refresh: true });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.head, tip);
+      assert.equal(git(d, "rev-parse", "refs/heads/mine"), mine, "local branch kept");
+      assert.equal(git(d, "symbolic-ref", "refs/remotes/origin/alias"), "refs/heads/mine", "alias left alone");
+      assert.equal(git(d, "rev-parse", "refs/tags/local-only"), git(d, "rev-parse", "refs/heads/mine~1"), "local tag kept");
+      assert.equal(git(d, "rev-parse", "refs/tags/upstream-tag"), tip, "new upstream tag arrives");
+      assert.ok(!refs(d).some((l) => l.startsWith("refs/remotes/origin/side ")), "branch deleted upstream is pruned");
+      assert.ok(git(d, "reflog", "show", "refs/remotes/origin/main").split("\n").length > reflogBefore, "reflog appended, not reset");
+    });
+
+    it("an existing tag is never moved, even if upstream moved it", () => {
+      const { o, d } = fixture();
+      git(o, "tag", "moving", "main");
+      git(d, "fetch", "-q", "--tags");
+      const old = git(d, "rev-parse", "refs/tags/moving");
+      commit(o, "four");
+      git(o, "tag", "-f", "moving", "main");
+      const r = run(o, "main", undefined, d, {}, { refresh: true });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(git(d, "rev-parse", "refs/tags/moving"), old);
+    });
+
+    it("a default branch named refs/... (refs/heads/refs/release) refreshes like any branch", () => {
+      const { o, d } = fixture();
+      git(o, "branch", "refs/release");
+      git(o, "symbolic-ref", "HEAD", "refs/heads/refs/release");
+      git(o, "checkout", "-q", "refs/release");
+      const tip = commit(o, "release");
+      const r = run(o, undefined, undefined, d, {}, { refresh: true });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.head, tip);
+      assert.equal(git(d, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/refs/release");
+    });
   });
 
   it("QA r1: a repo named <x>.git is not the same as <x> (shell agrees with normalizeGitHubHttpsUrl)", () => {

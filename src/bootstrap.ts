@@ -106,7 +106,8 @@ export interface GitFailure {
  * second URL) matches nothing. Any other repo (an allowed ssh URL, a local path in tests) matches exactly.
  * git's output is captured byte for byte: a `.` sentinel follows it, so command substitution cannot drop
  * trailing newlines, and each accepted value is `<spelling>\n.` (exactly one URL line, nothing after it). A URL
- * value ending in a newline or an extra blank URL therefore matches nothing.
+ * value ending in a newline or an extra blank URL therefore matches nothing, and the raw `remote.origin.url` /
+ * `remote.origin.pushurl` config may hold no empty value (which some git versions hide from `get-url`).
  */
 function originCheckFunctions(repo: string): string {
   const forms = githubOriginForms(repo);
@@ -116,7 +117,10 @@ function originCheckFunctions(repo: string): string {
     ` t3b_isorigin() { case "$1" in ${(forms ?? [repo]).map((f) => `${sh(f)}"$t3b_nl."`).join("|")}) return 0;; esac; return 1; } &&` +
     ` t3b_url() { { git -C "$1" remote get-url $2 origin 2>/dev/null && printf .; }${fold}; } &&` +
     ` t3b_origin_ok() { [ -d "$1/.git" ] && t3b_isorigin "$(t3b_url "$1")" && t3b_isorigin "$(t3b_url "$1" --all)" &&` +
-    ` t3b_isorigin "$(t3b_url "$1" '--push --all')"; }`
+    ` t3b_isorigin "$(t3b_url "$1" '--push --all')" && t3b_noblank "$1" remote.origin.url && t3b_noblank "$1" remote.origin.pushurl; } &&` +
+    // The raw config, too: some git versions skip an empty url/pushurl value in get-url, so an empty (or
+    // multi-line) configured value fails here instead of passing as the fetch URL.
+    ` t3b_noblank() { ! git -C "$1" config --get-all "$2" 2>/dev/null | grep -q '^$'; }`
   );
 }
 
@@ -188,18 +192,28 @@ export function projectSetupCommand(
   // Never follow HTTP redirects: GitHub redirects transferred/renamed repos, which would let an
   // allowlisted URL clone a repo now owned by someone else. A redirect fails the step instead.
   const fetch = `${netEnv} git -c ${NO_REDIRECTS} ${NO_CREDENTIALS} fetch --quiet`;
-  // Prepares the scratch dir once: an empty bare repo holding copies of the checkout's refs (so the fetch
-  // negotiates with what the checkout already has) and its shallow file.
+  // Prepares the scratch dir once: an empty bare repo holding copies of the checkout's branches and
+  // remote-tracking branches (so the fetch negotiates with what the checkout already has; symrefs skipped)
+  // and its shallow file. Tags are not seeded: the refresh only adds missing tags and never moves one.
   const scratchFunction =
     `t3b_scratch() { [ -z "$t3b_net" ] || return 0; t3b_net=$(mktemp -d) &&` +
     ` git init --quiet --bare "$t3b_net" >/dev/null &&` +
     ` { [ ! -f ${sh(`${dir}/.git/shallow`)} ] || cp ${sh(`${dir}/.git/shallow`)} "$t3b_net/shallow"; } &&` +
-    ` ${git} for-each-ref --format='create %(refname) %(objectname)' refs/remotes/origin refs/tags refs/heads |` +
-    ` grep -v '^create refs/remotes/origin/HEAD ' | ${scratchGit} update-ref --stdin; }`;
-  // Copies the scratch dir's remote-tracking branches and tags back into the checkout (after a refresh).
+    ` ${git} for-each-ref --format='%(refname) %(objectname) %(symref)' refs/remotes/origin refs/heads |` +
+    ` awk '$3 == "" { print "create " $1 " " $2 }' | ${scratchGit} update-ref --stdin; }`;
+  // Copies the refresh into the checkout in ONE atomic `update-ref --no-deref --stdin` transaction (all or
+  // nothing; symbolic refs are never followed): remote-tracking branches are updated (reflogs kept) and those
+  // gone upstream deleted; tags are only created when missing, never moved or deleted; symbolic refs
+  // (origin/HEAD, any alias) are left alone. On any failure the checkout's refs are untouched.
   const syncRefs =
-    `{ ${git} for-each-ref --format='delete %(refname)' refs/remotes/origin refs/tags | grep -v '^delete refs/remotes/origin/HEAD$' | ${git} update-ref --stdin &&` +
-    ` ${scratchGit} for-each-ref --format='create %(refname) %(objectname)' refs/remotes/origin refs/tags | grep -v '^create refs/remotes/origin/HEAD ' | ${git} update-ref --stdin; }`;
+    `{ ${git} for-each-ref --format='%(refname) %(symref)' refs/remotes/origin refs/tags >"$t3b_net/t3b-old" &&` +
+    ` ${scratchGit} for-each-ref --format='%(refname) %(objectname)' refs/remotes/origin refs/tags >"$t3b_net/t3b-new" &&` +
+    ` awk 'FILENAME == ARGV[1] { have[$1] = 1; if ($2 != "") sym[$1] = 1; next }` +
+    ` { seen[$1] = 1; if (sym[$1] || $1 == "refs/remotes/origin/HEAD") next;` +
+    ` if (index($1, "refs/tags/") == 1) { if (!have[$1]) print "create " $1 " " $2; next } print "update " $1 " " $2 }` +
+    ` END { for (r in have) if (index(r, "refs/remotes/origin/") == 1 && !sym[r] && !seen[r] && r != "refs/remotes/origin/HEAD") print "delete " r }'` +
+    ` "$t3b_net/t3b-old" "$t3b_net/t3b-new" | ${git} update-ref --no-deref --stdin ||` +
+    ` { echo "t3boat: could not update the checkout's refs after the refresh (left unchanged)" >&2; false; }; }`;
   const verify = (rev: string) => `${git} rev-parse --verify --quiet --end-of-options ${sh(`${rev}^{commit}`)}`;
   // Switch off system, global and env git config so user/system url.*.insteadOf, pushInsteadOf,
   // conditional includeIf or init.templateDir cannot load during clone or fetch. For git < 2.32
@@ -257,9 +271,11 @@ export function projectSetupCommand(
     // The default branch comes from `ls-remote --symref` in the scratch dir (same isolation as the fetch).
     const def =
       `t3b_scratch && t3b_def=$(${netEnv} git -c ${NO_REDIRECTS} ${NO_CREDENTIALS} ls-remote --symref ${sh(repo)} HEAD 2>/dev/null |` +
-      ` while read -r t3b_a t3b_b t3b_r; do if [ "$t3b_a" = "ref:" ] && [ "$t3b_r" = HEAD ]; then printf '%s' "\${t3b_b#refs/heads/}"; fi; done)`;
+      ` while read -r t3b_a t3b_b t3b_r; do if [ "$t3b_a" = "ref:" ] && [ "$t3b_r" = HEAD ]; then` +
+      ` case "$t3b_b" in (refs/heads/?*) printf '%s' "\${t3b_b#refs/heads/}";; esac; fi; done)`;
     steps.push(
-      `{ ${def} && case "$t3b_def" in ""|refs/*|-*) false;; esac &&` +
+      // Any valid branch name (even one starting with refs/, e.g. refs/heads/refs/release) is accepted.
+      `{ ${def} && case "$t3b_def" in ""|-*) false;; esac && git check-ref-format "refs/heads/$t3b_def" &&` +
         ` ${git} symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$t3b_def" &&` +
         ` t3b_c=$(${verify("refs/remotes/origin/HEAD")}) &&` +
         ` ${git} checkout --quiet -B "$t3b_def" "$t3b_c" &&` +

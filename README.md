@@ -93,8 +93,8 @@ trailing slash, names the same repo), verifies the origin and checks out and ver
   really unauthenticated. A fetch into an existing checkout runs from a pristine, empty scratch git dir
   (`GIT_DIR` is a temp dir; `GIT_OBJECT_DIRECTORY` writes the objects into the checkout) against the requested URL,
   so none of Boat's repo-local config applies: no credential helper, `http.<url>.extraHeader`,
-  `http.<url>.followRedirects`, `remote.origin.*` or include, URL-scoped or not. The remote-tracking branches and
-  tags are copied back afterwards. Every clone/fetch t3boat runs also resets credential helpers, the askpass program
+  `http.<url>.followRedirects`, `remote.origin.*` or include, URL-scoped or not. After a snapshot refresh the result is written back into the
+  checkout in one atomic ref transaction (see *Create from a snapshot*). Every clone/fetch t3boat runs also resets credential helpers, the askpass program
   and extra HTTP headers on the command line, unsets `GIT_ASKPASS`/`SSH_ASKPASS`, and for https runs with `HOME`
   pointing nowhere (no `~/.netrc`). Adding them to the
   environment is still faster and preferred.
@@ -427,9 +427,14 @@ is unchanged.
 - the sandbox is created with `from: <name>` (start pacing, kind `create`); no install runs;
 - the shared post-boot T3 init runs: start `t3 serve`, then the guarded checkout **with a fetch first** (a restored
   checkout is as old as the bake, so branches and tags are fetched and `ref` resolves to today's tip; the exact
-  commit is checked out and `expectedSha`/`headSha` are enforced as in slice 1, delete on mismatch). With no
-  `ref` and no `expectedSha`, the remote's **default branch** is resolved after the fetch
-  (`git remote set-head origin --auto`) and its tip is checked out on that branch, so the create never runs on the
+  commit is checked out and `expectedSha`/`headSha` are enforced as in slice 1, delete on mismatch). The fetch
+  runs in an isolated scratch git dir (see *Repo preflight*); its result is written into the checkout in **one
+  atomic** `git update-ref --no-deref --stdin` transaction: remote-tracking branches are updated (reflogs kept) and
+  those deleted upstream are removed, tags are only added when missing (never moved or deleted), and symbolic refs
+  (`origin/HEAD`, any alias) are never followed or changed. If any ref can't be written, nothing changes and the
+  create fails. With no `ref` and no `expectedSha`, the remote's **default branch** is read with
+  `git ls-remote --symref <repo> HEAD` (same isolation; any valid branch name, including one like `refs/release`),
+  `origin/HEAD` is pointed at it and its tip is checked out on that branch, so the create never runs on the
   baked commit. `headSha` reports the resolved tip; if the default branch can't be resolved, the create fails.
   The fetch runs with t3boat's credential-free git: for a private repo whose restored checkout can't be refreshed it
   fails with `repo-not-on-boat-env` (see *Repo preflight*), and the sandbox is deleted.
@@ -695,7 +700,9 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
   (for a repo literally named `x.git`, `.../x.git` names `x`). git's output is captured byte for byte (a sentinel
   keeps trailing newlines), so each check must print exactly one URL line. Anything else fails with
   `origin-mismatch`: another owner or repo, credentials in the URL (`user:token@`), a port, a query or fragment, an
-  extra path segment, ssh or http, a URL ending in a newline, or a second (even blank) URL. An allowed ssh repo must match exactly. A fresh clone is checked the same way. After the checkout the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
+  extra path segment, ssh or http, a URL ending in a newline, or a second (even blank) URL. The raw
+  `remote.origin.url` / `remote.origin.pushurl` config is checked for empty values too, since some git versions
+  (e.g. 2.52) hide an empty `pushurl` from `get-url`. An allowed ssh repo must match exactly. A fresh clone is checked the same way. After the checkout the sandbox reports its real `git rev-parse HEAD`, returned as `headSha` by
   `boat_sandbox_create` / `boat_sandbox_list` (and the CLI). Pass `expectedSha` (full 40-hex SHA,
   `--expected-sha` on the CLI) to pin the checkout: that commit is checked out (after `ref`, if given), and if HEAD
   differs (or cannot be read) the create fails and the sandbox is deleted. The whole clone/checkout/HEAD step is

@@ -532,7 +532,7 @@ describe("projectSetupCommand", () => {
     const beforeClone = cmd.slice(0, cloneIdx);
     assert.match(beforeClone, /GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=\/dev\/null/);
     // The origin check is one shell function covering get-url, get-url --all and get-url --push --all ...
-    assert.match(beforeClone, /t3b_origin_ok\(\) \{ \[ -d "\$1\/\.git" \] && t3b_isorigin "\$\(t3b_url "\$1"\)" && t3b_isorigin "\$\(t3b_url "\$1" --all\)" && t3b_isorigin "\$\(t3b_url "\$1" '--push --all'\)"; \}/);
+    assert.match(beforeClone, /t3b_origin_ok\(\) \{ \[ -d "\$1\/\.git" \] && t3b_isorigin "\$\(t3b_url "\$1"\)" && t3b_isorigin "\$\(t3b_url "\$1" --all\)" && t3b_isorigin "\$\(t3b_url "\$1" '--push --all'\)" && t3b_noblank "\$1" remote\.origin\.url && t3b_noblank "\$1" remote\.origin\.pushurl; \}/);
     assert.match(beforeClone, /t3b_url\(\) \{ \{ git -C "\$1" remote get-url \$2 origin 2>\/dev\/null && printf \.; \}/);
     // ... run on the reused dir and again after a fresh clone.
     assert.match(beforeClone, /t3b_origin_ok '\/home\/user\/t3boat' \|\| \{ echo "T3BOAT_GUARD=origin-mismatch"/);
