@@ -351,7 +351,7 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     }
   });
 
-  it("fetches a commit the pre-clone lacks through the scratch dir, and checks it out", () => {
+  it("fetches a commit the pre-clone lacks from origin, and checks it out", () => {
     const dir = join(root, `preclone-new-${++n}`);
     git(root, "clone", "-q", origin, dir);
     // origin moves on after the pre-clone
@@ -369,91 +369,6 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     const b = run(origin, `late-${n}`, undefined, dir);
     assert.equal(b.status, 0, b.stderr);
     assert.equal(b.head, fresh);
-  });
-
-  describe("QA r3: snapshot refresh writes refs back atomically, never through symrefs, never deleting tags", () => {
-    /** A fresh origin (main + side) and a clone of it, so these tests don't disturb the shared fixtures. */
-    function fixture() {
-      const o = join(root, `r3-origin-${++n}`);
-      mkdirSync(o);
-      git(o, "init", "-q", "-b", "main");
-      writeFileSync(join(o, "f.txt"), "1\n");
-      git(o, "add", "f.txt");
-      git(o, "commit", "-q", "-m", "one");
-      git(o, "branch", "side");
-      const d = join(root, `r3-clone-${++n}`);
-      git(root, "clone", "-q", o, d);
-      git(d, "tag", "local-only");
-      return { o, d };
-    }
-    const commit = (repo: string, msg: string) => {
-      writeFileSync(join(repo, "f.txt"), `${msg}\n`);
-      git(repo, "commit", "-q", "-am", msg);
-      return git(repo, "rev-parse", "HEAD");
-    };
-    const refs = (d: string) => git(d, "for-each-ref", "--format=%(refname) %(objectname) %(symref)").split("\n").sort();
-
-    it("a failed ref write leaves every existing ref, tag and origin/HEAD untouched", () => {
-      const { o, d } = fixture();
-      git(o, "branch", "new-branch");
-      commit(o, "two");
-      const before = refs(d);
-      mkdirSync(join(d, ".git", "refs", "remotes", "origin"), { recursive: true });
-      writeFileSync(join(d, ".git", "refs", "remotes", "origin", "new-branch.lock"), "");
-      const r = run(o, "main", undefined, d, {}, { refresh: true });
-      assert.notEqual(r.status, 0);
-      assert.match(r.stderr, /could not update the checkout's refs after the refresh \(left unchanged\)/);
-      assert.deepEqual(refs(d), before);
-      assert.equal(git(d, "rev-parse", "--verify", "refs/remotes/origin/HEAD"), git(d, "rev-parse", "refs/remotes/origin/main"));
-    });
-
-    it("a successful refresh never deletes a local branch through a symref alias, keeps reflogs and local tags", () => {
-      const { o, d } = fixture();
-      git(d, "checkout", "-q", "-b", "mine");
-      const mine = commit(d, "mine");
-      git(d, "checkout", "-q", "main");
-      git(d, "symbolic-ref", "refs/remotes/origin/alias", "refs/heads/mine");
-      commit(o, "two");
-      git(d, "fetch", "-q"); // gives origin/main a reflog entry to keep
-      const reflogBefore = git(d, "reflog", "show", "refs/remotes/origin/main").split("\n").length;
-      assert.ok(reflogBefore >= 1);
-      const tip = commit(o, "three");
-      git(o, "tag", "upstream-tag");
-      git(o, "branch", "-q", "-D", "side");
-      const r = run(o, "main", undefined, d, {}, { refresh: true });
-      assert.equal(r.status, 0, r.stderr);
-      assert.equal(r.head, tip);
-      assert.equal(git(d, "rev-parse", "refs/heads/mine"), mine, "local branch kept");
-      assert.equal(git(d, "symbolic-ref", "refs/remotes/origin/alias"), "refs/heads/mine", "alias left alone");
-      assert.equal(git(d, "rev-parse", "refs/tags/local-only"), git(d, "rev-parse", "refs/heads/mine~1"), "local tag kept");
-      assert.equal(git(d, "rev-parse", "refs/tags/upstream-tag"), tip, "new upstream tag arrives");
-      assert.ok(!refs(d).some((l) => l.startsWith("refs/remotes/origin/side ")), "branch deleted upstream is pruned");
-      assert.ok(git(d, "reflog", "show", "refs/remotes/origin/main").split("\n").length > reflogBefore, "reflog appended, not reset");
-    });
-
-    it("an existing tag is never moved, even if upstream moved it", () => {
-      const { o, d } = fixture();
-      git(o, "tag", "moving", "main");
-      git(d, "fetch", "-q", "--tags");
-      const old = git(d, "rev-parse", "refs/tags/moving");
-      commit(o, "four");
-      git(o, "tag", "-f", "moving", "main");
-      const r = run(o, "main", undefined, d, {}, { refresh: true });
-      assert.equal(r.status, 0, r.stderr);
-      assert.equal(git(d, "rev-parse", "refs/tags/moving"), old);
-    });
-
-    it("a default branch named refs/... (refs/heads/refs/release) refreshes like any branch", () => {
-      const { o, d } = fixture();
-      git(o, "branch", "refs/release");
-      git(o, "symbolic-ref", "HEAD", "refs/heads/refs/release");
-      git(o, "checkout", "-q", "refs/release");
-      const tip = commit(o, "release");
-      const r = run(o, undefined, undefined, d, {}, { refresh: true });
-      assert.equal(r.status, 0, r.stderr);
-      assert.equal(r.head, tip);
-      assert.equal(git(d, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/refs/release");
-    });
   });
 
   it("QA r1: a repo named <x>.git is not the same as <x> (shell agrees with normalizeGitHubHttpsUrl)", () => {
@@ -493,13 +408,10 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
     let server: ReturnType<typeof createServer>;
     let base: string;
     const hits: string[] = [];
-    const authSeen: string[] = [];
     before(async () => {
       server = createServer((req, res) => {
         hits.push(`${req.method} ${req.url}`);
-        if (req.headers.authorization !== undefined || req.headers["x-t3boat-secret"] !== undefined) authSeen.push(String(req.url));
-        if (req.url?.startsWith("/moved/")) res.writeHead(307, { Location: `${base}/evil${req.url.slice("/moved".length)}` }).end();
-        else if (req.url?.startsWith("/private/")) res.writeHead(401, { "WWW-Authenticate": 'Basic realm="GitHub"' }).end();
+        if (req.url?.startsWith("/private/")) res.writeHead(401, { "WWW-Authenticate": 'Basic realm="GitHub"' }).end();
         else res.writeHead(404).end();
       });
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -568,71 +480,6 @@ describe("projectSetupCommand on real git", { skip: !hasGit && "git not installe
       assert.equal(r.guard, "repo-not-on-boat-env");
       assert.deepEqual(parseGitFailure(r.stdout), { step: "refresh", cause: "auth" });
       assert.equal(r.head, undefined);
-    });
-
-    it("QA r1: the fallback never sends credentials (askpass, repo-local helper, extraheader, ~/.netrc)", async () => {
-      const url = `${base}/private/repo.git`;
-      const bin = join(root, `askpass-${++n}`);
-      mkdirSync(bin);
-      const askpass = join(bin, "askpass.sh");
-      writeFileSync(askpass, "#!/bin/sh\necho dummy-not-a-secret\n");
-      chmodSync(askpass, 0o755);
-      const h = join(root, `home-netrc-${++n}`);
-      mkdirSync(h);
-      writeFileSync(join(h, ".netrc"), "machine 127.0.0.1 login dummy password dummy\n");
-      const credEnv = { GIT_ASKPASS: askpass, SSH_ASKPASS: askpass, HOME: h };
-      const before = authSeen.length;
-      // Missing dir: clone.
-      const clone = await runAsync(url, undefined, c.a, undefined, credEnv);
-      assert.equal(clone.guard, "repo-not-on-boat-env");
-      // Pre-clone lacking the SHA, with a repo-local helper and Authorization extraheader: fetch.
-      const dir = precloned(url, (d) => {
-        git(d, "config", "credential.helper", `!f() { echo username=dummy; echo password=dummy; }; f`);
-        git(d, "config", "http.extraHeader", "X-T3boat-Secret: dummy");
-      });
-      const fetch = await runAsync(url, undefined, "1".repeat(40), dir, credEnv);
-      assert.equal(fetch.guard, "repo-not-on-boat-env");
-      const refresh = await runAsync(url, "main", c.a, dir, credEnv, { refresh: true });
-      assert.equal(refresh.guard, "repo-not-on-boat-env");
-      assert.deepEqual(authSeen.slice(before), [], "no credential or extra header may reach the remote");
-    });
-
-    it("QA r2: URL-scoped http.<url>.extraHeader and credential.<url>.helper in the pre-clone are never used", async () => {
-      const url = `${base}/private/repo.git`;
-      const dir = precloned(url, (d) => {
-        for (const scope of [url, `${base}/`, `${base}/private/`]) {
-          git(d, "config", "--add", `http.${scope}.extraHeader`, "X-T3boat-Secret: dummy");
-          git(d, "config", "--add", `credential.${scope}.helper`, `!f() { echo username=dummy; echo password=dummy; }; f`);
-        }
-        git(d, "config", "include.path", join(d, ".git", "extra.config"));
-        writeFileSync(join(d, ".git", "extra.config"), `[http "${url}"]\n\textraHeader = Authorization: Basic ZHVtbXk6ZHVtbXk=\n`);
-      });
-      const before = authSeen.length;
-      const fetch = await runAsync(url, "not-here", "1".repeat(40), dir);
-      assert.equal(fetch.guard, "repo-not-on-boat-env");
-      const refresh = await runAsync(url, "main", c.a, dir, {}, { refresh: true });
-      assert.equal(refresh.guard, "repo-not-on-boat-env");
-      const refreshDefault = await runAsync(url, undefined, undefined, dir, {}, { refresh: true });
-      assert.equal(refreshDefault.guard, "repo-not-on-boat-env");
-      assert.deepEqual(authSeen.slice(before), [], "no credential or extra header may reach the remote");
-    });
-
-    it("QA r2: a URL-scoped http.<url>.followRedirects=true in the pre-clone cannot re-enable redirects", async () => {
-      const url = `${base}/moved/repo.git`;
-      const dir = precloned(url, (d) => {
-        git(d, "config", `http.${url}.followRedirects`, "true");
-        git(d, "config", `http.${base}/.followRedirects`, "true");
-      });
-      const before = hits.length;
-      for (const [ref, sha, opts] of [["main", c.a, { refresh: true }], [undefined, "1".repeat(40), {}], [undefined, undefined, { refresh: true }]] as const) {
-        const r = await runAsync(url, ref, sha, dir, {}, opts);
-        assert.notEqual(r.status, 0);
-        assert.equal(r.guard, "repo-not-on-boat-env");
-        assert.equal(r.head, undefined);
-      }
-      const evil = hits.slice(before).filter((h) => h.includes("/evil/"));
-      assert.deepEqual(evil, [], "the redirect target must never be contacted");
-      assert.ok(hits.slice(before).some((h) => h.includes("/moved/")), "the origin itself was asked");
     });
 
     it("an origin mismatch is reported before any fetch (refresh never runs on a foreign checkout)", async () => {

@@ -84,19 +84,13 @@ trailing slash, names the same repo), verifies the origin and checks out and ver
 
 - **Private repos need Boat's clone.** t3boat runs git with global/system config off and credential prompts off,
   so it cannot clone a private repo or fetch a commit Boat's checkout lacks. When the checkout is missing (or lacks
-  the ref/commit, or a restored snapshot checkout can't be refreshed) and t3boat's credential-free clone/fetch
+  the ref/commit, or a restored snapshot checkout can't be refreshed) and t3boat's own clone/fetch
   fails, create fails with the commit-guard code `repo-not-on-boat-env` and the fix: run
   `boat env add-repo <env> <owner>/<repo>`, then retry (the message names your environment when you passed
   `boatEnvironment`). The sandbox is deleted, as for every commit-guard failure.
 - **Public repos may fall back** to t3boat's unauthenticated clone (same hardened git: no redirects, no
   global/system config, origin and exact-commit checks), so they work without the preflight. That fallback is
-  really unauthenticated. A fetch into an existing checkout runs from a pristine, empty scratch git dir
-  (`GIT_DIR` is a temp dir; `GIT_OBJECT_DIRECTORY` writes the objects into the checkout) against the requested URL,
-  so none of Boat's repo-local config applies: no credential helper, `http.<url>.extraHeader`,
-  `http.<url>.followRedirects`, `remote.origin.*` or include, URL-scoped or not. After a snapshot refresh the result is written back into the
-  checkout in one atomic ref transaction (see *Create from a snapshot*). Every clone/fetch t3boat runs also resets credential helpers, the askpass program
-  and extra HTTP headers on the command line, unsets `GIT_ASKPASS`/`SSH_ASKPASS`, and for https runs with `HOME`
-  pointing nowhere (no `~/.netrc`). Adding them to the
+  not given credentials by t3boat. Adding them to the
   environment is still faster and preferred.
 
 t3boat does not forward credentials (for example a `credential.helper` from your global git config) into its git:
@@ -427,17 +421,12 @@ is unchanged.
 - the sandbox is created with `from: <name>` (start pacing, kind `create`); no install runs;
 - the shared post-boot T3 init runs: start `t3 serve`, then the guarded checkout **with a fetch first** (a restored
   checkout is as old as the bake, so branches and tags are fetched and `ref` resolves to today's tip; the exact
-  commit is checked out and `expectedSha`/`headSha` are enforced as in slice 1, delete on mismatch). The fetch
-  runs in an isolated scratch git dir (see *Repo preflight*); its result is written into the checkout in **one
-  atomic** `git update-ref --no-deref --stdin` transaction: remote-tracking branches are updated (reflogs kept) and
-  those deleted upstream are removed, tags are only added when missing (never moved or deleted), and symbolic refs
-  (`origin/HEAD`, any alias) are never followed or changed. If any ref can't be written, nothing changes and the
-  create fails. With no `ref` and no `expectedSha`, the remote's **default branch** is read with
-  `git ls-remote --symref <repo> HEAD` (same isolation; any valid branch name, including one like `refs/release`),
-  `origin/HEAD` is pointed at it and its tip is checked out on that branch, so the create never runs on the
+  commit is checked out and `expectedSha`/`headSha` are enforced as in slice 1, delete on mismatch). With no
+  `ref` and no `expectedSha`, the remote's **default branch** is resolved after the fetch
+  (`git remote set-head origin --auto`) and its tip is checked out on that branch, so the create never runs on the
   baked commit. `headSha` reports the resolved tip; if the default branch can't be resolved, the create fails.
-  The fetch runs with t3boat's credential-free git: for a private repo whose restored checkout can't be refreshed it
-  fails with `repo-not-on-boat-env` (see *Repo preflight*), and the sandbox is deleted.
+  If the refresh fetch itself fails (for example a private repo t3boat's git cannot reach), the create fails with
+  `repo-not-on-boat-env` (see *Repo preflight*), and the sandbox is deleted.
   Then the dependency step, then expose, pair and link;
 - dependencies are reinstalled **only when the lockfile hash changed** since the bake (or a lockfile appeared). A
   base snapshot has no baked dependencies, so a repo create on it installs none, as on a cold boot. A failed

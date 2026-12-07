@@ -519,10 +519,10 @@ describe("projectSetupCommand", () => {
     const cmd = projectSetupCommand(REPO, "main", "/home/user/t3boat", SHA);
     assert.match(
       cmd,
-      /HOME=\/nonexistent\/t3boat git -c http\.followRedirects=false -c credential\.helper= -c core\.askPass= -c http\.extraHeader= clone --quiet -c http\.followRedirects=false -- 'https:\/\/github.com\/natedog23z\/t3boat.git' '\/home\/user\/t3boat'/,
+      /git -c http\.followRedirects=false clone --quiet -c http\.followRedirects=false -- 'https:\/\/github.com\/natedog23z\/t3boat.git' '\/home\/user\/t3boat'/,
     );
     assert.match(cmd, /remote get-url \$2 origin/);
-    assert.match(cmd, new RegExp(`fetch --quiet 'https://github.com/natedog23z/t3boat.git' '${SHA}'`));
+    assert.match(cmd, new RegExp(`fetch --quiet origin '${SHA}'`));
     assert.match(cmd, /echo "T3BOAT_HEAD=\$\(git -C '\/home\/user\/t3boat' rev-parse HEAD\)"/);
   });
   it("disables system/global git config and verifies effective origin after cloning", () => {
@@ -544,7 +544,7 @@ describe("projectSetupCommand", () => {
     const network = cmd.match(/git [^;&|]*?\b(clone|fetch)\b/g) ?? [];
     assert.equal(network.filter((m) => m.includes(" clone")).length, 1);
     assert.equal(network.filter((m) => m.includes(" fetch")).length, 2);
-    for (const m of network) assert.match(m, /^git -c http\.followRedirects=false -c credential\.helper= -c core\.askPass= -c http\.extraHeader= /, m);
+    for (const m of network) assert.match(m, /^git -c http\.followRedirects=false /, m);
     // nothing else talks to the remote
     assert.doesNotMatch(cmd, /\b(pull|ls-remote|remote update|submodule)\b/);
   });

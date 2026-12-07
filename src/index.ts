@@ -132,7 +132,7 @@ server.registerTool(
     description:
       "Creates a boat.dev VM, installs and starts a T3 Code server on it, checks out the repo and links the VM to this T3 Code as an environment. " +
       "The repo checkout is Boat's pre-clone in /home/user/<name> (add the repo to the Boat environment first: `boat env add-repo <env> <owner>/<repo>`); its origin must name the repo (.git suffix, trailing slash and case aside) and the exact commit is verified. " +
-      "t3boat's own git has no credentials: if the checkout is missing or lacks the ref/commit and an unauthenticated clone/fetch fails (always, for a private repo), create fails with the commit-guard code repo-not-on-boat-env and the sandbox is deleted. " +
+      "t3boat's own git has no credentials: if the checkout is missing or lacks the ref/commit and its own clone/fetch fails (as it does for a private repo it cannot reach), create fails with the commit-guard code repo-not-on-boat-env and the sandbox is deleted. " +
       "Takes 1-4 minutes. Returns environmentId: pass it as target.environmentId to delegate_task (no isolation:\"worktree\"). " +
       "Also returns projectId (the clone on the sandbox): pass it as target.projectId. " +
       "Lifecycle: while a thread runs or waits on the user, the TTL is renewed up to maxTtlMinutes from creation; once idle it is not renewed and boat parks (stops) the sandbox; a parked sandbox is deleted after T3BOAT_PARKED_GC_HOURS (default 24). Creates are paced to boat's start limits (they queue, not fail).",

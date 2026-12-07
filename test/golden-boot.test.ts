@@ -566,7 +566,7 @@ describe("create from a snapshot", () => {
     const s = await m.create({ name: "a", repo: REPO, ref: "main", expectedSha: SHA });
     assert.equal(boat.created[0]!.from, "t3b-repo");
     const clone = boat.commands.find((c) => c.includes(" clone --quiet "))!;
-    assert.match(clone, /fetch --quiet --prune --tags 'https:\/\/github\.com\/natedog23z\/t3boat\.git'/, "a restored checkout is fetched first");
+    assert.match(clone, /fetch --quiet --prune --tags origin/, "a restored checkout is fetched first");
     assert.match(clone, /checkout --quiet --detach 'abcdef0123456789abcdef0123456789abcdef01'/);
     assert.equal(s.headSha, SHA);
     assert.equal(s.expectedSha, SHA);

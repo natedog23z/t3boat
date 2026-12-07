@@ -125,7 +125,7 @@ function originCheckFunctions(repo: string): string {
 }
 
 /**
- * Shell helper `t3b_gitfail <step> <git stderr>`: a credential-free clone/fetch failed after local resolution
+ * Shell helper `t3b_gitfail <step> <git stderr>`: t3boat's own clone/fetch failed after local resolution
  * did not find the code. Prints the `repo-not-on-boat-env` guard and `T3BOAT_GITFAIL=<step>:<cause>` markers
  * (cause: auth, network, redirect, missing = the remote has no such ref/commit, other) and git's last lines on
  * stderr. Always returns 0.
@@ -142,30 +142,19 @@ const GITFAIL_FUNCTION =
   ` [ -z "$2" ] || printf '%s\\n' "$2" | tail -n 5 | sed 's/^/t3boat: git said: /' >&2; return 0; }`;
 
 /**
- * git `-c` options for every clone/fetch t3boat runs itself, after `http.followRedirects=false`: no credential
- * helper (an empty value resets the list, including a helper in Boat's repo-local config), no askpass program
- * and no extra HTTP headers (e.g. a repo-local `Authorization` extraheader), so t3boat's fallback never sends
- * credentials, whatever the sandbox has configured.
- */
-export const NO_CREDENTIALS = "-c credential.helper= -c core.askPass= -c http.extraHeader=";
-
-/**
  * Clones the repo (with the same origin URL as locally, so T3 matches the project by repository identity),
  * checks out `ref` and/or `expectedSha`, prints `T3BOAT_HEAD=<sha>` with the real HEAD, and registers the project.
  *
  * - Runs git with system, global and env git config disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
  *   with an empty `HOME`/`XDG_CONFIG_HOME` fallback for git < 2.32) so ambient `url.*.insteadOf`, `pushInsteadOf`,
  *   `includeIf` or `init.templateDir` cannot rewrite or hijack clone/fetch. Credential prompts are off
- *   (`GIT_TERMINAL_PROMPT=0`): t3boat's git never authenticates, so only public repos clone or fetch here.
- * - Fetches into an existing checkout (Boat's pre-clone) run from a pristine scratch git dir with the checkout's
- *   object store, so the checkout's repo-local config (URL-scoped http settings, credential helpers, remotes)
- *   never applies to t3boat's network access.
+ *   (`GIT_TERMINAL_PROMPT=0`), so a clone/fetch that needs credentials fails instead of waiting.
  * - Both reused checkouts (Boat's pre-clone of an environment repo) and fresh clones verify that the checkout's
  *   effective `origin` fetch and push URLs name `repo` (`originCheckFunctions`: `.git` suffix, trailing slash and
  *   letter case aside); any mismatch fails closed with `T3BOAT_GUARD=origin-mismatch`.
- * - When the dir is missing, or lacks the ref/commit, or a restored checkout can't be refreshed, and the
- *   credential-free clone/fetch fails, it fails with `T3BOAT_GUARD=repo-not-on-boat-env` plus a
- *   `T3BOAT_GITFAIL=<step>:<cause>` line (see `t3b_gitfail`).
+ * - When the dir is missing, or lacks the ref/commit, or a restored checkout can't be refreshed, and t3boat's own
+ *   clone/fetch fails, it fails with `T3BOAT_GUARD=repo-not-on-boat-env` plus a `T3BOAT_GITFAIL=<step>:<cause>`
+ *   line (see `t3b_gitfail`).
  * - `ref` is resolved to a commit with `rev-parse --verify --end-of-options <ref>^{commit}` (remote branch first,
  *   then any local ref/tag/sha, then a fetch), and only that resolved commit is checked out, so a ref can never
  *   be read as a pathspec.
@@ -179,54 +168,22 @@ export function projectSetupCommand(
   opts: { refresh?: boolean } = {},
 ): string {
   const git = `git -C ${sh(dir)}`;
-  // For https, network git also runs with HOME pointing nowhere, so curl reads no ~/.netrc. (Git config is
-  // isolated separately; an allowed ssh repo keeps HOME for its known_hosts and keys.)
-  const netHome = /^https?:\/\//i.test(repo.trim()) ? `HOME=/nonexistent/t3boat ` : "";
-  // Every fetch into an existing checkout runs in a pristine scratch git dir (`t3b_scratch`): GIT_DIR is the
-  // scratch dir, so none of the checkout's repo-local config applies (URL-scoped http.<url>.extraHeader or
-  // followRedirects, credential helpers, remote.origin.*, includes), while GIT_OBJECT_DIRECTORY writes the
-  // fetched objects straight into the checkout. The repo URL is passed explicitly, never the remote name.
-  const objects = sh(`${dir}/.git/objects`);
-  const netEnv = `${netHome}GIT_DIR="$t3b_net" GIT_OBJECT_DIRECTORY=${objects}`;
-  const scratchGit = `GIT_DIR="$t3b_net" GIT_OBJECT_DIRECTORY=${objects} git`;
   // Never follow HTTP redirects: GitHub redirects transferred/renamed repos, which would let an
   // allowlisted URL clone a repo now owned by someone else. A redirect fails the step instead.
-  const fetch = `${netEnv} git -c ${NO_REDIRECTS} ${NO_CREDENTIALS} fetch --quiet`;
-  // Prepares the scratch dir once: an empty bare repo holding copies of the checkout's branches and
-  // remote-tracking branches (so the fetch negotiates with what the checkout already has; symrefs skipped)
-  // and its shallow file. Tags are not seeded: the refresh only adds missing tags and never moves one.
-  const scratchFunction =
-    `t3b_scratch() { [ -z "$t3b_net" ] || return 0; t3b_net=$(mktemp -d) &&` +
-    ` git init --quiet --bare "$t3b_net" >/dev/null &&` +
-    ` { [ ! -f ${sh(`${dir}/.git/shallow`)} ] || cp ${sh(`${dir}/.git/shallow`)} "$t3b_net/shallow"; } &&` +
-    ` ${git} for-each-ref --format='%(refname) %(objectname) %(symref)' refs/remotes/origin refs/heads |` +
-    ` awk '$3 == "" { print "create " $1 " " $2 }' | ${scratchGit} update-ref --stdin; }`;
-  // Copies the refresh into the checkout in ONE atomic `update-ref --no-deref --stdin` transaction (all or
-  // nothing; symbolic refs are never followed): remote-tracking branches are updated (reflogs kept) and those
-  // gone upstream deleted; tags are only created when missing, never moved or deleted; symbolic refs
-  // (origin/HEAD, any alias) are left alone. On any failure the checkout's refs are untouched.
-  const syncRefs =
-    `{ ${git} for-each-ref --format='%(refname) %(symref)' refs/remotes/origin refs/tags >"$t3b_net/t3b-old" &&` +
-    ` ${scratchGit} for-each-ref --format='%(refname) %(objectname)' refs/remotes/origin refs/tags >"$t3b_net/t3b-new" &&` +
-    ` awk 'FILENAME == ARGV[1] { have[$1] = 1; if ($2 != "") sym[$1] = 1; next }` +
-    ` { seen[$1] = 1; if (sym[$1] || $1 == "refs/remotes/origin/HEAD") next;` +
-    ` if (index($1, "refs/tags/") == 1) { if (!have[$1]) print "create " $1 " " $2; next } print "update " $1 " " $2 }` +
-    ` END { for (r in have) if (index(r, "refs/remotes/origin/") == 1 && !sym[r] && !seen[r] && r != "refs/remotes/origin/HEAD") print "delete " r }'` +
-    ` "$t3b_net/t3b-old" "$t3b_net/t3b-new" | ${git} update-ref --no-deref --stdin ||` +
-    ` { echo "t3boat: could not update the checkout's refs after the refresh (left unchanged)" >&2; false; }; }`;
+  const fetch = `git -c ${NO_REDIRECTS} -C ${sh(dir)} fetch --quiet`;
   const verify = (rev: string) => `${git} rev-parse --verify --quiet --end-of-options ${sh(`${rev}^{commit}`)}`;
   // Switch off system, global and env git config so user/system url.*.insteadOf, pushInsteadOf,
   // conditional includeIf or init.templateDir cannot load during clone or fetch. For git < 2.32
   // (before GIT_CONFIG_GLOBAL existed), point HOME and XDG_CONFIG_HOME at an empty temp dir until
   // `t3 project add` runs. Never prompt for credentials.
   const noGitConfig =
-    `{ unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS;` +
+    `{ unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR;` +
     ` export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0;` +
-    ` t3b_home="$HOME"; t3b_empty=; t3b_net=; trap 'rm -rf "$t3b_empty" "$t3b_net"' EXIT;` +
+    ` t3b_home="$HOME"; t3b_empty=;` +
     ` t3b_gv=$(git --version 2>/dev/null | sed -n 's/^git version \\([0-9]*\\.[0-9]*\\).*/\\1/p');` +
     ` t3b_gma=\${t3b_gv%%.*}; t3b_gmi=\${t3b_gv#*.}; t3b_gmi=\${t3b_gmi%%.*};` +
     ` if ! { [ "\${t3b_gma:-0}" -gt 2 ] || { [ "\${t3b_gma:-0}" -eq 2 ] && [ "\${t3b_gmi:-0}" -ge 32 ]; }; }; then` +
-    ` t3b_empty=$(mktemp -d) || exit 1;` +
+    ` t3b_empty=$(mktemp -d) || exit 1; trap 'rm -rf "$t3b_empty"' EXIT;` +
     ` export HOME="$t3b_empty" XDG_CONFIG_HOME="$t3b_empty"; fi; }`;
   const postCloneCheck =
     `{ t3b_origin_ok ${sh(dir)} ||` +
@@ -234,20 +191,19 @@ export function projectSetupCommand(
   // A checkout restored from a snapshot is as old as the bake: fetch every branch and tag first, so a
   // branch ref resolves to today's remote tip (not the baked one) and a newer pinned commit is present.
   const refreshStep = opts.refresh
-    ? ` && { t3b_scratch && t3b_e=$(${fetch} --prune --tags ${sh(repo)} '+refs/heads/*:refs/remotes/origin/*' 2>&1) ||` +
-      ` { t3b_gitfail refresh "$t3b_e"; false; }; } && ${syncRefs}`
+    ? ` && { t3b_e=$(${fetch} --prune --tags origin '+refs/heads/*:refs/remotes/origin/*' 2>&1) ||` +
+      ` { t3b_gitfail refresh "$t3b_e"; false; }; }`
     : "";
   const steps = [
     `export PATH="$HOME/.local/bin:$PATH"`,
     noGitConfig,
     originCheckFunctions(repo),
     GITFAIL_FUNCTION,
-    scratchFunction,
     `{ if [ -e ${sh(dir)} ]; then` +
       ` { t3b_origin_ok ${sh(dir)} ||` +
       ` { echo "${GUARD_MARKER}origin-mismatch"; echo "t3boat: checkout dir exists and its origin is not the requested repo" >&2; false; }; }` +
       `${refreshStep};` +
-      ` elif t3b_e=$(${netHome}git -c ${NO_REDIRECTS} ${NO_CREDENTIALS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)} 2>&1); then` +
+      ` elif t3b_e=$(git -c ${NO_REDIRECTS} clone --quiet -c ${NO_REDIRECTS} -- ${sh(repo)} ${sh(dir)} 2>&1); then` +
       ` { [ -z "$t3b_e" ] || printf '%s\\n' "$t3b_e" >&2; } && ${postCloneCheck};` +
       ` else t3b_gitfail clone "$t3b_e"; false; fi; }`,
   ];
@@ -257,8 +213,8 @@ export function projectSetupCommand(
     steps.push(
       `{ t3b_branch=; t3b_e=; if ${branchy ? `t3b_c=$(${verify(`refs/remotes/origin/${ref}`)}); then t3b_branch=1; elif ` : ""}` +
         `t3b_c=$(${verify(ref)}); then :;` +
-        ` elif t3b_scratch && t3b_e=$(${fetch} ${sh(repo)} ${sh(ref)} 2>&1); then` +
-        ` t3b_c=$(${scratchGit} rev-parse --verify --quiet --end-of-options 'FETCH_HEAD^{commit}') || { echo "t3boat: ref not found: "${sh(ref)} >&2; false; };` +
+        ` elif t3b_e=$(${fetch} origin ${sh(ref)} 2>&1); then` +
+        ` t3b_c=$(${verify("FETCH_HEAD")}) || { echo "t3boat: ref not found: "${sh(ref)} >&2; false; };` +
         ` else t3b_gitfail fetch "$t3b_e"; false; fi; }`,
       `{ if [ -n "$t3b_branch" ]; then ${git} checkout --quiet -B ${sh(ref)} "$t3b_c" &&` +
         ` { ${git} branch --quiet --set-upstream-to=${sh(`origin/${ref}`)} ${sh(ref)} 2>/dev/null || true; };` +
@@ -268,16 +224,10 @@ export function projectSetupCommand(
   if (opts.refresh && !ref && !expectedSha) {
     // A restored checkout sits on the baked commit: with no ref or sha, move it to the remote default
     // branch's current tip (where a fresh clone would be), as a local branch tracking it.
-    // The default branch comes from `ls-remote --symref` in the scratch dir (same isolation as the fetch).
-    const def =
-      `t3b_scratch && t3b_def=$(${netEnv} git -c ${NO_REDIRECTS} ${NO_CREDENTIALS} ls-remote --symref ${sh(repo)} HEAD 2>/dev/null |` +
-      ` while read -r t3b_a t3b_b t3b_r; do if [ "$t3b_a" = "ref:" ] && [ "$t3b_r" = HEAD ]; then` +
-      ` case "$t3b_b" in (refs/heads/?*) printf '%s' "\${t3b_b#refs/heads/}";; esac; fi; done)`;
+    const def = `git -c ${NO_REDIRECTS} -C ${sh(dir)} remote set-head origin --auto`;
     steps.push(
-      // Any valid branch name (even one starting with refs/, e.g. refs/heads/refs/release) is accepted.
-      `{ ${def} && case "$t3b_def" in ""|-*) false;; esac && git check-ref-format "refs/heads/$t3b_def" &&` +
-        ` ${git} symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$t3b_def" &&` +
-        ` t3b_c=$(${verify("refs/remotes/origin/HEAD")}) &&` +
+      `{ ${def} >/dev/null 2>&1 && t3b_def=$(${git} symbolic-ref --quiet --short refs/remotes/origin/HEAD) &&` +
+        ` t3b_def="\${t3b_def#origin/}" && [ -n "$t3b_def" ] && t3b_c=$(${verify("refs/remotes/origin/HEAD")}) &&` +
         ` ${git} checkout --quiet -B "$t3b_def" "$t3b_c" &&` +
         ` { ${git} branch --quiet --set-upstream-to="origin/$t3b_def" "$t3b_def" 2>/dev/null || true; } ||` +
         ` { echo "t3boat: could not resolve the remote default branch" >&2; false; }; }`,
@@ -286,7 +236,7 @@ export function projectSetupCommand(
   if (expectedSha) {
     steps.push(
       `{ ${git} cat-file -e ${sh(`${expectedSha}^{commit}`)} 2>/dev/null ||` +
-        ` { t3b_e=; if t3b_scratch && t3b_e=$(${fetch} ${sh(repo)} ${sh(expectedSha)} 2>&1); then :;` +
+        ` { t3b_e=; if t3b_e=$(${fetch} origin ${sh(expectedSha)} 2>&1); then :;` +
         ` else t3b_gitfail fetch "$t3b_e"; false; fi; }; }`,
       `${git} checkout --quiet --detach ${sh(expectedSha)}`,
     );
