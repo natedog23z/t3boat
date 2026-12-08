@@ -183,7 +183,18 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
     add({ name: "t3Links", status: "info", detail: "could not list linked environments (`t3 environment list` failed)" });
   }
 
-  // 5. Effective limits.
+  // 5. Effective limits & owner allowlist.
+  const owners = allowedOwners(env);
+  add(
+    owners.length > 0
+      ? { name: "allowedOwners", status: "ok", detail: `T3BOAT_ALLOWED_OWNERS allows: ${owners.join(", ")}` }
+      : {
+          name: "allowedOwners",
+          status: "fail",
+          detail: "T3BOAT_ALLOWED_OWNERS is not set (no repository can be cloned until you allowlist your GitHub owner)",
+          fix: "Export T3BOAT_ALLOWED_OWNERS=<your-github-username> (comma-separated for multiple owners).",
+        },
+  );
   let size = "small";
   try {
     size = maxSize(env);
@@ -191,7 +202,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
         add({ name: "maxSize", status: "fail", detail: "T3BOAT_MAX_SIZE is not one of small, medium, large", fix: "Set T3BOAT_MAX_SIZE to small, medium or large." });
   }
   const settings = {
-    allowedOwners: allowedOwners(env),
+    allowedOwners: owners,
     allowSshRepos: sshReposAllowed(env),
     maxSize: size,
     ttlCeilingMinutes: envNumber(env.T3BOAT_TTL_HARD_CEILING_MINUTES, DEFAULT_TTL_CEILING_MINUTES),
@@ -216,7 +227,7 @@ export function formatDoctor(r: DoctorReport): string {
   const st = r.settings;
   const sshMode = st.allowSshRepos ? "https + ssh (T3BOAT_ALLOW_SSH_REPOS=1, weaker: ssh follows transfers)" : "https only";
   lines.push(
-    `settings: allowed owners ${st.allowedOwners.join(", ")} (${sshMode}); max size ${st.maxSize}; TTL default ${st.ttlDefaultMinutes} min; ` +
+    `settings: allowed owners ${st.allowedOwners.length ? st.allowedOwners.join(", ") : "(none)"} (${sshMode}); max size ${st.maxSize}; TTL default ${st.ttlDefaultMinutes} min; ` +
       `TTL ceiling ${st.ttlCeilingMinutes} min; UNKNOWN ceiling ${st.unknownCeilingMinutes} min; parked GC grace ${st.parkedGcHours} h ` +
       `(GC every ${st.gcIntervalMinutes} min); start pacing ${st.startLimits.perMinute}/min, ${st.startLimits.perHour}/h, ${st.startLimits.perDay}/day; ` +
       `snapshots stale after ${st.snapshots.maxAgeDays} days (${st.snapshots.staleMode}), ${st.snapshots.keep} kept per key`,

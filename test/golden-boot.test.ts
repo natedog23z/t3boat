@@ -58,7 +58,7 @@ const noSleep: Clock = { now: () => Date.now(), sleep: async () => {} };
 
 function setup(env: NodeJS.ProcessEnv = {}, t3 = new FakeT3()) {
   const boat = new FakeBoat();
-  const m = new SandboxManager(boat, { t3, stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, ...env }, clock: noSleep });
+  const m = new SandboxManager(boat, { t3, stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_ALLOWED_OWNERS: "natedog23z", ...env }, clock: noSleep });
   return { boat, t3, m };
 }
 
@@ -169,7 +169,7 @@ describe("bake", () => {
 
   it("repo bake through a commit-guard failure deletes the bake sandbox (even with T3BOAT_KEEP_FAILED=1)", async () => {
     const boat = new FakeBoat({ headSha: OTHER });
-    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_KEEP_FAILED: "1" }, clock: noSleep });
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_ALLOWED_OWNERS: "natedog23z", T3BOAT_KEEP_FAILED: "1" }, clock: noSleep });
     await assert.rejects(m.bake({ repo: REPO, expectedSha: SHA }), CommitGuardError);
     assert.deepEqual(boat.deleted, ["sbx_1"]);
     assert.equal(boat.saves.length, 0);
@@ -178,7 +178,7 @@ describe("bake", () => {
 
   it("a failed bake deletes its sandbox first and never touches an existing good snapshot", async () => {
     const boat = new FakeBoat({ installExitCode: 1 });
-    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V }, clock: noSleep });
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_ALLOWED_OWNERS: "natedog23z" }, clock: noSleep });
     const good = seed(m, boat, { name: "t3b-good" });
     await assert.rejects(m.bake({}), /install failed/);
     // the boat DELETE is the first call after the failure
@@ -212,7 +212,7 @@ describe("bake", () => {
       boat.calls.push({ method: "deleteSandbox", args: [id] });
       throw new Error("boat 503");
     };
-    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V }, clock: noSleep });
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_ALLOWED_OWNERS: "natedog23z" }, clock: noSleep });
     await assert.rejects(m.bake({}), /also: deleting sandbox/);
     const [rec] = records();
     assert.equal(rec!.phase, "destroying");
@@ -320,7 +320,7 @@ describe("bake", () => {
       return del(id);
     };
     boat.setLabelsError = new Error("boat 503");
-    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_KEEP_FAILED: "1" }, clock: noSleep });
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_ALLOWED_OWNERS: "natedog23z", T3BOAT_KEEP_FAILED: "1" }, clock: noSleep });
     await assert.rejects(m.bake({}), /install failed/);
     outage = false;
     boat.setLabelsError = undefined;
@@ -574,7 +574,7 @@ describe("create from a snapshot", () => {
 
   it("a HEAD other than expectedSha after a snapshot checkout fails the commit guard and deletes the VM", async () => {
     const boat = new FakeBoat({ headSha: OTHER });
-    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_KEEP_FAILED: "1" }, clock: noSleep });
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_ALLOWED_OWNERS: "natedog23z", T3BOAT_KEEP_FAILED: "1" }, clock: noSleep });
     seed(m, boat, repoEntry("t3b-repo"));
     await assert.rejects(m.create({ name: "a", repo: REPO, expectedSha: SHA }), CommitGuardError);
     assert.equal(boat.created[0]!.from, "t3b-repo");
@@ -1330,7 +1330,7 @@ describe("redaction of new outputs", () => {
     const exec = boat.exec.bind(boat);
     boat.exec = async (id: string, command: string, t?: number) =>
       command.includes("npm ci") ? { exitCode: 1, stdout: `ANTHROPIC_API_KEY=${SECRET}\n`, stderr: "" } : exec(id, command, t);
-    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V }, clock: noSleep });
+    const m = new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: V, T3BOAT_ALLOWED_OWNERS: "natedog23z" }, clock: noSleep });
     const { logs, log } = collect();
     await assert.rejects(m.bake({ repo: REPO, expectedSha: SHA }, log), (e: Error) => !e.message.includes(SECRET) && /installing dependencies failed/.test(e.message));
     assert.ok(!logs.join("\n").includes(SECRET));

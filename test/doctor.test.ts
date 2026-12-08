@@ -50,8 +50,19 @@ describe("runDoctor", () => {
 
   const forbidden = () => boat({ proxy: async () => Promise.reject(new BoatError(403, "api_key_action_forbidden", "nope", false)) });
 
+  it("fails loudly when T3BOAT_ALLOWED_OWNERS is unset", async () => {
+    const r = await runDoctor({ boat: boat(), t3: new FakeT3(), env: {} });
+    assert.equal(r.ok, false);
+    assert.equal(status(r, "allowedOwners"), "fail");
+    const c = r.checks.find((x) => x.name === "allowedOwners")!;
+    assert.match(c.detail, /T3BOAT_ALLOWED_OWNERS is not set/);
+    assert.match(c.fix!, /T3BOAT_ALLOWED_OWNERS=/);
+    assert.deepEqual(r.settings.allowedOwners, []);
+    assert.match(formatDoctor(r), /allowed owners \(none\)/);
+  });
+
   it("403 on the proxy switch: UNKNOWN as a warning (never ok), not a failure", async () => {
-    const r = await runDoctor({ boat: forbidden(), t3: new FakeT3(), env: {} });
+    const r = await runDoctor({ boat: forbidden(), t3: new FakeT3(), env: { T3BOAT_ALLOWED_OWNERS: "acme" } });
     assert.equal(r.ok, true);
     assert.equal(r.strict, false);
     assert.deepEqual(r.warnings, ["aiProxy"]);
@@ -65,8 +76,8 @@ describe("runDoctor", () => {
   });
 
   for (const [how, deps] of [
-    ["strict option", { strict: true, env: {} }],
-    ["T3BOAT_DOCTOR_STRICT=1", { env: { T3BOAT_DOCTOR_STRICT: "1" } }],
+    ["strict option", { strict: true, env: { T3BOAT_ALLOWED_OWNERS: "acme" } }],
+    ["T3BOAT_DOCTOR_STRICT=1", { env: { T3BOAT_ALLOWED_OWNERS: "acme", T3BOAT_DOCTOR_STRICT: "1" } }],
   ] as const) {
     it(`403 on the proxy switch fails with ${how}`, async () => {
       const r = await runDoctor({ boat: forbidden(), t3: new FakeT3(), ...deps });
@@ -79,14 +90,14 @@ describe("runDoctor", () => {
 
   for (const strict of [false, true]) {
     it(`proxy off fails ${strict ? "in strict mode" : "without strict"}`, async () => {
-      const r = await runDoctor({ boat: boat({ proxy: async () => ({ enabled: false }) }), t3: new FakeT3(), env: {}, strict });
+      const r = await runDoctor({ boat: boat({ proxy: async () => ({ enabled: false }) }), t3: new FakeT3(), env: { T3BOAT_ALLOWED_OWNERS: "acme" }, strict });
       assert.equal(r.ok, false);
       assert.equal(status(r, "aiProxy"), "fail");
     });
   }
 
   it("reports T3BOAT_ALLOW_SSH_REPOS=1 in settings as weaker", async () => {
-    const r = await runDoctor({ boat: boat(), t3: new FakeT3(), env: { T3BOAT_ALLOW_SSH_REPOS: "1" } });
+    const r = await runDoctor({ boat: boat(), t3: new FakeT3(), env: { T3BOAT_ALLOWED_OWNERS: "acme", T3BOAT_ALLOW_SSH_REPOS: "1" } });
     assert.equal(r.ok, true);
     assert.equal(r.settings.allowSshRepos, true);
     assert.match(formatDoctor(r), /https \+ ssh \(T3BOAT_ALLOW_SSH_REPOS=1, weaker: ssh follows transfers\)/);
@@ -96,7 +107,7 @@ describe("runDoctor", () => {
     const r = await runDoctor({
       boat: boat(),
       t3: new FakeT3(),
-      env: { T3BOAT_TTL_MINUTES: "45", T3BOAT_TTL_UNKNOWN_CEILING_MINUTES: "60", T3BOAT_PARKED_GC_HOURS: "12", T3BOAT_STARTS_PER_MINUTE: "3" },
+      env: { T3BOAT_ALLOWED_OWNERS: "acme", T3BOAT_TTL_MINUTES: "45", T3BOAT_TTL_UNKNOWN_CEILING_MINUTES: "60", T3BOAT_PARKED_GC_HOURS: "12", T3BOAT_STARTS_PER_MINUTE: "3" },
     });
     assert.equal(r.ok, true);
     assert.equal(r.settings.ttlDefaultMinutes, 45);
@@ -204,6 +215,7 @@ describe("compiled `t3boat doctor`", { skip: !existsSync(cli) && "dist/cli.js mi
           BOAT_API_KEY: KEY,
           BOAT_API_BASE: base,
           T3BOAT_STATE_DIR: dir,
+          T3BOAT_ALLOWED_OWNERS: "acme",
           T3BOAT_SKIP_LINK: "1",
           T3BOAT_T3_CLI: join(dir, "no-t3"),
           T3BOAT_T3_HOME: join(dir, "t3home"),

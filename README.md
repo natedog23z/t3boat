@@ -22,22 +22,23 @@ The link is one-way: your machine holds a token for the sandbox, the sandbox get
 
 ## Quick start
 
-Requires Node ≥ 22.16 and T3 Code 0.1.7 or later.
+Requires Node ≥ 23.6 (for running TypeScript source directly from a git checkout) and T3 Code 0.1.7 or later.
 
 1. **Turn on Linked environments** in T3 Code: *Settings → Labs → Linked environments*. t3boat turns it on in
    each sandbox itself.
 2. **Get a boat API key**: `boat api-key create t3boat --preset ci`, or create one in the boat dashboard.
    Sandbox creation needs a paid boat plan or the free trial.
-3. **Add the MCP server to your provider's config.** T3 Code has no MCP settings of its own: it gives each agent
-   session T3's built-in tools (`delegate_task`, `t3_thread_*`, …) and the provider loads every other MCP server
-   from its own config on the machine running the T3 server. So register t3boat with the provider your
-   orchestrator threads use:
+3. **Set `T3BOAT_ALLOWED_OWNERS` and register the MCP server.** Always export `T3BOAT_ALLOWED_OWNERS=<your-github-username>`
+   (comma-separated for multiple owners); `t3boat` refuses to clone any repo when it is unset.
+   In T3 Code v0.1.14+, register `t3boat` **once** centrally in **Settings → Tools** (or from inside a T3 thread
+   with `t3_mcp_server_update`) so Claude, Codex, Antigravity, Grok Build and OpenCode sessions all receive it.
+   (For running outside T3 Code, or on older T3 versions, register with your provider's own config:)
 
    ```bash
    # Claude Code
-   claude mcp add t3boat --scope user -e BOAT_API_KEY=boat_… -- npx -y t3code-boat
+   claude mcp add t3boat --scope user -e BOAT_API_KEY=boat_… -e T3BOAT_ALLOWED_OWNERS=<owner> -- npx -y t3code-boat
    # Codex
-   codex mcp add t3boat --env BOAT_API_KEY=boat_… -- npx -y t3code-boat
+   codex mcp add t3boat --env BOAT_API_KEY=boat_… --env T3BOAT_ALLOWED_OWNERS=<owner> -- npx -y t3code-boat
    ```
 
    Or in an MCP JSON config (`.mcp.json`, `~/.claude.json`, …):
@@ -48,7 +49,7 @@ Requires Node ≥ 22.16 and T3 Code 0.1.7 or later.
        "t3boat": {
          "command": "npx",
          "args": ["-y", "t3code-boat"],
-         "env": { "BOAT_API_KEY": "boat_…" }
+         "env": { "BOAT_API_KEY": "boat_…", "T3BOAT_ALLOWED_OWNERS": "<owner>" }
        }
      }
    }
@@ -134,6 +135,7 @@ Without it the VM holds your real keys and sign-ins. `t3boat doctor` checks the 
 | `boatKeySet` / `boatKeyAccepted` | `BOAT_API_KEY` is missing, or boat rejects it (`GET /sandboxes?limit=1` answers 401) |
 | `aiProxy` | `GET /ai-proxy` reports `enabled: false` (**fail**, always). If it cannot be read (**unknown**: that endpoint needs a key with `account.admin`, so a scoped `--preset ci` key gets 403) it is a **warning**: exit 0, a non-error `boat_doctor` result, and the hint to check with `boat ai proxy` or use an admin key. **Strict mode** (`t3boat doctor --strict`, `T3BOAT_DOCTOR_STRICT=1`, or `boat_doctor` with `strict: true`) makes unknown a failure |
 | `forwardEnvUnset` | `T3BOAT_FORWARD_ENV` is set |
+| `allowedOwners` | `T3BOAT_ALLOWED_OWNERS` is unset or empty (no repo can be cloned until allowlisted) |
 | `t3Cli` / `linkedEnvironments` | the local `t3` CLI is missing or linked environments are off (informational with `T3BOAT_SKIP_LINK=1`) |
 
 It also prints the number of linked environments and the effective settings, as values rather than checks: allowed
@@ -610,7 +612,7 @@ manage each other's sandboxes without overwriting each other's records:
 | `T3BOAT_STATE_DIR` | `~/.t3boat` |
 | `T3BOAT_SKIP_LINK` | `1` = provision + pair the VM but don't link it locally (testing) |
 | `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (never renewed: it parks, then the GC deletes it; a failed bake loses its protection first) |
-| `T3BOAT_ALLOWED_OWNERS` | `natedog23z`; comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
+| `T3BOAT_ALLOWED_OWNERS` | **required** (no default); comma-separated GitHub owners whose repos may be cloned (case-insensitive) |
 | `T3BOAT_ALLOW_SSH_REPOS` | unset (https only); `1` = opt in to GitHub ssh URLs (`git@github.com:...`, `ssh://git@github.com/...`) — **weaker**: GitHub follows repository transfers server-side over ssh past the owner allowlist |
 | `T3BOAT_MAX_SIZE` | `small`; largest `size` (`small` < `medium` < `large`) a create may request. `medium` is sent to boat as its `default` type (4 vCPU, 8 GB); boat's `large` needs a paid plan (not the trial) |
 | `T3BOAT_DOCTOR_STRICT` | `1` = `doctor` / `boat_doctor` treat an unverifiable AI proxy state as a failure |

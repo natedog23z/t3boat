@@ -95,11 +95,17 @@ describe("GitHub URL parsing", () => {
 });
 
 describe("owner allowlist", () => {
-  it("defaults to natedog23z (https only by default)", () => {
-    assert.deepEqual(allowedOwners({}), ["natedog23z"]);
-    assert.doesNotThrow(() => assertRepoAllowed("https://github.com/natedog23z/t3boat.git", {}));
-    assert.doesNotThrow(() => assertRepoAllowed("https://github.com/NATEDOG23Z/t3boat.git", {}));
-    assert.throws(() => assertRepoAllowed("https://github.com/trevize-dev/t3boat.git", {}), /not allowed/);
+  it("fails loudly when T3BOAT_ALLOWED_OWNERS is unset or empty (no silent owner default)", () => {
+    assert.deepEqual(allowedOwners({}), []);
+    assert.deepEqual(allowedOwners({ T3BOAT_ALLOWED_OWNERS: " , , " }), []);
+    assert.throws(
+      () => assertRepoAllowed("https://github.com/natedog23z/t3boat.git", {}),
+      /T3BOAT_ALLOWED_OWNERS is not set/,
+    );
+    assert.throws(
+      () => assertRepoAllowed("https://github.com/trevize-dev/t3boat.git", { T3BOAT_ALLOWED_OWNERS: "  " }),
+      /T3BOAT_ALLOWED_OWNERS is not set/,
+    );
   });
   it("is configurable via T3BOAT_ALLOWED_OWNERS, case-insensitive", () => {
     const env = { T3BOAT_ALLOWED_OWNERS: " Trevize-Dev , acme ,," };
@@ -131,10 +137,11 @@ describe("ssh GitHub URL policy (issue #3)", () => {
   });
 
   it("rejects allowlisted ssh URLs by default and suggests https", () => {
-    assert.equal(sshReposAllowed({}), false);
+    const env = { T3BOAT_ALLOWED_OWNERS: "natedog23z" };
+    assert.equal(sshReposAllowed(env), false);
     for (const url of sshUrls) {
       assert.throws(
-        () => assertRepoAllowed(url, {}),
+        () => assertRepoAllowed(url, env),
         (e: Error) =>
           /ssh GitHub URLs are rejected by default/.test(e.message) &&
           /transfers/.test(e.message) &&
@@ -146,8 +153,9 @@ describe("ssh GitHub URL policy (issue #3)", () => {
 
   it("fails closed on non-'1' T3BOAT_ALLOW_SSH_REPOS values", () => {
     for (const v of ["", "0", "false", "true", "yes", " 1 "]) {
-      assert.equal(sshReposAllowed({ T3BOAT_ALLOW_SSH_REPOS: v }), false);
-      assert.throws(() => assertRepoAllowed("git@github.com:natedog23z/t3boat.git", { T3BOAT_ALLOW_SSH_REPOS: v }), /ssh GitHub URLs are rejected/);
+      const env = { T3BOAT_ALLOWED_OWNERS: "natedog23z", T3BOAT_ALLOW_SSH_REPOS: v };
+      assert.equal(sshReposAllowed(env), false);
+      assert.throws(() => assertRepoAllowed("git@github.com:natedog23z/t3boat.git", env), /ssh GitHub URLs are rejected/);
     }
   });
 
@@ -217,9 +225,10 @@ describe("size cap", () => {
 
 describe("validateCreateInput", () => {
   const repo = "https://github.com/natedog23z/t3boat.git";
-  it("accepts a valid request", () => assert.doesNotThrow(() => validateCreateInput({ repo, ref: "main", expectedSha: SHA }, {})));
-  it("needs a repo for ref/expectedSha", () => assert.throws(() => validateCreateInput({ ref: "main" }, {}), /need a repo/));
-  it("rejects a bad expectedSha", () => assert.throws(() => validateCreateInput({ repo, expectedSha: "main" }, {}), /expectedSha/));
+  const env = { T3BOAT_ALLOWED_OWNERS: "natedog23z" };
+  it("accepts a valid request", () => assert.doesNotThrow(() => validateCreateInput({ repo, ref: "main", expectedSha: SHA }, env)));
+  it("needs a repo for ref/expectedSha", () => assert.throws(() => validateCreateInput({ ref: "main" }, env), /need a repo/));
+  it("rejects a bad expectedSha", () => assert.throws(() => validateCreateInput({ repo, expectedSha: "main" }, env), /expectedSha/));
 });
 
 describe("https GitHub origin normalization", () => {
