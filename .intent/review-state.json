@@ -3,42 +3,42 @@
   "baseline": "b33cc2277a6bb20d1e9e386be5b90ed76ffeca24",
   "items": {
     "skill:skills/orchestrate-boat-sandboxes/SKILL.md": {
-      "fingerprint": "1fbbbb17cd1ba77617d1aa8505afd9f44e14c03fcc6a6a376c9ca18bbe831a79",
+      "fingerprint": "58e0053111daea6386c24d2818172383e4ee3b3e545a3d41ebc7f2943664940f",
       "snapshot": {
-        "skills/orchestrate-boat-sandboxes/SKILL.md": "5593f43edb77c5ef18ad4cf905843019d44c417bd001202e67840358247e4a2d",
+        "skills/orchestrate-boat-sandboxes/SKILL.md": "c503d74ae1de177421292e5a7bb8b5db55237aa15f8e389e8cd14426c7dc058a",
         "src/bootstrap.ts": "e436079137755d536446148c40b8b6ec398297365edd3e48ca2ae073b2ad4a0e",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
-        "src/guards.ts": "81cdab0a00fbb370455677921cc8e18e2b8cc303395509e5be9215b6228865fa",
-        "src/index.ts": "ab92c50e94a98b15200248f5e410eb9fb5eabf433882f51595d8c9a65df75329",
+        "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
+        "src/index.ts": "d0318274dbc7f0321726d6b4368601418931210bcdcf34767c35149a491c692a",
         "src/pacing.ts": "0a9b113507544e88f8d43c493879add23386aeffd7d418ef4b5672589993b024",
         "src/sandboxes.ts": "68029bb396d68ecd19c5d5f2370da8e1cbcbb70f2a4264b7dcd22a369f731e20"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
       "outcome": "updated",
-      "reason": "Rewrote the skill from the current source: idle sandboxes now park at their TTL and are deleted by the GC (idleMinutes is a no-op), TTL renews while busy or waiting up to the ceiling, plus resume, bake, owner allowlist, size cap, credential-free env, start pacing and commit-guard failures. Added guards/golden/pacing to sources.",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "Source at main f179dc0: src/index.ts tool definitions and MCP instructions, src/sandboxes.ts defaults (TTL 30, ceiling 480, UNKNOWN 90, GC 24 h), src/guards.ts, src/golden.ts (keep 2), src/pacing.ts. node --test test/skill-doc.test.ts: 5/5 pass on the new skill, 3 of 5 fail on the old one; npm test all pass; intent validate skills: pass. Fresh-consumer and discovery runs: not run (no isolated consumer session with Intent setup available)."
+        "Changed: skills/orchestrate-boat-sandboxes/SKILL.md, src/guards.ts, src/index.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "planning:skills/_artifacts": {
-      "fingerprint": "dd394ccdaad5b6732631cbfb7e9419df8ad477ed5e8f72868060e025be454361",
+      "fingerprint": "202c6e3e334c209bd4ef753b3bc0517661ea132ea846e03e127859e56115b387",
       "snapshot": {
         "skills/_artifacts/domain_map.yaml": "ab5f3d1f4b658cb007e20bccfaab1d18a57f603ad678e9c3c84953c773622a08",
         "skills/_artifacts/skill_spec.md": "356a9e40d60fdadfa6b56d61c74f8decf8f4ca709c3c743b179472c67e158a5d",
         "skills/_artifacts/skill_tree.yaml": "c61471a7392b844d04eb6e178bb425056253cccaea0e98eeecf1f73eabfc14dc",
-        "skills/orchestrate-boat-sandboxes/SKILL.md": "5593f43edb77c5ef18ad4cf905843019d44c417bd001202e67840358247e4a2d",
+        "skills/orchestrate-boat-sandboxes/SKILL.md": "c503d74ae1de177421292e5a7bb8b5db55237aa15f8e389e8cd14426c7dc058a",
         "src/bootstrap.ts": "e436079137755d536446148c40b8b6ec398297365edd3e48ca2ae073b2ad4a0e",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
-        "src/guards.ts": "81cdab0a00fbb370455677921cc8e18e2b8cc303395509e5be9215b6228865fa",
-        "src/index.ts": "ab92c50e94a98b15200248f5e410eb9fb5eabf433882f51595d8c9a65df75329",
+        "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
+        "src/index.ts": "d0318274dbc7f0321726d6b4368601418931210bcdcf34767c35149a491c692a",
         "src/pacing.ts": "0a9b113507544e88f8d43c493879add23386aeffd7d418ef4b5672589993b024",
         "src/sandboxes.ts": "68029bb396d68ecd19c5d5f2370da8e1cbcbb70f2a4264b7dcd22a369f731e20"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
       "outcome": "updated",
-      "reason": "domain_map: four new tasks, covers list and two gaps; skill_spec: issue #2 batch entry, decisions (operator setup out of skill, review ignore list, settings are user decisions), source evidence and remaining work; skill_tree: synced description and sources, review.ignore added.",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "All three documents edited in this change and parsed by intent maintainer sync and review; node --test test/skill-doc.test.ts: 5/5 pass on the new skill, 3 of 5 fail on the old one; npm test all pass; intent validate skills: pass. Fresh-consumer and discovery runs: not run (no isolated consumer session with Intent setup available)."
+        "Changed: skills/orchestrate-boat-sandboxes/SKILL.md, src/guards.ts, src/index.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "source:.gitignore": {
@@ -78,15 +78,15 @@
       ]
     },
     "source:README.md": {
-      "fingerprint": "453acac5f92bd4b7f6a2fc9bcf470772dae2fccdd7d1082ac6f9151bf0f33cc2",
+      "fingerprint": "52cf2b2cd7d8474c7d6dbf70ff87f6e6c23e5d33239eeff793c259caa302c20a",
       "snapshot": {
-        "README.md": "10477d1d7a8fb4f974679f7df6ed652837566c7d240d0ad7180635568980974f"
+        "README.md": "9648c1140fc25e4ab8221d8bd5e83a5d159f0825080f797d70a433c0eb9e5798"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Operator documentation, maintained separately from the agent skill.",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "outcome": "updated",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+        "Changed: README.md at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "source:src/boat.ts": {
@@ -114,15 +114,15 @@
       ]
     },
     "source:src/doctor.ts": {
-      "fingerprint": "e6fc38e2f4dbcbaee6b9a9b994c7acce1f694210b86286cd27d0268ef1f54a50",
+      "fingerprint": "76c2d8ccb200345b3cc1aade1ba2f5addd04f889685e164101ff5e318c6b90f6",
       "snapshot": {
-        "src/doctor.ts": "83f1d9812103732b1c0a923ade216af71ecc522745efae73030eaa0555567954"
+        "src/doctor.ts": "1a616166dee60a504035a48f3ff7cd97bf37d0e6b661fa49b33816e7a4f190ed"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Operator health check; the skill names boat_doctor only as a diagnostic step, which stays accurate.",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "outcome": "updated",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+        "Changed: src/doctor.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "source:src/redact.ts": {
@@ -210,39 +210,39 @@
       ]
     },
     "source:test/doctor.test.ts": {
-      "fingerprint": "090a5e73c26c9eb3ff6cf2d27d589f1aa0c0ac1d2e2605f702bb5e62f73e0dfb",
+      "fingerprint": "dea1f6187ed15f5ea3de3ee49a28a9c9cfecda9618dda5de5a534ee9be95aea9",
       "snapshot": {
-        "test/doctor.test.ts": "04c2b299c7b88699197e750435a8bba74c55e038556aa2111abed63335be7525"
+        "test/doctor.test.ts": "3018da72b11165d19f7ba38f1df7478a27c7333a32908359e78ddb29a61885c5"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "outcome": "updated",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "Reviewed against the skill rewrite at main f179dc0; existing test"
+        "Changed: test/doctor.test.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "source:test/golden-boot.test.ts": {
-      "fingerprint": "2f2edb6ef6a82dbeb11accb493d5039f1f33ee67d54ca998861e313547a6ef1c",
+      "fingerprint": "ba699932a45b34d8a632ef716fadc0c2845b95c8b03778420cd39956d3006f7b",
       "snapshot": {
-        "test/golden-boot.test.ts": "f1584c4f9a1ea9187056e2128cfbef869a7a1d79957bf8a34704902ed506a814"
+        "test/golden-boot.test.ts": "035dc95cc64e085206b8d00d9b502b62342faf29c7d4d8add67f9216c501cbac"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "outcome": "updated",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "Reviewed against the skill rewrite at main f179dc0; existing test"
+        "Changed: test/golden-boot.test.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "source:test/guards.test.ts": {
-      "fingerprint": "6a0e9e6ba12388a7a2355c431746c828992390e135306200ca1bb6a2f29532a9",
+      "fingerprint": "b1d3d70e76fdc835b118d423dd95e88b137dd279665a904864b79c1576e847ec",
       "snapshot": {
-        "test/guards.test.ts": "4a951fe5506506707f3a4e952095566aede69858e9c7c58300cd629108eb9ec1"
+        "test/guards.test.ts": "aba4f28c182ee63c59c6996c75f1ec1a03b8339dc90a42b773ac4e57d457d64f"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "outcome": "updated",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "Reviewed against the skill rewrite at main f179dc0; existing test"
+        "Changed: test/guards.test.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "source:test/helpers/fake-boat.ts": {
@@ -282,15 +282,15 @@
       ]
     },
     "source:test/mcp-redaction.test.ts": {
-      "fingerprint": "95bd1fac78ebf243c1b8872107c055323f97e72fab174a516f4ca4006bfe249d",
+      "fingerprint": "cc463c32fe2e049bf053691800c2f69269b45a2049834684b1ba8b95f3cf9c62",
       "snapshot": {
-        "test/mcp-redaction.test.ts": "96679bfa3a86344a6b1dde3d99d459a50162fca8f26acf30d57a0f9c1a06559a"
+        "test/mcp-redaction.test.ts": "e51fa03aa4ff88df583023ad5c533dd30493316daaea42ab2252a48b0bd06800"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "outcome": "updated",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "Reviewed against the skill rewrite at main f179dc0; existing test"
+        "Changed: test/mcp-redaction.test.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "source:test/park-gc.test.ts": {
@@ -318,15 +318,15 @@
       ]
     },
     "source:test/sandboxes.test.ts": {
-      "fingerprint": "c35c85e321be937c19c228d703121288dc28d6153997917d91aa2ac4190200f2",
+      "fingerprint": "156161f5e1cb818f56557fd14d34119d3eede4222da3555d4cc18979d5bd330e",
       "snapshot": {
-        "test/sandboxes.test.ts": "6d10cb836e01f36a86e3b0f8f0dde1ce2ca17312861a7bb823331d5e2da939df"
+        "test/sandboxes.test.ts": "1717dfe7db68f5a7771fe6d648c7a4109dfa59b9eac31701f1fb37fd7f1270a3"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "outcome": "updated",
+      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
       "evidence": [
-        "Reviewed against the skill rewrite at main f179dc0; existing test"
+        "Changed: test/sandboxes.test.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
       ]
     },
     "source:test/setup-shell.test.ts": {

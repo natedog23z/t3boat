@@ -97,7 +97,8 @@ needs a boat plan that includes them.
 
 ## Limits the server enforces
 
-- **Owners:** `repo` must belong to an owner in `T3BOAT_ALLOWED_OWNERS`; ssh URLs are
+- **Owners:** `T3BOAT_ALLOWED_OWNERS` is required (no default; unset fails loudly in both
+  creates and `boat_doctor`). `repo` must belong to an allowlisted owner; ssh URLs are
   rejected unless `T3BOAT_ALLOW_SSH_REPOS=1`. Use the https URL.
 - **Size:** `size` is `small` (default), `medium` or `large`, capped by `T3BOAT_MAX_SIZE`
   (default `small`). Ask the user before requesting a larger size than the cap.

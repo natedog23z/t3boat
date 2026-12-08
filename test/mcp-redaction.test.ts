@@ -93,6 +93,7 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
         BOAT_API_KEY: KEY,
         BOAT_API_BASE: base,
         T3BOAT_STATE_DIR: dir,
+        T3BOAT_ALLOWED_OWNERS: "natedog23z",
         T3BOAT_SKIP_LINK: "1",
         T3BOAT_T3_CLI: join(dir, "no-t3"),
         T3BOAT_T3_HOME: join(dir, "t3home"),
@@ -110,9 +111,28 @@ describe("MCP tool results are redacted", { skip: !existsSync(server) && "dist/i
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("lists boat_doctor", async () => {
+  it("lists boat_doctor and publishes RE2-safe parameter schemas (no Perl lookarounds)", async () => {
     const { tools } = await client.listTools();
     assert.ok(tools.some((t) => t.name === "boat_doctor"));
+    for (const tool of tools) {
+      const schemaJson = JSON.stringify(tool.inputSchema ?? {});
+      assert.ok(
+        !/\(\?[<!=]/.test(schemaJson),
+        `${tool.name} inputSchema contains unsupported RE2/Perl lookaround: ${schemaJson}`,
+      );
+    }
+  });
+
+  it("still rejects unsafe git refs at runtime via isValidRef", async () => {
+    for (const badRef of ["-leading-dash", "a..b", "foo.lock", "a//b"]) {
+      const r = await client.callTool({
+        name: "boat_sandbox_create",
+        arguments: { repo: "https://github.com/natedog23z/t3boat.git", ref: badRef },
+      });
+      assert.equal(r.isError, true, `expected rejection for ref ${badRef}`);
+      assert.match(textOf(r), /ref must be/);
+    }
+    assert.deepEqual(creates(requests), []);
   });
 
   it("boat_sandbox_exec output", async () => {
@@ -238,6 +258,7 @@ describe("MCP server without BOAT_API_KEY", { skip: !existsSync(server) && "dist
         HOME: dir,
         BOAT_API_BASE: "http://127.0.0.1:9",
         T3BOAT_STATE_DIR: dir,
+        T3BOAT_ALLOWED_OWNERS: "natedog23z",
         T3BOAT_SKIP_LINK: "1",
         T3BOAT_T3_CLI: join(dir, "no-t3"),
         T3BOAT_T3_HOME: join(dir, "t3home"),

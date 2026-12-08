@@ -34,7 +34,7 @@
     "skills/orchestrate-boat-sandboxes"
   ],
   "engines": {
-    "node": ">=22.16"
+    "node": ">=23.6"
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",

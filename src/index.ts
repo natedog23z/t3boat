@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { BoatClient } from "./boat.ts";
-import { REF_RE, SHA_RE, SIZES } from "./guards.ts";
+import { isValidRef, SHA_RE, SIZES } from "./guards.ts";
 import { formatDoctor, runDoctor } from "./doctor.ts";
 import { errorMessage, redact, redactedText } from "./redact.ts";
 import { type ManagedSandbox, SandboxManager } from "./sandboxes.ts";
@@ -125,6 +125,16 @@ if (typeof (McpServer.prototype as unknown as Record<string, unknown>).createToo
 const sdk = server as unknown as { createToolError: (message: string) => { content: { type: "text"; text: string }[]; isError: true } };
 sdk.createToolError = (message: string) => ({ content: [{ type: "text", text: redact(String(message)) }], isError: true });
 
+// RE2-safe JSON Schema pattern (no Perl lookaheads) for MCP clients like Antigravity,
+// backed by exact REF_RE validation via isValidRef at runtime.
+const REF_ERROR = "ref must be a 40-hex SHA or a branch/tag name of [A-Za-z0-9._/-]";
+const REF_SCHEMA = z
+  .string()
+  .min(1, REF_ERROR)
+  .max(200, REF_ERROR)
+  .regex(/^[A-Za-z0-9._/-]+$/, REF_ERROR)
+  .refine(isValidRef, REF_ERROR);
+
 server.registerTool(
   "boat_sandbox_create",
   {
@@ -143,11 +153,7 @@ server.registerTool(
         .describe(
           'GitHub https URL of the repo, with or without .git (owner must be in T3BOAT_ALLOWED_OWNERS; ssh URLs are rejected by default unless T3BOAT_ALLOW_SSH_REPOS=1). Private repos must be on the Boat environment (boatEnvironment). Defaults to the current project\'s origin. "none" skips the checkout.',
         ),
-      ref: z
-        .string()
-        .regex(REF_RE, "ref must be a 40-hex SHA or a branch/tag name of [A-Za-z0-9._/-]")
-        .optional()
-        .describe("Branch, tag or commit to check out. The commit actually checked out is returned as headSha."),
+      ref: REF_SCHEMA.optional().describe("Branch, tag or commit to check out. The commit actually checked out is returned as headSha."),
       expectedSha: z
         .string()
         .regex(SHA_RE, "expectedSha must be a full 40-hex commit id")
@@ -222,7 +228,7 @@ server.registerTool(
         .describe(
           'GitHub https URL whose dependencies to bake (owner in T3BOAT_ALLOWED_OWNERS; ssh URLs are rejected by default unless T3BOAT_ALLOW_SSH_REPOS=1). Omit or "none" for a base snapshot (T3 and provider CLIs only).',
         ),
-      ref: z.string().regex(REF_RE, "ref must be a 40-hex SHA or a branch/tag name of [A-Za-z0-9._/-]").optional().describe("Branch, tag or commit to bake at."),
+      ref: REF_SCHEMA.optional().describe("Branch, tag or commit to bake at."),
       expectedSha: z.string().regex(SHA_RE, "expectedSha must be a full 40-hex commit id").optional().describe("Exact commit to bake at."),
       size: z.enum(SIZES).optional().describe("boat machine size, capped by T3BOAT_MAX_SIZE (default small)."),
       boatEnvironment: z.string().optional().describe("boat environment for the bake sandbox (a private repo must be on it: `boat env add-repo <env> <owner>/<repo>`)."),

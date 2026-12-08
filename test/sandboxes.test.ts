@@ -23,7 +23,7 @@ function setup(boatOpts: FakeBoatOptions = {}, env: NodeJS.ProcessEnv = {}) {
   const manager = new SandboxManager(boat, {
     t3,
     stateDir: state.dir,
-    env: { T3BOAT_T3_VERSION: "0.0.0-test", ...env },
+    env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_ALLOWED_OWNERS: "natedog23z", ...env },
   });
   return { boat, t3, manager };
 }
@@ -232,7 +232,7 @@ describe("T3BOAT_KEEP_FAILED", () => {
     const manager = new SandboxManager(boat, {
       t3: new FakeT3(),
       stateDir: state.dir,
-      env: { T3BOAT_T3_VERSION: "0.0.0-test", ...keep },
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_ALLOWED_OWNERS: "natedog23z", ...keep },
     });
     await assert.rejects(create(manager, { repo: REPO, expectedSha: SHA }), /commit guard: clone\/checkout step failed/);
     assert.deepEqual(boat.deleted, ["sbx_1"]);
@@ -277,7 +277,7 @@ describe("cleanup ordering", () => {
     const manager = new SandboxManager(boat, {
       t3: new FakeT3(),
       stateDir: state.dir,
-      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_KEEP_FAILED: "1" },
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_ALLOWED_OWNERS: "natedog23z", T3BOAT_KEEP_FAILED: "1" },
       writeState: (file, json) => {
         writes++;
         // Start failing once the clone step ran: every write in the failure path throws.
@@ -299,7 +299,7 @@ describe("cleanup ordering", () => {
     const manager = new SandboxManager(boat, {
       t3: new FakeT3(),
       stateDir: state.dir,
-      env: { T3BOAT_T3_VERSION: "0.0.0-test" },
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_ALLOWED_OWNERS: "natedog23z" },
       writeState: () => {
         throw new Error("ENOSPC");
       },
@@ -313,7 +313,7 @@ describe("cleanup ordering", () => {
     boat.deleteSandbox = async () => {
       throw new Error("boat 500: delete failed");
     };
-    const { manager } = { manager: new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: "0.0.0-test" } }) };
+    const { manager } = { manager: new SandboxManager(boat, { t3: new FakeT3(), stateDir: state.dir, env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_ALLOWED_OWNERS: "natedog23z" } }) };
     await assert.rejects(
       create(manager, { repo: REPO, expectedSha: SHA }),
       (e: Error) => e instanceof CommitGuardError && /HEAD is fedcba/.test(e.message) && /deleting sandbox sbx_1 failed/.test(e.message),
@@ -340,7 +340,7 @@ describe("failure path with a throwing progress callback", () => {
     const manager = new SandboxManager(boat, {
       t3: new FakeT3(),
       stateDir: state.dir,
-      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_KEEP_FAILED: "1" },
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_ALLOWED_OWNERS: "natedog23z", T3BOAT_KEEP_FAILED: "1" },
       writeState: (file, json) => {
         order.push("state");
         writeStateFile(file, json);
@@ -389,7 +389,7 @@ describe("general redaction of outputs", () => {
     const manager = new SandboxManager(boat, {
       t3: new FakeT3(),
       stateDir: state.dir,
-      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_KEEP_FAILED: "1" },
+      env: { T3BOAT_T3_VERSION: "0.0.0-test", T3BOAT_ALLOWED_OWNERS: "natedog23z", T3BOAT_KEEP_FAILED: "1" },
     });
     let message = "";
     await assert.rejects(create(manager, { repo: REPO }, (m) => msgs.push(m)), (e: Error) => ((message = e.message), true));

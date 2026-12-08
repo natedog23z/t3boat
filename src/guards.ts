@@ -16,14 +16,14 @@ export const REF_RE = /^(?![-/])(?!.*\.\.)(?!.*\/\/)(?!.*@\{)(?!.*[/.]$)(?!.*\.l
 export const isValidRef = (ref: string): boolean => REF_RE.test(ref);
 export const isValidSha = (sha: string): boolean => SHA_RE.test(sha);
 
-export const DEFAULT_ALLOWED_OWNERS = ["natedog23z"];
-
-/** `T3BOAT_ALLOWED_OWNERS` (comma-separated, case-insensitive), else the default. */
+/** `T3BOAT_ALLOWED_OWNERS` (comma-separated, case-insensitive). Empty when unset (no silent owner default). */
 export function allowedOwners(env: NodeJS.ProcessEnv = process.env): string[] {
   const raw = env.T3BOAT_ALLOWED_OWNERS?.trim();
+  if (!raw) return [];
   const list = raw
-    ? raw.split(",").map((o) => o.trim().toLowerCase()).filter(Boolean)
-    : DEFAULT_ALLOWED_OWNERS.map((o) => o.toLowerCase());
+    .split(",")
+    .map((o) => o.trim().toLowerCase())
+    .filter(Boolean);
   return [...new Set(list)];
 }
 
@@ -206,8 +206,12 @@ export function assertRepoAllowed(repo: string, env: NodeJS.ProcessEnv = process
     const forms = allowSsh
       ? "https or ssh URL (https://github.com/<owner>/<repo>, git@github.com:<owner>/<repo>.git)"
       : "https URL (https://github.com/<owner>/<repo>.git)";
+    const who = allowed.length > 0 ? `; only GitHub repos owned by ${allowed.join(", ")} may be cloned` : "";
+    throw new Error(`repo is not a credential-free GitHub ${forms}${who}`);
+  }
+  if (allowed.length === 0) {
     throw new Error(
-      `repo is not a credential-free GitHub ${forms}; only GitHub repos owned by ${allowed.join(", ")} may be cloned`,
+      "T3BOAT_ALLOWED_OWNERS is not set; set it to a comma-separated list of GitHub owners whose repos may be cloned (for example T3BOAT_ALLOWED_OWNERS=<your-github-username>)",
     );
   }
   if (!allowed.includes(parsed.owner.toLowerCase())) {
