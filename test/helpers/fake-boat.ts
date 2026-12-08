@@ -4,7 +4,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BoatSandbox, CommandResult, SavedSnapshot } from "../../src/boat.ts";
+import { BoatError, type BoatSandbox, type BoatStopOperation, type CommandResult, type SavedSnapshot, parseBoatLimit } from "../../src/boat.ts";
 import { HEAD_MARKER } from "../../src/bootstrap.ts";
 import type { BoatApi, LocalT3Api } from "../../src/sandboxes.ts";
 
@@ -29,6 +29,25 @@ export const LOCK_B = "b".repeat(64);
 export type ThreadRow = Record<string, unknown> & { threadId: string; status: string };
 
 export const DEFAULT_HEAD = "0123456789abcdef0123456789abcdef01234567";
+
+/**
+ * A boat 429 for a full limit, built like the real client builds it (`parseBoatLimit`): `rate_limited` (a start
+ * window; boat sends `nextStartAt`) or `limit_reached` (sandboxes at once; boat sends only `Retry-After`).
+ */
+export function boatLimitError(
+  code: "rate_limited" | "limit_reached" | "member_limit_reached",
+  waitMs: number,
+  opts: { now?: number; window?: string; limit?: number; cause?: string } = {},
+): BoatError {
+  const now = opts.now ?? Date.now();
+  const retryAfterSeconds = Math.max(1, Math.ceil(waitMs / 1000));
+  const body =
+    code === "rate_limited"
+      ? { window: opts.window ?? "hour", limit: opts.limit ?? 60, cause: opts.cause ?? "plan", nextStartAt: new Date(now + waitMs).toISOString(), retryAfterSeconds }
+      : {};
+  const message = code === "rate_limited" ? "start limit full" : "too many sandboxes at once";
+  return new BoatError(429, code, message, false, retryAfterSeconds, parseBoatLimit(429, code, { code, ...body }, retryAfterSeconds, now));
+}
 
 export class FakeBoat implements BoatApi {
   readonly calls: { method: string; args: unknown[] }[] = [];
@@ -81,6 +100,25 @@ export class FakeBoat implements BoatApi {
   readonly labelSets: { id: string; labels: Record<string, string> }[] = [];
   /** When set, setLabels throws it. */
   setLabelsError: Error | undefined;
+  /** Errors the next createSandbox / resumeSandbox calls throw, in order, before acting (e.g. boatLimitError). */
+  startRefusals: Error[] = [];
+  /** Like boat's concurrency limit: sandboxes running at once (created or resumed, not stopped or deleted). */
+  maxRunning: number | undefined;
+  /** The fake boat's clock (for the concurrency refusal's retry time). */
+  now: () => number = () => Date.now();
+  /** Retry-After of the fake's concurrency refusal, in seconds (boat sends 30). */
+  concurrencyRetryAfterSeconds = 30;
+  /** Sandboxes the fake counts as running (toward `maxRunning`). */
+  readonly running = new Set<string>();
+  /** POST /sandboxes/{id}/stop calls. */
+  readonly stops: string[] = [];
+  /** When set, stopSandbox throws it (boat answered the stop with an error). */
+  stopError: Error | undefined;
+  /** When set, the stop is refused: the sandbox keeps running and carries this stop operation. */
+  stopRefusal: BoatStopOperation | undefined;
+  /** GET reads a stop stays `archiving` before boat reports `archived` (default 1). */
+  stopReads = 1;
+  private readonly stopping = new Map<string, number>();
   private next = 1;
 
   private readonly opts: FakeBoatOptions;
@@ -93,18 +131,56 @@ export class FakeBoat implements BoatApi {
     this.calls.push({ method, args });
   }
 
+  /** A queued start refusal, else boat's concurrency limit when `maxRunning` is full. */
+  private refuseStart() {
+    const refusal = this.startRefusals.shift();
+    if (refusal) throw refusal;
+    if (this.maxRunning !== undefined && this.running.size >= this.maxRunning) {
+      throw boatLimitError("limit_reached", this.concurrencyRetryAfterSeconds * 1000, { now: this.now() });
+    }
+  }
+
   async createSandbox(input: Parameters<BoatApi["createSandbox"]>[0]): Promise<BoatSandbox> {
     this.record("createSandbox", input);
+    this.refuseStart();
     this.created.push(input);
     if (input.from !== undefined && this.saved.get(input.from)?.status !== "ready") {
       throw Object.assign(new Error(`boat 404 snapshot_not_found: ${input.from}`), { status: 404 });
     }
-    return { id: `sbx_${this.next++}`, state: "starting", name: input.name };
+    const id = `sbx_${this.next++}`;
+    this.running.add(id);
+    return { id, state: "starting", name: input.name };
+  }
+
+  async stopSandbox(id: string): Promise<{ status?: string; sandbox?: BoatSandbox; operation?: BoatStopOperation }> {
+    this.record("stopSandbox", id);
+    this.stops.push(id);
+    if (this.stopError) throw this.stopError;
+    if (this.gone.has(id)) throw Object.assign(new Error(`boat 404 not_found: ${id}`), { status: 404 });
+    if (this.stopRefusal) {
+      // boat keeps the sandbox running; the refusal shows on its stop operation.
+      this.info[id] = { ...this.info[id], stop: { ...this.stopRefusal } };
+      return { status: "archiving", operation: { ...this.stopRefusal } };
+    }
+    const { stop: _s, ...rest } = this.info[id] ?? {};
+    this.info[id] = { ...rest, state: "archiving", stop: { id: `stop_${id}`, status: "pending", error: null } };
+    this.stopping.set(id, this.stopReads);
+    return { status: "archiving", operation: { id: `stop_${id}`, status: "pending", error: null } };
   }
 
   async getSandbox(id: string): Promise<BoatSandbox> {
     this.record("getSandbox", id);
     if (this.gone.has(id)) throw Object.assign(new Error(`boat 404 not_found: ${id}`), { status: 404 });
+    const left = this.stopping.get(id);
+    if (left !== undefined) {
+      // a stop in progress: archiving for `stopReads` reads, then archived with a fresh stoppedAt
+      if (left > 0) this.stopping.set(id, left - 1);
+      else {
+        this.stopping.delete(id);
+        this.running.delete(id);
+        this.info[id] = { ...this.info[id], state: "archived", stoppedAt: new Date().toISOString(), stop: { id: `stop_${id}`, status: "completed", error: null } };
+      }
+    }
     // Like boat: a sandbox always carries a labels object (empty when none were set).
     return { id, state: "ready", labels: {}, ...this.info[id] };
   }
@@ -211,7 +287,9 @@ export class FakeBoat implements BoatApi {
 
   async resumeSandbox(id: string, input: { ttlSeconds?: number } = {}): Promise<BoatSandbox> {
     this.record("resumeSandbox", id, input);
+    this.refuseStart();
     this.resumes.push({ id, input });
+    this.running.add(id);
     // boat starts it again: later reads report it live (no stoppedAt).
     const { stoppedAt: _s, ...rest } = this.info[id] ?? {};
     this.info[id] = { ...rest, state: "ready" };
@@ -257,6 +335,7 @@ export class FakeBoat implements BoatApi {
   async deleteSandbox(id: string): Promise<void> {
     this.record("deleteSandbox", id);
     this.deleted.push(id);
+    this.running.delete(id);
   }
 }
 

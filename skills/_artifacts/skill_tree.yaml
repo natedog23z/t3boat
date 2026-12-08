@@ -15,10 +15,11 @@ skills:
           a boat.dev cloud sandbox instead of this machine, through the t3boat
           MCP tools: booting a sandbox at an exact commit, delegating tasks to
           it with delegate_task, running several tasks on one sandbox, keeping
-          it up while waiting on the user, resuming a parked sandbox, baking a
-          snapshot for faster boots, and deleting it when the work is done. Not
-          for subagents that can run locally, and not for driving boat.dev
-          directly without T3 Code.\n",
+          it up while waiting on the user, parking a sandbox early to free its
+          slot and resuming it, handling a Boat start or concurrency limit that
+          returns a retry time, baking a snapshot for faster boots, and deleting
+          it when the work is done. Not for subagents that can run locally, and
+          not for driving boat.dev directly without T3 Code.\n",
         sources:
           [
             trevize-dev/t3boat:src/index.ts,
@@ -26,7 +27,8 @@ skills:
             trevize-dev/t3boat:src/bootstrap.ts,
             trevize-dev/t3boat:src/guards.ts,
             trevize-dev/t3boat:src/golden.ts,
-            trevize-dev/t3boat:src/pacing.ts
+            trevize-dev/t3boat:src/pacing.ts,
+            trevize-dev/t3boat:src/boat.ts
           ],
         requires: [],
         purpose: "Teach an orchestrating agent the t3boat lifecycle

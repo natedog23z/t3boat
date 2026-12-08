@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { DEFAULT_SNAPSHOT_KEEP } from "../src/golden.ts";
+import { LIMIT_WAIT_MAX_MS } from "../src/pacing.ts";
 import { DEFAULT_SIZE, REPO_NOT_ON_BOAT_ENV, SIZES } from "../src/guards.ts";
 import {
   DEFAULT_PARKED_GC_HOURS,
@@ -25,7 +26,7 @@ describe("orchestrate-boat-sandboxes skill", () => {
   });
 
   it("covers every lifecycle tool", () => {
-    for (const tool of ["boat_sandbox_create", "boat_sandbox_destroy", "boat_sandbox_resume", "boat_sandbox_list", "boat_bake"]) {
+    for (const tool of ["boat_sandbox_create", "boat_sandbox_destroy", "boat_sandbox_resume", "boat_sandbox_park", "boat_sandbox_list", "boat_bake"]) {
       assert.ok(registered.has(tool), `${tool} is not registered`);
       assert.match(skill, new RegExp("`" + tool + "`"), `skill does not mention ${tool}`);
     }
@@ -46,6 +47,19 @@ describe("orchestrate-boat-sandboxes skill", () => {
   it("names the repo-not-on-boat-env fix", () => {
     assert.match(skill, new RegExp("`" + REPO_NOT_ON_BOAT_ENV + "`"));
     assert.match(skill, /boat env add-repo <env> <owner>\/<repo>/);
+  });
+
+  it("describes the fail-fast limit rule and park as the server implements them", () => {
+    const seconds = LIMIT_WAIT_MAX_MS / 1000;
+    assert.match(skill, new RegExp(`at most ${seconds} s`), `the skill should state the ${seconds} s wait cap`);
+    assert.match(skill, /`nextStartAt`/);
+    assert.match(skill, /`start-rate` or `concurrency`/);
+    assert.match(skill, /Do not retry in a loop/);
+    assert.doesNotMatch(skill, /instead of failing; a slow\s+create may simply be queued/, "the old queue-forever wording is gone");
+    assert.match(skill, /`boat_sandbox_park`[\s\S]{0,400}concurrency limit/);
+    // the server's short form says the same
+    assert.match(index, /boat_sandbox_park stops a sandbox now/);
+    assert.match(index, /waits at most 60 s/);
   });
 
   it("does not recommend idle deletion", () => {

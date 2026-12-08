@@ -4,9 +4,10 @@ description: >
   Use when a T3 Code orchestrator thread should run subagent work on a boat.dev
   cloud sandbox instead of this machine, through the t3boat MCP tools: booting a
   sandbox at an exact commit, delegating tasks to it with delegate_task, running
-  several tasks on one sandbox, keeping it up while waiting on the user, resuming
-  a parked sandbox, baking a snapshot for faster boots, and deleting it when the
-  work is done. Not for subagents that can run locally, and not for driving
+  several tasks on one sandbox, keeping it up while waiting on the user, parking
+  a sandbox early to free its slot and resuming it, handling a Boat start or
+  concurrency limit that returns a retry time, baking a snapshot for faster boots,
+  and deleting it when the work is done. Not for subagents that can run locally, and not for driving
   boat.dev directly without T3 Code.
 metadata:
   purpose: >
@@ -23,6 +24,7 @@ sources:
   - trevize-dev/t3boat:src/guards.ts
   - trevize-dev/t3boat:src/golden.ts
   - trevize-dev/t3boat:src/pacing.ts
+  - trevize-dev/t3boat:src/boat.ts
 ---
 
 # Orchestrate subagents on boat.dev sandboxes
@@ -58,7 +60,8 @@ subagent for small tasks: a cold sandbox takes 1–4 minutes to boot and bills p
    Add `target.model` when the model is not one the sandbox's providers offer.
    This thread wakes with the result when the remote task ends.
 4. **Finish.** When no more work is planned for it, call `boat_sandbox_destroy` with the
-   `environmentId`. Result: it no longer appears in `boat_sandbox_list`.
+   `environmentId`. Result: it no longer appears in `boat_sandbox_list`. When more work
+   may follow later (a fix round), park it instead (see below).
 
 ## Lifecycle: renewed while busy, parked when idle
 
@@ -79,6 +82,33 @@ You do not need to babysit a sandbox's timer:
 
 To use a parked sandbox again, call `boat_sandbox_resume` with its id. It restarts the T3
 server and re-links it; **use the `environmentId` it returns**, which may be new.
+
+## Park now to free a slot
+
+Call `boat_sandbox_park` with the id once the sandbox's work has settled and its results
+are safe (for example, its push is verified on the remote) but you may need it again.
+It stops the sandbox through Boat, waits until Boat reports it stopped, and returns
+`phase: "parked"`. The disk is kept, the sandbox no longer counts toward Boat's
+concurrency limit, and `boat_sandbox_resume` brings it back later. A parked sandbox is
+still deleted after `T3BOAT_PARKED_GC_HOURS`, so resume it within that time or destroy it
+when the work is done.
+
+If Boat refuses the stop, the result is an error that starts `boat refused to stop` and
+gives Boat's reason; the sandbox keeps running with its data. Report it; do not retry
+with force (t3boat never forces a stop, which would discard unsaved work).
+
+## When Boat's limits are full
+
+Boat never queues a start. When a create or resume hits a full start-rate limit (starts
+per minute, hour or day) or Boat's concurrency limit, t3boat waits once if the retry time
+is at most 60 s away and tries once more. Otherwise it fails at once with an error that
+starts `start limit:` and names `nextStartAt` (an ISO time) and the limit kind
+(`start-rate` or `concurrency`). Nothing was started, and a resume leaves the sandbox
+parked.
+
+Report that time and end your turn (for example a blocked status with
+`retry-at <nextStartAt>`); try again after it. Do not retry in a loop. For a
+`concurrency` limit, parking or destroying an idle sandbox frees a slot sooner.
 
 ## Run several tasks on one sandbox
 
@@ -104,9 +134,10 @@ needs a boat plan that includes them.
   (default `small`). Ask the user before requesting a larger size than the cap.
 - **Credentials:** `env` takes plain settings only; anything that looks like a credential
   (by name or value) is rejected. AI credentials come from boat, not from t3boat.
-- **Start pacing:** creates, resumes and bakes wait in a queue for boat's start limits
-  (`T3BOAT_STARTS_PER_MINUTE` / `_PER_HOUR` / `_PER_DAY`) instead of failing; a slow
-  create may simply be queued.
+- **Start pacing:** creates, resumes and bakes are paced to boat's start limits
+  (`T3BOAT_STARTS_PER_MINUTE` / `_PER_HOUR` / `_PER_DAY`, the $20 plan by default). A
+  start waits at most 60 s for a slot; when the next slot is further out it fails at
+  once with that time (see [When Boat's limits are full](#when-boats-limits-are-full)).
 
 ## Common mistakes
 
@@ -135,6 +166,9 @@ needs a boat plan that includes them.
   long work, or split it.
 - **MEDIUM: an old `environmentId` after a resume.** Resume can return a new one; send
   follow-ups to the id it returned.
+- **HIGH: retrying a `start limit:` error in a loop.** It names `nextStartAt`; a retry
+  before that time is refused again (an hour or day window does not free in seconds).
+  Report the time and stop; retry after it.
 
 ## Completion
 

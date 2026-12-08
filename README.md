@@ -154,9 +154,10 @@ and no reaper or GC runs.
 
 | Tool | What it does |
 | - | - |
-| `boat_sandbox_create` | Boots and links a sandbox, from the newest matching baked snapshot when there is one (see *Golden boot*). Returns `environmentId` and `projectId` for `delegate_task`'s `target`, plus `bootPath` (`snapshot` or `cold`), `snapshot` / `coldReason` and per-phase `boot.timing`. `snapshot: false` always boots cold. 1–4 min cold. Reuses Boat's pre-clone of the repo (see *Repo preflight*); pass `boatEnvironment` for an environment that has it. |
+| `boat_sandbox_create` | Boots and links a sandbox, from the newest matching baked snapshot when there is one (see *Golden boot*). Returns `environmentId` and `projectId` for `delegate_task`'s `target`, plus `bootPath` (`snapshot` or `cold`), `snapshot` / `coldReason` and per-phase `boot.timing`. `snapshot: false` always boots cold. 1–4 min cold. A full Boat limit fails fast with the retry time (see *Boat limits*). Reuses Boat's pre-clone of the repo (see *Repo preflight*); pass `boatEnvironment` for an environment that has it. |
 | `boat_bake` | Bakes a golden snapshot (T3 at the local version, Claude Code and Codex CLIs, optionally a repo's dependencies) on a protected sandbox, verifies `t3`, `claude` and `codex`, then deletes that sandbox once the snapshot is ready. |
-| `boat_sandbox_resume` | Resumes a parked sandbox and re-inits T3 in it (restarts `t3 serve`, new pairing, re-link; a new `environmentId` may be returned). |
+| `boat_sandbox_resume` | Resumes a parked sandbox and re-inits T3 in it (restarts `t3 serve`, new pairing, re-link; a new `environmentId` may be returned). A full Boat limit fails fast with the retry time (see *Boat limits*). |
+| `boat_sandbox_park` | Parks a sandbox now: Boat's stop (never forced), waits until Boat reports it stopped, records the park. The disk is kept and it no longer counts toward Boat's concurrency limit; the T3 link stays and `boat_sandbox_resume` brings it back. A stop Boat refuses is an error with Boat's reason (see *Park*). |
 | `boat_sandbox_list` | Managed sandboxes, their remote threads and statuses, and the snapshot catalogue. |
 | `boat_sandbox_destroy` | Unlink + permanently delete now (running or parked). A protected sandbox needs `force: true`. |
 | `boat_sandbox_configure` | Change `keepAlive`. (`idleMinutes` is accepted but deprecated: no effect.) |
@@ -181,8 +182,8 @@ npx @tanstack/intent@latest install
                ┌────┐
                ▼    │
 create ──▶ ready (running) ──idle: not renewed; boat's TTL expires──▶ parked (stopped, disk kept)
-               ▲                                                       │        │
-               └──────────── resumed outside t3boat (boat resume) ─────┘        │
+               ▲  └──boat_sandbox_park: stop now──────────────────────▶│        │
+               └── boat_sandbox_resume (or boat resume by hand) ───────┘        │
                                                                                 ▼
             explicit destroy (any time): unlink, then DELETE              GC: parked > grace: DELETE, then unlink
 ```
@@ -261,19 +262,21 @@ create ──▶ ready (running) ──idle: not renewed; boat's TTL expires─�
   is read again after the unlink, immediately before the DELETE, and the same predicate runs on it: protected
   or no well-formed answer means no DELETE (the sandbox is left unlinked, the record `destroying`). If that fails, the
   record stays `destroying`; the GC retries only once boat reports the sandbox archived (or you destroy again).
-- **No resume yet.** A parked sandbox is a manual undo for the grace period (24 h by default): it is stopped, its
-  processes (including `t3 serve`) are dead, and T3 is not re-initialised on it; its environment link stays but
-  can't be reached. `boat resume <id>` brings the VM back (t3boat then treats it as `ready` again), but nothing
-  restarts T3 on it. Automatic resume + re-init is slice 4.
+- **Park and resume.** A parked sandbox is stopped: its processes (including `t3 serve`) are dead and its
+  environment link stays but can't be reached. `boat_sandbox_park` parks one on demand instead of waiting for its
+  TTL (see *Park*). `boat_sandbox_resume` (or `t3boat resume <id>`) brings it back and re-inits T3 in it (see
+  *Resume*); nothing resumes it automatically. `boat resume <id>` by hand brings the VM back (t3boat then treats it
+  as `ready` again), but only a t3boat resume restarts T3 on it.
 - **`keepAlive`** renews the TTL even while idle, up to the ceiling; then the sandbox parks like any other.
   **`idleMinutes`** is deprecated: still accepted (MCP, CLI `--idle`, configure) and stored, with no effect.
-- **Start pacing.** Creates (and later resumes) go through a client-side limiter matching boat's start limits,
+- **Start pacing.** Creates, bakes and resumes go through a client-side limiter matching boat's start limits,
   by default the $20 plan's 12 per minute, 60 per hour and 200 per day (`T3BOAT_STARTS_PER_MINUTE`,
-  `_PER_HOUR`, `_PER_DAY`). A create over the limit waits (and reports the wait as progress) instead of
-  failing. The log of starts is `<stateDir>/starts.json`, under a lock, so every t3boat process on this machine
-  sharing the state dir draws from one budget. Fail closed: if that log can't be locked, read (a corrupt file
-  counts) or written, the create is refused with a clear error before any VM exists; fix or remove the file.
-  There is no cap on how many sandboxes run at once.
+  `_PER_HOUR`, `_PER_DAY`). A start over the limit waits (and reports the wait as progress) for **at most 60 s**
+  in total; when the next free slot is further out, it fails at once with that time (see *Boat limits*). The log
+  of starts is `<stateDir>/starts.json`, under a lock, so every t3boat process on this machine sharing the state
+  dir draws from one budget. Fail closed: if that log can't be locked, read (a corrupt file counts) or written,
+  the create is refused with a clear error before any VM exists; fix or remove the file. There is no local cap
+  on how many sandboxes run at once: Boat's concurrency limit is handled from Boat's answers.
 - **Idleness needs a complete scan.** `t3 thread list` is per project (T3 has no VM-wide listing and no
   `project list` command), so the scan first collects the projects:
   - **T3's own project registry**, the primary source: every live (not deleted) project in T3's database
@@ -529,6 +532,50 @@ A failed resume never deletes the sandbox: the error is recorded and it goes bac
 again at its TTL when idle). If boat had already started it, its old park evidence is cleared, so a later park
 starts its own grace.
 
+### Park
+
+`boat_sandbox_park` / `t3boat park <id>` stops a sandbox now instead of waiting for its TTL (for example once a
+builder's push is verified, to free a concurrency slot):
+
+1. Refuses an unknown sandbox, a bake sandbox (it parks at its own TTL), one being destroyed or still being set
+   up, and one Boat no longer has (404) or answers for with a malformed body. A sandbox Boat already reports
+   `archived` is only recorded as parked (no second stop).
+2. `POST /sandboxes/{id}/stop` (never `force`: a forced stop discards work written since the last snapshot). Boat
+   saves the disk first, then stops it.
+3. Reads Boat every 2 s until the sandbox is `archived` (up to 10 minutes). A stop Boat refuses fails the park
+   with Boat's reason: an error answer to the stop call, or a stop operation (`operation` on the answer, `stop`
+   on the sandbox) that is `failing` (the disk save fails; Boat retries for up to 5 minutes), `failed` or
+   `superseded` (a resume ended it). The sandbox then keeps running with its data and stays under normal
+   management. A stop still running after 10 minutes is reported too; the TTL tick marks it parked when Boat
+   finishes.
+4. Records `phase: "parked"` with the same park bookkeeping as the TTL tick (`parkedAt` now, Boat's `stoppedAt`
+   pinned), so the GC grace (`T3BOAT_PARKED_GC_HOURS`) runs from this park. A concurrent destroy owns the record
+   and is never overwritten. Nothing is deleted and the T3 link stays.
+
+A stopped sandbox keeps its disk and does not count toward Boat's concurrency limit. `boat_sandbox_resume` brings
+it back with its T3 link restored (see *Resume*; use the `environmentId` it returns).
+
+### Boat limits: fail fast with the retry time
+
+Boat never queues a start: a create, bake or resume over a limit is refused with `429` and nothing runs. Boat
+answers `rate_limited` for a full start window (minute, hour or day; the body names `window`, `limit`, `cause` and
+`nextStartAt`) and `limit_reached` / `member_limit_reached` for its concurrency cap (only `Retry-After`, 30 s).
+t3boat handles both the same way:
+
+- The boat client never retries these answers (other retryable answers, such as `503` or the per-IP request limit,
+  keep their retry). The old loop made up to 8 attempts with pauses up to 30 s: the 3-minute hang.
+- When the retry time (`nextStartAt`, else now + `Retry-After`) is at most 60 s away, the create or resume waits
+  for it **once** (reported as progress) and tries **once** more (a create with a fresh idempotency key).
+- Otherwise, or when that retry is refused too, it fails at once with a `start limit:` error that names Boat's
+  `nextStartAt` (ISO time), the limit kind (`start-rate` or `concurrency`) and Boat's code, window, limit and
+  cause. Nothing was started: retry after that time (for a concurrency limit, parking or destroying a sandbox
+  frees a slot sooner). A resume refused this way leaves the sandbox parked.
+- The client-side start pacer follows the same rule: it waits at most 60 s in total, then fails with the next free
+  time (`limit kind start-rate`, from t3boat's start pacing).
+
+An orchestrator should report that time (for example a blocked status with `retry-at <nextStartAt>`) and end its
+turn instead of retrying in a loop.
+
 ### Live-pilot assumptions
 
 No boat account was used to build this; the client follows boat's public API reference, and these shapes are
@@ -543,6 +590,11 @@ assumed until the live pilot confirms them:
 - `POST /sandboxes/{id}/resume` `{ ttlSeconds }` answers `202` (`{ sandbox: { state: "provisioning" } }`), counts
   as a start, and the sandbox reaches `ready`/`idle`/`running` (polled with `GET`). `409` codes such as
   `sandbox_stopping` are reported, not retried (only boat's retryable answers are).
+- A full start or concurrency limit answers `429` with `code` `rate_limited` (with `window`, `limit`, `cause`,
+  `nextStartAt` and `retryAfterSeconds` at the top level of the body or in `error.details`; both are read) or
+  `limit_reached` / `member_limit_reached` (`Retry-After` only), per boat's limits page.
+- `POST /sandboxes/{id}/stop` `{}` answers `202` (or `200` when already stopped) with `operation: { status,
+  error }`; `GET /sandboxes/{id}` carries the same operation as `stop` and reports `archiving`, then `archived`.
 - A saved snapshot of a sandbox restores its home directory (installed tools under `~/.local`, `~/.t3boat`,
   `~/.t3/userdata/settings.json`, the checkout and `node_modules`), and a restore is a reboot: no process survives,
   so `t3 serve` is always started by the T3 init.
@@ -608,7 +660,7 @@ manage each other's sandboxes without overwriting each other's records:
 | `T3BOAT_TTL_UNKNOWN_CEILING_MINUTES` | `90`; UNKNOWN-driven renewals stop this long after the last complete scan |
 | `T3BOAT_PARKED_GC_HOURS` | `24`; the GC deletes a sandbox parked longer than this |
 | `T3BOAT_GC_INTERVAL_MINUTES` | `15`; at most one GC pass per this interval across all servers on the state dir |
-| `T3BOAT_STARTS_PER_MINUTE` / `_PER_HOUR` / `_PER_DAY` | `12` / `60` / `200` (boat's $20 plan); creates queue beyond these |
+| `T3BOAT_STARTS_PER_MINUTE` / `_PER_HOUR` / `_PER_DAY` | `12` / `60` / `200` (boat's $20 plan); a start waits at most 60 s beyond these, then fails with the next free time |
 | `T3BOAT_STATE_DIR` | `~/.t3boat` |
 | `T3BOAT_SKIP_LINK` | `1` = provision + pair the VM but don't link it locally (testing) |
 | `T3BOAT_KEEP_FAILED` | `1` = keep a sandbox whose setup failed, for debugging (never renewed: it parks, then the GC deletes it; a failed bake loses its protection first) |
@@ -716,7 +768,7 @@ The commit guard runs on the VM after the clone and checkout; when it fails the 
 ```
 npx t3code-boat create [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small] [--ttl 30] [--max-ttl 480] [--access full-access] [--no-snapshot]
 npx t3code-boat bake [--repo <url|none>] [--ref main] [--expected-sha <40-hex>] [--size small]
-npx t3code-boat resume <id> | snapshots
+npx t3code-boat resume <id> | park <id> | snapshots
 npx t3code-boat doctor [--strict]
 npx t3code-boat list | destroy <id> [--force] | exec <id> <cmd> | reap | gc
 ```
@@ -732,6 +784,8 @@ This is a proof of concept.
 - The lifetime ceiling (`maxTtlMinutes`, default 480) applies also to a task that is still running or waiting on
   input (it is best effort: boat may park it a little after). TTL renewal needs a running t3boat server (or
   `t3boat reap` runs).
+- A create or resume refused by a full Boat limit is not queued: it fails with the retry time (or waits once, at
+  most 60 s), and the caller retries after it.
 - Idle sandboxes are parked, not resumed automatically: a follow-up sent to a parked sandbox goes nowhere until
   someone runs `boat_sandbox_resume` (or `t3boat resume`) within the grace period (24 h by default), which restarts
   T3 in it and re-links it. A VM resumed by hand with `boat resume` is seen as live again, but its T3 server is

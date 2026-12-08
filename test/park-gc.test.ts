@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
-import { type Clock, DEFAULT_START_LIMITS, StartPacer, StartPacingError, startLimitsFromEnv, startWait } from "../src/pacing.ts";
+import { type Clock, DEFAULT_START_LIMITS, StartLimitError, StartPacer, StartPacingError, startLimitsFromEnv, startWait } from "../src/pacing.ts";
 import { GC_LOCK_STALE_MS, type ManagedSandbox, PROTECTED_LABEL, SandboxManager } from "../src/sandboxes.ts";
 import { StateStore } from "../src/state.ts";
 import { FakeBoat, FakeT3, type ThreadRow, tempStateDir } from "./helpers/fake-boat.ts";
@@ -668,7 +668,7 @@ describe("start pacing", () => {
     assert.deepEqual(startWait([now - 25 * HOUR, now - 2 * HOUR], now, L), { waitMs: 0 });
   });
 
-  it("queues instead of failing, and reports each wait", async () => {
+  it("waits (up to 60 s) instead of failing, and reports each wait", async () => {
     const c = fakeClock();
     const pacer = new StartPacer(new StateStore(state.dir), { perMinute: 2, perHour: 100, perDay: 100 }, c.clock);
     const msgs: string[] = [];
@@ -680,16 +680,26 @@ describe("start pacing", () => {
     assert.match(msgs[0]!, /start pacing: create waits 60s for the per-minute start limit/);
   });
 
-  it("long waits (hour/day windows) sleep in chunks and re-check the shared budget", async () => {
+  it("long waits (hour/day windows) fail at once with the next free time instead of sleeping (B1)", async () => {
     const c = fakeClock();
     const pacer = new StartPacer(new StateStore(state.dir), { perMinute: 100, perHour: 1, perDay: 100 }, c.clock);
     await pacer.acquire("create");
     const msgs: string[] = [];
-    const waited = await pacer.acquire("resume", (m) => msgs.push(m));
-    assert.equal(waited, HOUR);
-    assert.ok(c.sleeps.every((ms) => ms <= MIN));
-    assert.equal(msgs.length, 60);
-    assert.match(msgs[0]!, /resume waits 3600s for the per-hour start limit/);
+    const err = await pacer.acquire("resume", (m) => msgs.push(m)).then(
+      () => assert.fail("expected a StartLimitError"),
+      (e) => e,
+    );
+    assert.ok(err instanceof StartLimitError, String(err));
+    assert.equal(err.kind, "start-rate");
+    assert.equal(err.source, "pacer");
+    assert.equal(err.window, "hour");
+    assert.equal(err.nextStartAt, iso(c.now() + HOUR));
+    assert.ok(err.message.includes(`nextStartAt ${iso(c.now() + HOUR)}`), err.message);
+    assert.match(err.message, /limit kind start-rate/);
+    assert.deepEqual(c.sleeps, []);
+    assert.deepEqual(msgs, []);
+    // nothing was recorded for the refused start
+    assert.equal(JSON.parse(readFileSync(join(state.dir, "starts.json"), "utf8")).length, 1);
   });
 
   it("is shared by every manager (pacer) on the same state dir", async () => {
