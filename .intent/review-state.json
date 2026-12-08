@@ -3,42 +3,47 @@
   "baseline": "b33cc2277a6bb20d1e9e386be5b90ed76ffeca24",
   "items": {
     "skill:skills/orchestrate-boat-sandboxes/SKILL.md": {
-      "fingerprint": "58e0053111daea6386c24d2818172383e4ee3b3e545a3d41ebc7f2943664940f",
+      "fingerprint": "6211b75af654fd560865b46f172dc4ebe1846661faa533b6f66f1edf1a6a0775",
       "snapshot": {
-        "skills/orchestrate-boat-sandboxes/SKILL.md": "c503d74ae1de177421292e5a7bb8b5db55237aa15f8e389e8cd14426c7dc058a",
+        "skills/orchestrate-boat-sandboxes/SKILL.md": "523ab1c6e6e8be94d4ba5ffa59d29e0dba49870f9dad53094f212861fd90e018",
+        "src/boat.ts": "6a8ad59329e3120dc30b8542ac8bb14a31196118aa685919f32bf8c3d5da867f",
         "src/bootstrap.ts": "e436079137755d536446148c40b8b6ec398297365edd3e48ca2ae073b2ad4a0e",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
         "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
-        "src/index.ts": "d0318274dbc7f0321726d6b4368601418931210bcdcf34767c35149a491c692a",
-        "src/pacing.ts": "0a9b113507544e88f8d43c493879add23386aeffd7d418ef4b5672589993b024",
-        "src/sandboxes.ts": "68029bb396d68ecd19c5d5f2370da8e1cbcbb70f2a4264b7dcd22a369f731e20"
+        "src/index.ts": "f181a4df8d7ecf86b2ecc7b1723a099684e11d21fb9631a7c264c8d21222abf1",
+        "src/pacing.ts": "c1fe6174543f23f30f8e049e221b6a095b057f60a0fa2956bc9182e318b8b019",
+        "src/sandboxes.ts": "f43a354d9f8577015d63f41a10820608acc88f897bba6b1681845d149d5a5fa6"
       },
-      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
       "outcome": "updated",
-      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
+      "reason": "Behavior changed in src/boat.ts, src/pacing.ts, src/sandboxes.ts, src/index.ts: Boat start-rate/concurrency 429s on create/resume no longer retry 8x; one wait if nextStartAt <= 60 s, else a start limit: error naming nextStartAt and the limit kind; the pacer waits at most 60 s; new boat_sandbox_park tool. SKILL.md description, start-pacing limit, new Park and Boat-limits sections, HIGH mistake for retry loops, src/boat.ts added to sources.",
       "evidence": [
-        "Changed: skills/orchestrate-boat-sandboxes/SKILL.md, src/guards.ts, src/index.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
+        "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed",
+        "test/skill-doc.test.ts new case (60 s cap, nextStartAt, limit kinds, park, MCP short form) passes; test/limits-park.test.ts covers the behavior",
+        "Fresh-consumer task run not performed: needs a Boat account and a T3 Code with linked environments (recorded in skill_spec Remaining work)"
       ]
     },
     "planning:skills/_artifacts": {
-      "fingerprint": "202c6e3e334c209bd4ef753b3bc0517661ea132ea846e03e127859e56115b387",
+      "fingerprint": "d43c8131cb178254114f71306aede4059ef69995caebfdff2c841165044765c7",
       "snapshot": {
-        "skills/_artifacts/domain_map.yaml": "ab5f3d1f4b658cb007e20bccfaab1d18a57f603ad678e9c3c84953c773622a08",
-        "skills/_artifacts/skill_spec.md": "356a9e40d60fdadfa6b56d61c74f8decf8f4ca709c3c743b179472c67e158a5d",
-        "skills/_artifacts/skill_tree.yaml": "c61471a7392b844d04eb6e178bb425056253cccaea0e98eeecf1f73eabfc14dc",
-        "skills/orchestrate-boat-sandboxes/SKILL.md": "c503d74ae1de177421292e5a7bb8b5db55237aa15f8e389e8cd14426c7dc058a",
+        "skills/_artifacts/domain_map.yaml": "baaaecb7b7a97d3690cfd8ce968dc16100c6d4bbf3d54190cfa9f589d1544518",
+        "skills/_artifacts/skill_spec.md": "81393b41fe0623edc46d97f0c355a5e39dae8c86f415624b631d56593e87bf09",
+        "skills/_artifacts/skill_tree.yaml": "656907ca90b12262d523052331e94f4169b29ea619b6c83aeb91edd387a5532b",
+        "skills/orchestrate-boat-sandboxes/SKILL.md": "523ab1c6e6e8be94d4ba5ffa59d29e0dba49870f9dad53094f212861fd90e018",
+        "src/boat.ts": "6a8ad59329e3120dc30b8542ac8bb14a31196118aa685919f32bf8c3d5da867f",
         "src/bootstrap.ts": "e436079137755d536446148c40b8b6ec398297365edd3e48ca2ae073b2ad4a0e",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
         "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
-        "src/index.ts": "d0318274dbc7f0321726d6b4368601418931210bcdcf34767c35149a491c692a",
-        "src/pacing.ts": "0a9b113507544e88f8d43c493879add23386aeffd7d418ef4b5672589993b024",
-        "src/sandboxes.ts": "68029bb396d68ecd19c5d5f2370da8e1cbcbb70f2a4264b7dcd22a369f731e20"
+        "src/index.ts": "f181a4df8d7ecf86b2ecc7b1723a099684e11d21fb9631a7c264c8d21222abf1",
+        "src/pacing.ts": "c1fe6174543f23f30f8e049e221b6a095b057f60a0fa2956bc9182e318b8b019",
+        "src/sandboxes.ts": "f43a354d9f8577015d63f41a10820608acc88f897bba6b1681845d149d5a5fa6"
       },
-      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
       "outcome": "updated",
-      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
+      "reason": "domain_map.yaml: two tasks (park to free a slot, handle a limit retry time), boat_sandbox_park in covers, two failure modes. skill_spec.md: B1 batch-history entry, decision that src/boat.ts limit classification is agent-facing (narrows the issue #2 decision), fail-fast decision, source evidence, remaining live-shape check. skill_tree.yaml: description and sources synced by intent maintainer sync. Prior tasks, decisions and gaps preserved.",
       "evidence": [
-        "Changed: skills/orchestrate-boat-sandboxes/SKILL.md, src/guards.ts, src/index.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
+        "Both YAML files parse with Intent bundled parser; intent maintainer sync at 6da7a89",
+        "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed"
       ]
     },
     "source:.gitignore": {
@@ -78,15 +83,15 @@
       ]
     },
     "source:README.md": {
-      "fingerprint": "52cf2b2cd7d8474c7d6dbf70ff87f6e6c23e5d33239eeff793c259caa302c20a",
+      "fingerprint": "4276fb151233bb19e5dce5b7ea34d3bdffc3102805cf5c6ff9c1ee8cd3f2e0e9",
       "snapshot": {
-        "README.md": "9648c1140fc25e4ab8221d8bd5e83a5d159f0825080f797d70a433c0eb9e5798"
+        "README.md": "8c2fe1b283d9be4c8a4fa35192f7fafd46e5f9d149675e2e53740cf6a16cd81e"
       },
-      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
+      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
       "outcome": "updated",
-      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
+      "reason": "README documents boat_sandbox_park (tools table, lifecycle diagram, Park section, CLI), the fail-fast Boat limit rule (Boat limits section, start pacing bullet, env table, known limits) and the assumed 429/stop shapes; the skill carries the agent-facing subset.",
       "evidence": [
-        "Changed: README.md at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
+        "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed"
       ]
     },
     "source:src/boat.ts": {
@@ -102,15 +107,15 @@
       ]
     },
     "source:src/cli.ts": {
-      "fingerprint": "4f3bd2dacb80565a7f9a2913c730496f3acea17009beec73213804c2098965e4",
+      "fingerprint": "2ca18f506de2a8822408772292b0bcc1452959641bb31f132534c65fb7d1cbf0",
       "snapshot": {
-        "src/cli.ts": "dcd2b155bc8fe168e70e58b71798c789229270066ac08c08f432a4a874862dc1"
+        "src/cli.ts": "d6264ecdf39593901fb71c62002fc2825bac411589edbed0fdf0475c1c859420"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Operator CLI (doctor, bake, list from a shell); documented in the README, not agent-facing.",
+      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
+      "outcome": "no-change",
+      "reason": "Adds `t3boat park <id>`, an operator CLI over the same manager.park as boat_sandbox_park. Per the spec decision the CLI is operator surface documented in README; the skill guidance for park is covered by the skill item.",
       "evidence": [
-        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+        "test/limits-park.test.ts compiled-CLI park tests pass at 6da7a89"
       ]
     },
     "source:src/doctor.ts": {
@@ -246,15 +251,15 @@
       ]
     },
     "source:test/helpers/fake-boat.ts": {
-      "fingerprint": "7449457f1424893b7dea397bcc3cec7d3610e0108ea847c073ea465ada8317c6",
+      "fingerprint": "a054898688345bf8939cf59abb99ef464dc923b0ade3a87ec3f461edff36dc1a",
       "snapshot": {
-        "test/helpers/fake-boat.ts": "728c50323698c4ebd66355672182998ab110f0246a54848d6d406f0d52898c68"
+        "test/helpers/fake-boat.ts": "c275a6fccc7b58bc564b817688351d2c4ab730b0b29c7895b0054172007d5bbb"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
+      "outcome": "no-change",
+      "reason": "Test fixture: fake stop, start refusals and a concurrency cap for the B1 tests; no agent-facing behavior.",
       "evidence": [
-        "Reviewed against the skill rewrite at main f179dc0; existing test"
+        "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed"
       ]
     },
     "source:test/helpers/round4.ts": {
@@ -294,15 +299,15 @@
       ]
     },
     "source:test/park-gc.test.ts": {
-      "fingerprint": "44ad9a4d2bdd61fdc07eb4ef62c4fb6a0695296eaadc1202e743633e3ad08337",
+      "fingerprint": "1ee553b5c173c51113d1cff463c32e7c012afca27c2907dbfcf5a3488666f509",
       "snapshot": {
-        "test/park-gc.test.ts": "5a789a2e0b10bd8b53da8065d1dec8021b217ad18171708a41c740bbf0ff2e09"
+        "test/park-gc.test.ts": "37fadd52d702f63c6f79e5507b5f00841c61aab2639230b2e05aa0e89369ce9f"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
+      "outcome": "no-change",
+      "reason": "The old long-wait pacing test now asserts the 60 s cap and fail-fast StartLimitError; evidence for the skill update, no guidance of its own.",
       "evidence": [
-        "Reviewed against the skill rewrite at main f179dc0; existing test"
+        "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed"
       ]
     },
     "source:test/redact.test.ts": {
@@ -342,15 +347,15 @@
       ]
     },
     "source:test/skill-doc.test.ts": {
-      "fingerprint": "2109ef5e9031bf9676d77d4987b85ec8164f47ab20e901619350104047188b83",
+      "fingerprint": "153a417b6c1c89e613beb3208d6a859e5c2f064f36e8849e670176d0362979f2",
       "snapshot": {
-        "test/skill-doc.test.ts": "254536fee7fe9a9b8f48661cb40704f462bb749a0f6b3f1457f4e87007def455"
+        "test/skill-doc.test.ts": "2fd0d8a905a569c0b23987419454c2956481eb42fbb10f5be978a53016393845"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
+      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
+      "outcome": "no-change",
+      "reason": "Task check for the skill: adds boat_sandbox_park to the lifecycle tools and a case for the fail-fast limit wording in SKILL.md and the MCP instructions.",
       "evidence": [
-        "Reviewed against the skill rewrite at main f179dc0; new skill check"
+        "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed"
       ]
     },
     "source:test/ttl-reaper.test.ts": {
@@ -363,6 +368,18 @@
       "reason": "Test of behavior whose agent-facing effect is covered by the skill update (lifecycle, guards, golden boot, pacing, redaction); tests are not skill sources.",
       "evidence": [
         "Reviewed against the skill rewrite at main f179dc0; existing test"
+      ]
+    },
+    "source:test/limits-park.test.ts": {
+      "fingerprint": "97ea9ed9b0598b154156bbb116c48520dbe1873473a65e013d3a4810c5664a28",
+      "snapshot": {
+        "test/limits-park.test.ts": "f96f4c9eb4941aa32b8c6b6c882aec0f263dc1cb4f9975f6d56372379e13c89e"
+      },
+      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
+      "outcome": "no-change",
+      "reason": "New tests (evidence for the skill update): fail-fast create/resume under 5 s with nextStartAt, concurrency refusal, single wait and retry, no third attempt, pacer cap, real-client single request, park, refused stop, park then resume re-links, CLI park.",
+      "evidence": [
+        "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed"
       ]
     }
   }
