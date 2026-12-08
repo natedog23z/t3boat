@@ -21,18 +21,49 @@ skills:
             Boot at an exact commit (expectedSha) for review,
             Keep a sandbox up while a thread waits on the user,
             Resume a parked sandbox,
-            Bake a snapshot for faster boots
+            Bake a snapshot for faster boots,
+            Park a sandbox early to free its concurrency slot,
+            Handle a Boat start or concurrency limit (report the retry time)
           ],
         covers:
           [
             boat_sandbox_create,
             boat_sandbox_destroy,
             boat_sandbox_resume,
+            boat_sandbox_park,
             boat_sandbox_list,
             boat_sandbox_configure,
             boat_sandbox_exec,
             boat_bake,
             boat_doctor
+          ],
+        failure_modes:
+          [
+            {
+                mistake: "Retrying a start limit error in a loop",
+                mechanism: "Boat never queues a start; t3boat waits once (at most 60 s), then
+                  fails with a `start limit:` error naming nextStartAt, and an hour or day
+                  window does not free in seconds.",
+                wrong_pattern: "Call boat_sandbox_create again right after a `start limit:` error.",
+                correct_pattern: "Report the nextStartAt (e.g. a blocked status with retry-at
+                  <time>), end the turn, retry after that time; for a concurrency limit, park
+                  or destroy an idle sandbox.",
+                source: "src/sandboxes.ts startWithLimits, src/pacing.ts StartPacer.acquire",
+                priority: HIGH,
+                status: active
+              },
+            {
+                mistake: "Forcing or ignoring a refused park",
+                mechanism: "Boat refuses a stop while the disk save fails; the sandbox keeps
+                  running with its data and boat_sandbox_park returns `boat refused to stop`
+                  with Boat's reason.",
+                wrong_pattern: "Treat the sandbox as parked, or ask for a forced stop.",
+                correct_pattern: "Report Boat's reason; the sandbox stays under normal
+                  management (it parks at its TTL when idle).",
+                source: "src/sandboxes.ts park; docs.boat.dev stop-sandbox reference",
+                priority: MEDIUM,
+                status: active
+              }
           ]
       }
   ]

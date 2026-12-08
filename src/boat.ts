@@ -41,24 +41,101 @@ export interface SavedSnapshot {
   [key: string]: unknown;
 }
 
+/**
+ * A full boat start or concurrency limit (https://docs.boat.dev/limits.md#errors-and-what-to-do), parsed from a
+ * `429` on create, resume or fork. boat never queues such a start: nothing ran, and nothing counted.
+ */
+export interface BoatLimit {
+  /** `start-rate`: `rate_limited` (a start window is full). `concurrency`: `limit_reached` / `member_limit_reached`. */
+  kind: "start-rate" | "concurrency";
+  /** boat's error code. */
+  code: string;
+  /** When a start can go out again (ISO): boat's `nextStartAt`, else now + `Retry-After`. */
+  nextStartAt: string;
+  /** boat's wait in seconds (`Retry-After` header or `retryAfterSeconds`), when given. */
+  retryAfterSeconds?: number;
+  /** `rate_limited` only: the full window (`minute`, `hour` or `day`). */
+  window?: string;
+  /** `rate_limited` only: that window's limit. */
+  limit?: number;
+  /** `rate_limited` only: `trial`, `plan`, `cap` or `ceiling`. */
+  cause?: string;
+}
+
+/** boat's 429 codes that mean a start or concurrency limit is full (not the per-IP request limit). */
+const LIMIT_KINDS: Record<string, BoatLimit["kind"]> = {
+  rate_limited: "start-rate",
+  limit_reached: "concurrency",
+  member_limit_reached: "concurrency",
+};
+
+/** boat's stop operation (`operation` on a stop answer, `stop` on the sandbox). */
+export interface BoatStopOperation {
+  id?: string;
+  /** `pending` / `failing` (not final); `completed`, `superseded` or `failed` (final). */
+  status?: string;
+  /** Why the last attempt failed, while `failing` or `failed`. */
+  error?: string | null;
+  [key: string]: unknown;
+}
+
 export class BoatError extends Error {
   readonly status: number;
   readonly code: string | undefined;
   readonly retryable: boolean;
   readonly retryAfterSeconds: number | undefined;
+  /** Set when this is a full start or concurrency limit: never retried by the client (see `withRetry`). */
+  readonly limit: BoatLimit | undefined;
   constructor(
     status: number,
     code: string | undefined,
     message: string,
     retryable: boolean,
     retryAfterSeconds?: number,
+    limit?: BoatLimit,
   ) {
     super(`boat ${status}${code ? ` ${code}` : ""}: ${message}`);
     this.status = status;
     this.code = code;
     this.retryable = retryable;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.limit = limit;
   }
+}
+
+/** The start or concurrency limit an error carries, if any (a BoatError, or anything shaped like one). */
+export function boatLimitOf(e: unknown): BoatLimit | undefined {
+  const limit = (e as { limit?: unknown } | null | undefined)?.limit as BoatLimit | undefined;
+  return limit && typeof limit === "object" && typeof limit.nextStartAt === "string" && Number.isFinite(Date.parse(limit.nextStartAt))
+    ? limit
+    : undefined;
+}
+
+/**
+ * Reads boat's limit fields from a `429` body (top level or `error.details`). `now` is this host's clock, used
+ * only when boat sends no `nextStartAt` (then now + `Retry-After`, else now + 60 s).
+ */
+export function parseBoatLimit(
+  status: number,
+  code: string | undefined,
+  json: any,
+  retryAfterSeconds: number | undefined,
+  now: number,
+): BoatLimit | undefined {
+  if (status !== 429 || !code || !(code in LIMIT_KINDS)) return undefined;
+  const d = { ...(json && typeof json === "object" ? json : {}), ...(json?.error?.details ?? {}) };
+  const given = typeof d.nextStartAt === "string" && Number.isFinite(Date.parse(d.nextStartAt)) ? Date.parse(d.nextStartAt) : undefined;
+  const seconds = retryAfterSeconds ?? (Number(d.retryAfterSeconds) > 0 ? Number(d.retryAfterSeconds) : undefined);
+  const at = given ?? now + (seconds ?? 60) * 1000;
+  return {
+    kind: LIMIT_KINDS[code]!,
+    code,
+    nextStartAt: new Date(at).toISOString(),
+    ...(seconds !== undefined ? { retryAfterSeconds: seconds } : {}),
+    ...(typeof d.window === "string" ? { window: d.window } : {}),
+    ...(Number.isFinite(Number(d.limit)) && d.limit !== null && d.limit !== "" ? { limit: Number(d.limit) } : {}),
+    ...(typeof d.cause === "string" ? { cause: d.cause } : {}),
+  };
 }
 
 const READY_STATES = new Set(["ready", "idle", "running"]);
@@ -110,24 +187,29 @@ export class BoatClient {
         Number(res.headers.get("retry-after")) ||
         Number(err.details?.retryAfterSeconds ?? json?.retryAfterSeconds) ||
         undefined;
+      // A full start or concurrency limit is never retried here: the caller decides (wait once, or fail fast
+      // with boat's nextStartAt). Retrying it in a loop was a multi-minute hang.
+      const limit = parseBoatLimit(res.status, code, json, retryAfter, Date.now());
       const retryable =
-        err.details?.retryable === true ||
-        code === "sandbox_starting" ||
-        code === "idempotency_in_progress" ||
-        res.status === 429 ||
-        res.status === 503;
+        !limit &&
+        (err.details?.retryable === true ||
+          code === "sandbox_starting" ||
+          code === "idempotency_in_progress" ||
+          res.status === 429 ||
+          res.status === 503);
       throw new BoatError(
         res.status,
         code,
         String(err.message ?? json?.message ?? res.statusText),
         retryable,
         retryAfter,
+        limit,
       );
     }
     return json as T;
   }
 
-  /** Retries calls boat marks as retryable (starting, restoring, 429, 503). */
+  /** Retries calls boat marks as retryable (starting, restoring, 429, 503); never a full start/concurrency limit. */
   private async withRetry<T>(fn: () => Promise<T>, attempts = EXEC_ATTEMPTS): Promise<T> {
     for (let i = 0; ; i++) {
       try {
@@ -278,6 +360,21 @@ export class BoatClient {
   async resumeSandbox(id: string, input: { ttlSeconds?: number } = {}): Promise<BoatSandbox> {
     const res = await this.withRetry(() => this.request("POST", `/sandboxes/${encodeURIComponent(id)}/resume`, input));
     return res.sandbox ?? res;
+  }
+
+  /**
+   * `POST /sandboxes/{id}/stop` (https://docs.boat.dev/api/reference/sandboxes/stop-and-archive-sandbox.md): stops
+   * the sandbox and keeps its disk (a resume brings it back). Answers `202` with the stop in progress, or `200`
+   * once it is already stopped; the stop itself is the `operation` (`stop` on the sandbox): poll `GET` until the
+   * sandbox is `archived` or `stop.status` is final. Never forced (a forced stop discards unsaved work).
+   */
+  async stopSandbox(id: string): Promise<{ status?: string; sandbox?: BoatSandbox; operation?: BoatStopOperation }> {
+    const res = await this.request("POST", `/sandboxes/${encodeURIComponent(id)}/stop`, {});
+    return {
+      ...(typeof res?.status === "string" ? { status: res.status } : {}),
+      ...(res?.sandbox && typeof res.sandbox === "object" ? { sandbox: res.sandbox } : {}),
+      ...(res?.operation && typeof res.operation === "object" ? { operation: res.operation } : {}),
+    };
   }
 
   /**

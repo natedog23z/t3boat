@@ -3,7 +3,7 @@
 //                 [--max-ttl <min>] [--access <mode>]   (--idle is deprecated: accepted, no effect)
 //                 [--no-snapshot]   (boot cold even when a matching baked snapshot exists)
 //   t3boat bake [--repo <url|none>] [--ref <ref>] [--expected-sha <sha>] [--size <size>]
-//   t3boat resume <id> | snapshots
+//   t3boat resume <id> | park <id> | snapshots
 //   t3boat list | destroy <id> [--force] | exec <id> <command> | reap | gc | doctor [--strict]
 // `reap` runs one TTL/park tick and then the GC (which skips itself when it ran within its interval);
 // `gc` runs the GC now, ignoring the interval (still one at a time under its lock).
@@ -30,7 +30,7 @@ const die = (e: unknown) => {
 process.on("uncaughtException", die);
 process.on("unhandledRejection", die);
 
-const USAGE = "t3boat create [--no-snapshot]|bake|resume <id>|snapshots|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]";
+const USAGE = "t3boat create [--no-snapshot]|bake|resume <id>|park <id>|snapshots|list|destroy <id> [--force]|exec <id> <cmd>|reap|gc|doctor [--strict]";
 
 /** parseArgs, with its errors (which quote the offending argument) redacted. */
 function parseCli() {
@@ -132,6 +132,10 @@ try {
     case "resume":
       if (!rest[0]) throw new Error("usage: t3boat resume <id>");
       print(await m.resume(rest[0], log));
+      break;
+    case "park":
+      if (!rest[0]) throw new Error("usage: t3boat park <id>");
+      print(await m.park(rest[0], log));
       break;
     case "snapshots":
       print({ snapshots: m.snapshotList() });

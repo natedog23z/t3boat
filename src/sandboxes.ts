@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { BoatClient, BoatSandbox, SavedSnapshot } from "./boat.ts";
+import { type BoatClient, type BoatLimit, type BoatSandbox, type BoatStopOperation, type SavedSnapshot, boatLimitOf } from "./boat.ts";
 import {
   ATTENTION_ERROR,
   MAX_ATTENTION_CHECKS,
@@ -75,7 +75,7 @@ import {
   snapshotName,
   snapshotSettings,
 } from "./golden.ts";
-import { type Clock, type StartKind, StartPacer, realClock, startLimitsFromEnv } from "./pacing.ts";
+import { type Clock, LIMIT_WAIT_MAX_MS, type StartKind, StartLimitError, StartPacer, realClock, startLimitsFromEnv } from "./pacing.ts";
 import { type LockHandle, StaleWriteError, StateStore, writeStateFile } from "./state.ts";
 import { type LinkAccess, LocalT3 } from "./t3local.ts";
 export type { SnapshotEntry } from "./golden.ts";
@@ -293,6 +293,7 @@ export type BoatApi = Pick<
   | "listSandboxes"
   | "deleteSandbox"
   | "resumeSandbox"
+  | "stopSandbox"
   | "saveSnapshot"
   | "getSavedSnapshot"
   | "deleteSavedSnapshot"
@@ -587,6 +588,24 @@ export function mayDelete(
 
 /** A record still mid-setup after this long has lost its creator. */
 const STUCK_SETUP_MS = 30 * 60_000;
+/** How long `park` waits for boat to report the sandbox stopped (`archived`) after the stop call. */
+export const PARK_WAIT_MS = 10 * 60_000;
+/** How often `park` reads boat while the stop runs. */
+export const PARK_POLL_MS = 2_000;
+/** boat's stop states that mean the stop was refused or ended without stopping the sandbox. */
+const STOP_REFUSED = new Set(["failing", "failed", "superseded"]);
+
+/** One line naming a full boat limit: its kind, code, window, limit and cause (what boat sent). */
+function describeLimit(l: BoatLimit): string {
+  const parts = [l.code, l.window ? `per-${l.window} window` : "", l.limit !== undefined ? `limit ${l.limit}` : "", l.cause ? `cause ${l.cause}` : ""];
+  return `${l.kind} limit full (${parts.filter(Boolean).join(", ")})`;
+}
+
+/** boat's stop operation on a sandbox (`stop`), when it carries one. */
+function stopOf(info: unknown): BoatStopOperation | undefined {
+  const op = (info as { stop?: unknown } | undefined)?.stop;
+  return op && typeof op === "object" && !Array.isArray(op) ? (op as BoatStopOperation) : undefined;
+}
 
 /** A positive finite number from an env string, else undefined. */
 const envNumber = (v: string | undefined) => {
@@ -1153,10 +1172,40 @@ export class SandboxManager {
     // credential-like keys in opts.env were rejected by validateCreateInput. Strip again as a backstop.
     const env = withoutCredentials(opts.env);
     // Everything that can fail is computed before the VM exists. The lifetime is measured from just
-    // before the create call (after any pacing wait), so boat's creation time is never earlier than createdAt.
-    // Queue (never fail) on boat's start limits; the wait is reported as progress.
+    // before the create call that succeeded (after any wait), so boat's creation time is never earlier than
+    // createdAt. Start pacing waits at most LIMIT_WAIT_MAX_MS (reported as progress), else fails with the time.
     await timer.phase("pacing", () => this.pacer.acquire(kind, progress));
-    const createdMs = Date.now();
+    let createdMs = Date.now();
+    const restore = extra.from ? "snapshotRestore" : "coldCreate";
+    const unprotectedLabels: Record<string, string> = {
+      [LABEL]: "1",
+      t3boatName: name,
+      ...(kind === "bake" ? { [BAKE_LABEL]: "1" } : {}),
+    };
+    // A full boat limit: one wait (at most LIMIT_WAIT_MAX_MS) and one retry, else fail with boat's nextStartAt.
+    // Each try has its own idempotency key: a refused start created nothing.
+    const created = await timer.phase(restore, () =>
+      this.startWithLimits(kind, name, progress, () => {
+        createdMs = Date.now();
+        return this.boat
+          .createSandbox({
+            name,
+            ttlSeconds: Math.floor(ttlMinutes * 60),
+            labels: { ...unprotectedLabels, ...(opts.protected ? { [PROTECTED_LABEL]: "1" } : {}) },
+            idempotencyKey: randomUUID(),
+            ...(Object.keys(env).length ? { env } : {}),
+            // Always explicit, so the size cap never depends on boat's default machine type.
+            type: boatType((opts.size ?? DEFAULT_SIZE) as Size),
+            ...(opts.boatEnvironment ? { environment: opts.boatEnvironment } : {}),
+            ...(extra.from ? { from: extra.from } : {}),
+          })
+          .catch((e: any) => {
+            // Nothing was created: a missing snapshot lets the caller fall back to a cold boot.
+            if (extra.from && e?.status === 404) throw new SnapshotMissingError(errorMessage(e));
+            throw e;
+          });
+      }),
+    );
     const base: Omit<ManagedSandbox, "sandboxId"> = {
       name,
       phase: "creating",
@@ -1174,31 +1223,6 @@ export class SandboxManager {
       ...(opts.protected ? { protected: true } : {}),
       ...extra.record,
     };
-    const restore = extra.from ? "snapshotRestore" : "coldCreate";
-    const unprotectedLabels: Record<string, string> = {
-      [LABEL]: "1",
-      t3boatName: name,
-      ...(kind === "bake" ? { [BAKE_LABEL]: "1" } : {}),
-    };
-    const created = await timer.phase(restore, () =>
-      this.boat
-        .createSandbox({
-        name,
-        ttlSeconds: Math.floor(ttlMinutes * 60),
-        labels: { ...unprotectedLabels, ...(opts.protected ? { [PROTECTED_LABEL]: "1" } : {}) },
-        idempotencyKey: randomUUID(),
-        ...(Object.keys(env).length ? { env } : {}),
-        // Always explicit, so the size cap never depends on boat's default machine type.
-        type: boatType((opts.size ?? DEFAULT_SIZE) as Size),
-        ...(opts.boatEnvironment ? { environment: opts.boatEnvironment } : {}),
-        ...(extra.from ? { from: extra.from } : {}),
-        })
-        .catch((e: any) => {
-          // Nothing was created: a missing snapshot lets the caller fall back to a cold boot.
-          if (extra.from && e?.status === 404) throw new SnapshotMissingError(errorMessage(e));
-          throw e;
-        }),
-    );
     const s: ManagedSandbox = { ...base, sandboxId: created.id };
     // From here on a VM exists: every failure (including state writes) goes through cleanup below.
     try {
@@ -1283,6 +1307,45 @@ export class SandboxManager {
         }
       }
       throw err;
+    }
+  }
+
+  /**
+   * One sandbox start (create, bake or resume) under boat's limits. When boat answers with a full start-rate or
+   * concurrency limit (429) whose retry time (`nextStartAt`) is at most LIMIT_WAIT_MAX_MS away, waits for it once
+   * and tries once more; otherwise, or when that retry is refused too, fails at once with StartLimitError naming
+   * boat's `nextStartAt` and the limit kind. Never more than two calls. Any other error passes through.
+   */
+  private async startWithLimits<T>(kind: StartKind, name: string, progress: Progress, attempt: (n: number) => Promise<T>): Promise<T> {
+    for (let n = 0; ; n++) {
+      try {
+        return await attempt(n);
+      } catch (e) {
+        const limit = boatLimitOf(e);
+        if (!limit) throw e;
+        const waitMs = Math.max(0, Date.parse(limit.nextStartAt) - this.clock.now());
+        if (n === 0 && waitMs <= LIMIT_WAIT_MAX_MS) {
+          progress(
+            `boat refused the ${kind} of ${name}: ${describeLimit(limit)}; waiting ${Math.ceil(waitMs / 1000)}s ` +
+              `until nextStartAt ${limit.nextStartAt}, then retrying once`,
+          );
+          await this.clock.sleep(waitMs);
+          continue;
+        }
+        const why =
+          n > 0
+            ? "still full after the one retry"
+            : `in ${Math.ceil(waitMs / 1000)}s, more than t3boat waits: ${LIMIT_WAIT_MAX_MS / 1000}s`;
+        const fix =
+          limit.kind === "concurrency"
+            ? "park (boat_sandbox_park) or destroy a running sandbox, or retry after that time"
+            : "retry after that time";
+        throw new StartLimitError(
+          `start limit: boat refused the ${kind} of ${name}: ${describeLimit(limit)}; nextStartAt ${limit.nextStartAt} ` +
+            `(${why}). Nothing was started (limit kind ${limit.kind}); ${fix}.`,
+          { source: "boat", kind: limit.kind, nextStartAt: limit.nextStartAt, code: limit.code, ...(limit.window ? { window: limit.window } : {}) },
+        );
+      }
     }
   }
 
@@ -1928,21 +1991,24 @@ export class SandboxManager {
       if (parked) {
         const ttlMinutes = Math.min(s.ttlMinutes || this.ttlDefaultMinutes, this.ceilingMinutes(s));
         await timer.phase("pacing", () => this.pacer.acquire("resume", progress));
-        // The pacing wait can be long: the TTL step or the GC may have taken the record back meanwhile (e.g.
-        // parked again, then a delete decided). Re-claim with a compare-and-swap right before the boat call,
-        // which also makes any GC decision taken on an older version stale.
-        const reclaim = this.store.mutate(s.sandboxId, (cur) =>
-          ours(cur) ? sanitizeRecord({ ...cur!, phase: "starting", resumedAt: new Date().toISOString() } as ManagedSandbox) : undefined,
-        );
-        if (!reclaim.written) {
-          lost = true;
-          throw new Error(`${s.name} changed while this resume waited for a start slot (the GC or another manager acted on it); not resumed`);
-        }
-        replaceContents(s, reclaim.record!);
-        mine = { version: s.version, resumedAt: s.resumedAt };
-        progress(`resuming ${s.name}`);
         await timer.phase("resume", async () => {
-          await this.boat.resumeSandbox(s.sandboxId, { ttlSeconds: Math.floor(ttlMinutes * 60) });
+          // A full boat limit: one wait (at most LIMIT_WAIT_MAX_MS) and one retry, else fail with nextStartAt.
+          await this.startWithLimits("resume", s.name, progress, async () => {
+            // A wait (pacing, or boat's retry time) can be long: the TTL step or the GC may have taken the record
+            // back meanwhile (e.g. parked again, then a delete decided). Re-claim with a compare-and-swap right
+            // before each boat call, which also makes any GC decision taken on an older version stale.
+            const reclaim = this.store.mutate(s.sandboxId, (cur) =>
+              ours(cur) ? sanitizeRecord({ ...cur!, phase: "starting", resumedAt: new Date().toISOString() } as ManagedSandbox) : undefined,
+            );
+            if (!reclaim.written) {
+              lost = true;
+              throw new Error(`${s.name} changed while this resume waited for a start slot (the GC or another manager acted on it); not resumed`);
+            }
+            replaceContents(s, reclaim.record!);
+            mine = { version: s.version, resumedAt: s.resumedAt };
+            progress(`resuming ${s.name}`);
+            await this.boat.resumeSandbox(s.sandboxId, { ttlSeconds: Math.floor(ttlMinutes * 60) });
+          });
           started = true;
           await this.boat.waitUntilReady(s.sandboxId);
         });
@@ -2001,6 +2067,78 @@ export class SandboxManager {
       }
       throw err;
     }
+  }
+
+  /**
+   * Parks a sandbox now instead of at its TTL: boat's stop (never forced), then waits until boat reports it
+   * stopped (`archived`). boat keeps the disk, and a stopped sandbox does not count toward boat's concurrency
+   * limit. The record turns "parked" with the same park bookkeeping the reaper uses, so the GC grace runs from
+   * now; the T3 link stays and `resume` brings the sandbox back and re-links it. A stop boat refuses (an error
+   * answer, or a stop that is `failing`, `failed` or `superseded`) is an error with boat's reason: the sandbox
+   * keeps running with its data and stays under normal management. Never deletes anything.
+   */
+  async park(idOrEnv: string, report: Progress = () => {}, opts: { timeoutMs?: number; pollMs?: number } = {}): Promise<ManagedSandbox> {
+    const progress = safeProgress(report);
+    const s = this.find(idOrEnv);
+    if (!s) throw new Error(`no managed sandbox ${idOrEnv}`);
+    if (s.bake) throw new Error(`${s.name} is a bake sandbox; it parks at its own TTL`);
+    if (s.phase === "destroying") throw new Error(`${s.name} is being destroyed; it cannot be parked`);
+    if (SETUP_PHASES.has(s.phase) && Date.now() - this.lifetimeStart(s) < STUCK_SETUP_MS) {
+      throw new Error(`${s.name} is still being set up (${s.phase}); retry later`);
+    }
+    const id = s.sandboxId;
+    const refused = (op: BoatStopOperation | undefined) => {
+      if (!op?.status || !STOP_REFUSED.has(op.status)) return;
+      const reason = typeof op.error === "string" && op.error ? op.error : op.status === "superseded" ? "a resume ended the stop" : "no reason given";
+      throw new Error(
+        `boat refused to stop ${s.name} (${id}): stop ${op.status}: ${reason}. It keeps running with its data` +
+          (op.status === "failing" ? " (boat keeps retrying the stop for up to 5 minutes)" : "") +
+          "; not parked.",
+      );
+    };
+    let view = await this.boatView(id);
+    if (view.kind === "gone") throw new Error(`boat no longer has ${s.name} (${id})`);
+    if (view.kind === "invalid") throw new Error(`could not read ${s.name} from boat; retry`);
+    if (view.state !== "archived") {
+      progress(`stopping ${s.name} (boat state ${view.state}); boat saves its disk first`);
+      let answer: Awaited<ReturnType<BoatApi["stopSandbox"]>>;
+      try {
+        answer = await this.boat.stopSandbox(id);
+      } catch (e) {
+        throw new Error(`boat refused to stop ${s.name} (${id}): ${errorMessage(e)}. It keeps running; not parked.`);
+      }
+      refused(answer.operation ?? stopOf(answer.sandbox));
+      const timeoutMs = opts.timeoutMs ?? PARK_WAIT_MS;
+      const deadline = this.clock.now() + timeoutMs;
+      for (;;) {
+        view = await this.boatView(id);
+        if (view.kind === "gone") throw new Error(`boat no longer has ${s.name} (${id})`);
+        if (view.kind === "ok") {
+          if (view.state === "archived") break;
+          refused(stopOf(view.info));
+        }
+        if (this.clock.now() >= deadline) {
+          const state = view.kind === "ok" ? `boat state ${view.state}` : "boat's answer unreadable";
+          throw new Error(
+            `${s.name} (${id}) was not stopped after ${Math.round(timeoutMs / 1000)}s (${state}); boat may still stop it, ` +
+              `and the TTL tick marks it parked when it does`,
+          );
+        }
+        await this.clock.sleep(opts.pollMs ?? PARK_POLL_MS);
+      }
+    }
+    // Stopped: the same park bookkeeping as the reaper (parkedAt now, boat's stoppedAt pinned). A concurrent
+    // destroy owns the record: never written back.
+    const rec = this.find(id) ?? s;
+    try {
+      this.update(rec, { ...parkObservation(rec, view, Date.now()), phase: "parked" }, (cur) => cur.phase !== "destroying");
+    } catch (e) {
+      if (!(e instanceof LostClaimError)) throw e;
+      progress(`${rec.name} was stopped, but its record changed meanwhile (${rec.phase}); left as is`);
+      return rec;
+    }
+    progress(`${rec.name} is parked: stopped, disk kept, not counted toward boat's concurrency limit; resume brings it back`);
+    return rec;
   }
 
   /** Where the lifetime ceiling and setup timeouts count from: the last resume, else creation. */

@@ -1,6 +1,8 @@
-// Client-side pacing of sandbox starts (create, bake and resume), so a burst of creates queues
-// here instead of failing on boat's start limits (429 rate_limited). boat counts starts per minute, hour
-// and day (https://docs.boat.dev/limits.md); the defaults are the $20 plan's 12 / 60 / 200.
+// Client-side pacing of sandbox starts (create, bake and resume), so a short burst of creates waits here
+// instead of failing on boat's start limits (429 rate_limited). boat counts starts per minute, hour and day
+// (https://docs.boat.dev/limits.md); the defaults are the $20 plan's 12 / 60 / 200. A start waits at most
+// LIMIT_WAIT_MAX_MS (60 s) in total; when the next free slot is further out it fails at once with that time
+// (StartLimitError), so a caller can report "blocked until <time>" instead of hanging.
 //
 // The log of recent starts lives in <stateDir>/starts.json under a lock, so every t3boat process sharing a
 // state dir on this machine draws from the same budget. Fail closed: if that log cannot be locked, read and
@@ -27,8 +29,37 @@ const WINDOWS = [
   { key: "perDay", name: "day", ms: 86_400_000 },
 ] as const;
 
-/** Longest single sleep before the budget is read again (other processes may have used or freed it). */
-const MAX_SLEEP_MS = 60_000;
+/**
+ * The longest a start waits for a limit, in total: the pacer's queue, or one wait for boat's `nextStartAt`
+ * (create and resume retry once after it). Anything further out fails at once with the retry time.
+ */
+export const LIMIT_WAIT_MAX_MS = 60_000;
+
+/**
+ * A start limit is full and frees later than LIMIT_WAIT_MAX_MS from now (or is still full after the one
+ * wait): nothing was started. `nextStartAt` is when a new call can go out (ISO).
+ */
+export class StartLimitError extends Error {
+  /** `pacer`: t3boat's own start log. `boat`: boat answered 429 (its `nextStartAt`). */
+  readonly source: "pacer" | "boat";
+  /** `start-rate` (starts per minute/hour/day) or `concurrency` (sandboxes at once, from boat only). */
+  readonly kind: "start-rate" | "concurrency";
+  readonly nextStartAt: string;
+  readonly window: string | undefined;
+  readonly code: string | undefined;
+  constructor(
+    message: string,
+    info: { source: "pacer" | "boat"; kind: "start-rate" | "concurrency"; nextStartAt: string; window?: string; code?: string },
+  ) {
+    super(message);
+    this.name = "StartLimitError";
+    this.source = info.source;
+    this.kind = info.kind;
+    this.nextStartAt = info.nextStartAt;
+    this.window = info.window;
+    this.code = info.code;
+  }
+}
 
 export interface Clock {
   now(): number;
@@ -95,21 +126,28 @@ export class StartPacer {
 
   /**
    * Waits until one more start fits boat's minute, hour and day windows, then records it. `report` hears
-   * about every wait. Returns the total time waited, in ms. Throws StartPacingError when the shared log
-   * cannot be locked, read or written.
+   * about every wait. Waits at most LIMIT_WAIT_MAX_MS in total: when the next free slot is further out, throws
+   * StartLimitError with that time at once (nothing recorded). Returns the total time waited, in ms. Throws
+   * StartPacingError when the shared log cannot be locked, read or written.
    */
   async acquire(kind: StartKind, report: (msg: string) => void = () => {}): Promise<number> {
     let waited = 0;
     for (;;) {
       const { waitMs, window } = this.tryTake();
       if (waitMs === 0) return waited;
-      const pause = Math.min(waitMs, MAX_SLEEP_MS);
-      report(
-        `start pacing: ${kind} waits ${Math.ceil(waitMs / 1000)}s for the per-${window} start limit ` +
-          `(${this.limits.perMinute}/min, ${this.limits.perHour}/h, ${this.limits.perDay}/day)`,
-      );
-      await this.clock.sleep(pause);
-      waited += pause;
+      const budget = `(${this.limits.perMinute}/min, ${this.limits.perHour}/h, ${this.limits.perDay}/day)`;
+      if (waited + waitMs > LIMIT_WAIT_MAX_MS) {
+        const nextStartAt = new Date(this.clock.now() + waitMs).toISOString();
+        throw new StartLimitError(
+          `start limit: the per-${window} start limit ${budget} is full; nextStartAt ${nextStartAt} ` +
+            `(in ${Math.ceil(waitMs / 1000)}s, more than t3boat waits: ${LIMIT_WAIT_MAX_MS / 1000}s). ` +
+            `Nothing was started (limit kind start-rate, from t3boat's start pacing); retry after that time.`,
+          { source: "pacer", kind: "start-rate", nextStartAt, ...(window ? { window } : {}) },
+        );
+      }
+      report(`start pacing: ${kind} waits ${Math.ceil(waitMs / 1000)}s for the per-${window} start limit ${budget}`);
+      await this.clock.sleep(waitMs);
+      waited += waitMs;
     }
   }
 
