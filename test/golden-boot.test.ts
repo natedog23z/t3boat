@@ -2,7 +2,7 @@
 // in-process boat fake (no network). Also the fetch-first checkout on real local git repos.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1598,7 +1598,42 @@ describe("stopServerCommand on Linux", { skip: !existsSync("/proc/self/fdinfo") 
   const stop = () => spawnSync("bash", ["-c", stopServerCommand], { env: env(), encoding: "utf8", timeout: 20_000 });
   // Probes take the lock for an instant: never probe while a serve.sh may be starting (its `flock -n` would lose).
   const lockHeld = () => spawnSync("flock", ["-n", lock, "true"]).status !== 0;
-  const readPgid = () => Number(readFileSync(join(dir, "serve.pgid"), "utf8").split(" ")[0]);
+  /** Process groups of the live processes holding the flock on serve.lock (read from /proc: never takes the lock). */
+  const holderGroups = () => {
+    const out = new Set<number>();
+    for (const d of readdirSync("/proc").filter((x) => /^\d+$/.test(x))) {
+      let fds: string[];
+      try {
+        fds = readdirSync(`/proc/${d}/fd`);
+      } catch {
+        continue;
+      }
+      for (const fd of fds) {
+        try {
+          if (readlinkSync(`/proc/${d}/fd/${fd}`) !== lock) continue;
+          if (!/^lock:.*FLOCK/m.test(readFileSync(`/proc/${d}/fdinfo/${fd}`, "utf8"))) continue;
+          out.add(Number(readFileSync(`/proc/${d}/stat`, "utf8").replace(/^.*\) /, "").split(" ")[2]));
+        } catch {
+          // gone meanwhile
+        }
+      }
+    }
+    return [...out];
+  };
+  /** The single group holding the lock, once there is one. */
+  const serverGroup = () => {
+    until(() => holderGroups().length > 0);
+    const g = holderGroups();
+    assert.equal(g.length, 1, `one holder group, got ${g.join(",")}`);
+    return g[0]!;
+  };
+  const cmdline = (pid: number) => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+    } catch {
+      return "";
+    }
+  };
   const t3 = (body: string) => writeFileSync(join(home, ".local", "bin", "t3"), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
 
   beforeEach(() => {
@@ -1624,19 +1659,20 @@ describe("stopServerCommand on Linux", { skip: !existsSync("/proc/self/fdinfo") 
     rmSync(home, { recursive: true, force: true });
   });
 
-  it("serve.sh runs in its own process group and records it with this boot's id", () => {
-    launch(startServerCommand);
-    until(() => existsSync(join(dir, "serve.pgid"))); // written once serve.sh holds the lock
-    const [pgid, boot] = readFileSync(join(dir, "serve.pgid"), "utf8").trim().split(" ");
-    assert.equal(boot, readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim());
-    until(() => members(Number(pgid)).length >= 2); // supervisor and its t3 serve share the recorded group
-    assert.ok(lockHeld());
+  it("startServerCommand runs serve.sh and t3 serve in their own process group", () => {
+    const parent = launch(startServerCommand);
+    const pgid = serverGroup();
+    assert.notEqual(pgid, parent, "setsid: not the launching command's group");
+    until(() => members(pgid).some((p) => cmdline(p).includes("sleep 600")));
+    const m = members(pgid);
+    assert.ok(m.some((p) => cmdline(p).includes("serve.sh")), "the supervisor is in the group");
+    assert.ok(m.some((p) => cmdline(p).includes("sleep 600")), "its t3 serve is in the same group");
+    assert.ok(!existsSync(join(dir, "serve.pgid")), "no pidfile is written");
   });
 
   it("stops the whole group (supervisor and t3 serve) and leaves a process that only has the file open", () => {
     launch(startServerCommand);
-    until(() => existsSync(join(dir, "serve.pgid"))); // written once serve.sh holds the lock
-    const pgid = readPgid();
+    const pgid = serverGroup();
     const tail = launch(`exec tail -f ${lock}`);
     until(() => alive(tail));
     const r = stop();
@@ -1650,8 +1686,7 @@ describe("stopServerCommand on Linux", { skip: !existsSync("/proc/self/fdinfo") 
   it("also stops a t3 serve the supervisor restarted meanwhile (same group)", () => {
     t3("sleep 0.2"); // t3 serve keeps exiting: serve.sh restarts it every ~2 s
     launch(startServerCommand);
-    until(() => existsSync(join(dir, "serve.pgid"))); // written once serve.sh holds the lock
-    const pgid = readPgid();
+    const pgid = serverGroup();
     spawnSync("sleep", ["2.5"]); // at least one restart happened
     const r = stop();
     assert.equal(r.status, 0, r.stderr);
@@ -1661,16 +1696,15 @@ describe("stopServerCommand on Linux", { skip: !existsSync("/proc/self/fdinfo") 
   it("KILLs the group when TERM is ignored", () => {
     t3("trap '' TERM; while :; do sleep 0.1; done");
     launch(`trap '' TERM; ${startServerCommand}`);
-    until(() => existsSync(join(dir, "serve.pgid"))); // written once serve.sh holds the lock
-    const pgid = readPgid();
+    const pgid = serverGroup();
     const r = stop();
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(members(pgid), []);
   });
 
-  it("without serve.pgid (a VM from before it), stops the group of the process that holds the flock", () => {
-    const old = launch(`exec 9>${lock}; flock 9; exec sleep 600`); // an old serve.sh: no pidfile
-    until(lockHeld);
+  it("stops the group of an older (pre-setsid) flock holder and leaves a process that only has the file open", () => {
+    const old = launch(`exec 9>${lock}; flock 9; exec sleep 600`); // an old serve.sh, in boat's command group
+    until(() => holderGroups().includes(old));
     const tail = launch(`exec tail -f ${lock}`);
     until(() => alive(tail));
     const r = stop();
@@ -1679,32 +1713,32 @@ describe("stopServerCommand on Linux", { skip: !existsSync("/proc/self/fdinfo") 
     assert.ok(alive(tail), "a process that only has the file open is not a holder");
   });
 
-  it("a serve.pgid from another boot is never used: the holder's group is stopped, the recorded group is not", () => {
+  it("a leftover serve.pgid naming another group (this boot) is ignored: only the live holder's group is stopped", () => {
     const unrelated = launch("exec sleep 600");
     until(() => alive(unrelated));
-    writeFileSync(join(dir, "serve.pgid"), `${unrelated} 00000000-0000-0000-0000-000000000000\n`);
-    const holder = launch(`exec 9>${lock}; flock 9; exec sleep 600`);
-    until(lockHeld);
+    writeFileSync(join(dir, "serve.pgid"), `${unrelated} ${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}\n`);
+    launch(startServerCommand);
+    const pgid = serverGroup();
     const r = stop();
     assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(members(holder), []);
-    assert.ok(alive(unrelated), "the stale recorded group was not signalled");
+    assert.deepEqual(members(pgid), []);
+    assert.ok(alive(unrelated), "the pidfile's group was not signalled");
   });
 
   it("succeeds as soon as the lock is released during the wait, and fails if it never is", () => {
     // Holders in our own process group are never signalled (it is the stop command's own group).
     const self = spawnSync("bash", ["-c", `flock ${lock} sleep 1.2 >/dev/null & sleep 0.3; ${stopServerCommand}`], { env: env(), encoding: "utf8", timeout: 20_000 });
     assert.equal(self.status, 0, self.stderr);
-    const stuck = spawnSync("bash", ["-c", `flock ${lock} sleep 30 >/dev/null & sleep 0.3; ${stopServerCommand}`], { env: env(), encoding: "utf8", timeout: 20_000 });
+    const stuck = spawnSync("bash", ["-c", `flock ${lock} sleep 30 >/dev/null 2>&1 & sleep 0.3; ${stopServerCommand}`], { env: env(), encoding: "utf8", timeout: 20_000 });
     assert.equal(stuck.status, 1);
     assert.doesNotMatch(stuck.stdout, /T3BOAT_SERVE_STOPPED/);
     assert.match(stuck.stderr, /did not stop within 3s/);
     spawnSync("bash", ["-c", `pkill -f 'flock ${lock} sleep 30'`]);
   });
 
-  it("does nothing on a machine with no server (cold resume), even with a stale serve.pgid", () => {
+  it("does nothing on a machine with no server (cold resume: lock free, port closed)", () => {
     const unrelated = launch("exec sleep 600");
-    writeFileSync(join(dir, "serve.pgid"), `${unrelated} ${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}\n`);
+    until(() => alive(unrelated));
     const r = stop();
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /^T3BOAT_SERVE_STOPPED$/m);
