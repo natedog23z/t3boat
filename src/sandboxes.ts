@@ -39,6 +39,7 @@ import {
   projectSetupCommand,
   shellQuote,
   startServerCommand,
+  stopServerCommand,
   threadAttentionCommand,
   threadListCommand,
 } from "./bootstrap.ts";
@@ -1422,6 +1423,12 @@ export class SandboxManager {
     this.update(s, { phase: "starting" }, opts.guard);
     progress("starting t3 serve");
     await timer.phase("t3Serve", async () => {
+      // Resume: a warm machine can keep the old t3 serve, which holds boat's now-invalid AI placeholders and the
+      // supervisor lock (a new serve.sh would just exit). Stop it first so the new one reads the current ones.
+      if (opts.relink) {
+        const stop = await this.boat.exec(id, stopServerCommand, 60);
+        if (stop.exitCode !== 0) throw new Error(`could not stop the old t3 serve before restarting it:\n${stop.stdout}${stop.stderr}`);
+      }
       await this.boat.execDetached(id, startServerCommand);
       await this.waitForHealth(id);
     });

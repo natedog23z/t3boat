@@ -7,12 +7,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import {
+  T3_PORT,
   bakeScrubCommand,
   depsInstallCommand,
+  healthCommand,
   lockfileCommand,
   parseHeadSha,
   parseLockfile,
   projectSetupCommand,
+  startServerCommand,
+  stopServerCommand,
   toolCheckCommand,
 } from "../src/bootstrap.ts";
 import {
@@ -1184,6 +1188,58 @@ describe("resume", () => {
     assert.deepEqual(boat.resumes, []);
     assert.equal(r.environmentId, "env_2");
     assert.equal(r.phase, "ready");
+  });
+
+  // boat gives a resumed sandbox new AI placeholders; a warm machine keeps the old t3 serve (old placeholders,
+  // supervisor lock held). Each resume must stop it, then start serve.sh, then wait for health.
+  const serveSequence = (boat: FakeBoat, from: number) =>
+    boat.calls
+      .slice(from)
+      .map((c) =>
+        c.method === "execDetached" && c.args[1] === startServerCommand
+          ? "start"
+          : c.method === "exec" && c.args[1] === stopServerCommand
+            ? "stop"
+            : c.method === "exec" && c.args[1] === healthCommand
+              ? "health"
+              : undefined,
+      )
+      .filter((x) => x !== undefined)
+      .filter((x, i, a) => x !== "health" || a[i - 1] !== "health");
+
+  for (const parked of [true, false]) {
+    it(`stops the old t3 serve before starting it again (${parked ? "parked" : "already running"})`, async () => {
+      const { boat, m } = setup();
+      const s = await m.create({ name: "a" });
+      assert.ok(!boat.commands.includes(stopServerCommand), "a create starts on a fresh machine: no stop");
+      if (parked) await park(m, boat, s);
+      const from = boat.calls.length;
+      await m.resume(s.sandboxId);
+      assert.deepEqual(serveSequence(boat, from), ["stop", "start", "health"]);
+      const stop = boat.calls.slice(from).find((c) => c.args[1] === stopServerCommand)!;
+      assert.equal(stop.method, "exec", "the stop is a synchronous command: the start waits for it");
+    });
+  }
+
+  it("a stop that cannot free the lock fails the resume without starting a second server", async () => {
+    const { boat, m } = setup();
+    const s = await m.create({ name: "a" });
+    await park(m, boat, s);
+    boat.serveStopExitCode = 1;
+    const from = boat.calls.length;
+    await assert.rejects(m.resume(s.sandboxId), /could not stop the old t3 serve/);
+    assert.deepEqual(serveSequence(boat, from), ["stop"]);
+    assert.match(m.find(s.sandboxId)!.error ?? "", /resume failed: could not stop the old t3 serve/);
+  });
+
+  it("the stop command signals the serve.lock holders, then waits for the lock and the port", () => {
+    assert.match(stopServerCommand, /serve\.lock/);
+    assert.match(stopServerCommand, /kill -TERM \$h/);
+    assert.match(stopServerCommand, /kill -KILL \$h/);
+    assert.match(stopServerCommand, new RegExp(`/dev/tcp/127\\.0\\.0\\.1/${T3_PORT}`));
+    assert.match(stopServerCommand, /T3BOAT_SERVE_STOPPED/);
+    const r = spawnSync("bash", ["-n", "-c", stopServerCommand]);
+    assert.equal(r.status, 0, String(r.stderr));
   });
 
   it("refuses a sandbox whose delete is decided (CAS: the GC's decision wins)", async () => {

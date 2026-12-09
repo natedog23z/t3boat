@@ -75,6 +75,30 @@ log "install done"
 /** Run as a boat *detached* command: boat keeps it alive (sync commands reap their children). */
 export const startServerCommand = `bash "$HOME/.t3boat/serve.sh"`;
 
+/** Line `stopServerCommand` prints once the old server is gone. */
+export const SERVE_STOPPED_MARKER = "T3BOAT_SERVE_STOPPED";
+
+/**
+ * Stops a running serve.sh supervisor and its `t3 serve` before a resume starts the server again. boat gives a
+ * resumed sandbox new AI placeholder credentials and invalidates the old ones; a resume within boat's warm window
+ * keeps the old processes alive, and a new serve.sh would exit on the held lock, leaving a `t3 serve` whose agents
+ * get 401s. Signals every process holding serve.lock (the supervisor, `t3 serve` and children that inherited the
+ * lock fd), escalates to KILL after ~10 s, and exits 0 once the lock is free and the port closed (1 after ~30 s).
+ * A no-op when nothing runs (a cold resume).
+ */
+export const stopServerCommand = [
+  `L="$HOME/.t3boat/serve.lock";`,
+  `holders() { for f in /proc/[0-9]*/fd/*; do [ "$(readlink "$f" 2>/dev/null)" = "$L" ] || continue; p="\${f#/proc/}"; p="\${p%%/*}"; [ "$p" != "$$" ] && echo "$p"; done | sort -u; };`,
+  `listening() { (exec 3<>/dev/tcp/127.0.0.1/${T3_PORT}) 2>/dev/null; };`,
+  `for i in $(seq 1 60); do`,
+  `  h="$(holders)";`,
+  `  if [ -z "$h" ] && ! listening; then echo "${SERVE_STOPPED_MARKER}"; exit 0; fi;`,
+  `  if [ -n "$h" ]; then if [ "$i" -gt 20 ]; then kill -KILL $h 2>/dev/null; else kill -TERM $h 2>/dev/null; fi; fi;`,
+  `  sleep 0.5;`,
+  `done;`,
+  `echo "t3boat: the old t3 serve did not stop (lock holders: $(holders | tr '\\n' ' '))" >&2; exit 1`,
+].join(" ");
+
 export const healthCommand = `curl -fsS -m 5 http://127.0.0.1:${T3_PORT}/.well-known/t3/environment`;
 
 /** Marker line `projectSetupCommand` prints with the resolved commit. */
