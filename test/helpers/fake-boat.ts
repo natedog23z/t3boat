@@ -118,6 +118,8 @@ export class FakeBoat implements BoatApi {
   stopRefusal: BoatStopOperation | undefined;
   /** GET reads a stop stays `archiving` before boat reports `archived` (default 1). */
   stopReads = 1;
+  /** Answer to the command that stops the old t3 serve before a resume restarts it (default: exit 0 + marker). */
+  serveStopResult: CommandResult = { exitCode: 0, stdout: "T3BOAT_SERVE_STOPPED\n", stderr: "" };
   private readonly stopping = new Map<string, number>();
   private next = 1;
 
@@ -198,6 +200,7 @@ export class FakeBoat implements BoatApi {
       return { exitCode, stdout: exitCode ? "boom\n" : "[t3boat] install done\n", stderr: "" };
     }
     if (command.includes("/.well-known/t3/environment")) return { exitCode: 0, stdout: "{}", stderr: "" };
+    if (command.includes("T3BOAT_SERVE_STOPPED")) return { ...this.serveStopResult };
     if (command.includes(" clone --quiet ")) {
       const head =
         typeof this.opts.headSha === "function"

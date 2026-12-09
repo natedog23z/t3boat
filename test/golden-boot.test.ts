@@ -1,18 +1,25 @@
 // Golden boot: bake, snapshot boot, cold fallback, staleness, pruning, timing and resume, all against the
 // in-process boat fake (no network). Also the fetch-first checkout on real local git repos.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { type Server, createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import {
+  T3_PORT,
   bakeScrubCommand,
   depsInstallCommand,
+  healthCommand,
+  installScript,
   lockfileCommand,
   parseHeadSha,
   parseLockfile,
   projectSetupCommand,
+  startServerCommand,
+  stopServerCommand,
   toolCheckCommand,
 } from "../src/bootstrap.ts";
 import {
@@ -25,6 +32,7 @@ import {
   snapshotName,
   snapshotSettings,
 } from "../src/golden.ts";
+import { BoatClient } from "../src/boat.ts";
 import { formatDoctor, runDoctor } from "../src/doctor.ts";
 import { CommitGuardError } from "../src/guards.ts";
 import type { Clock } from "../src/pacing.ts";
@@ -1186,6 +1194,69 @@ describe("resume", () => {
     assert.equal(r.phase, "ready");
   });
 
+  // boat gives a resumed sandbox new AI placeholders; a warm machine keeps the old t3 serve (old placeholders,
+  // supervisor lock held). Each resume must stop it, then start serve.sh, then wait for health.
+  const serveSequence = (boat: FakeBoat, from: number) =>
+    boat.calls
+      .slice(from)
+      .map((c) =>
+        c.method === "execDetached" && c.args[1] === startServerCommand
+          ? "start"
+          : c.method === "exec" && c.args[1] === stopServerCommand
+            ? "stop"
+            : c.method === "exec" && c.args[1] === healthCommand
+              ? "health"
+              : undefined,
+      )
+      .filter((x) => x !== undefined)
+      .filter((x, i, a) => x !== "health" || a[i - 1] !== "health");
+
+  for (const parked of [true, false]) {
+    it(`stops the old t3 serve before starting it again (${parked ? "parked" : "already running"})`, async () => {
+      const { boat, m } = setup();
+      const s = await m.create({ name: "a" });
+      assert.ok(!boat.commands.includes(stopServerCommand), "a create starts on a fresh machine: no stop");
+      if (parked) await park(m, boat, s);
+      const from = boat.calls.length;
+      await m.resume(s.sandboxId);
+      assert.deepEqual(serveSequence(boat, from), ["stop", "start", "health"]);
+      const stop = boat.calls.slice(from).find((c) => c.args[1] === stopServerCommand)!;
+      assert.equal(stop.method, "exec", "the stop is a synchronous command: the start waits for it");
+    });
+  }
+
+  // Only proof that the lock and port are free (explicit exit 0 and the marker) lets the new server start.
+  const unproven: [string, { exitCode: number; stdout: string; stderr: string; exitCodeInvalid?: boolean }, RegExp][] = [
+    ["a stop that cannot free the lock (exit 1)", { exitCode: 1, stdout: "", stderr: "did not stop\n" }, /exit 1/],
+    ["an answer without an integer exit code", { exitCode: 0, stdout: "T3BOAT_SERVE_STOPPED\n", stderr: "", exitCodeInvalid: true }, /no integer exit code/],
+    ["exit 0 without the marker (incomplete output)", { exitCode: 0, stdout: "", stderr: "" }, /exit 0/],
+  ];
+  for (const [label, result, why] of unproven) {
+    it(`${label} fails the resume without starting a second server`, async () => {
+      const { boat, m } = setup();
+      const s = await m.create({ name: "a" });
+      await park(m, boat, s);
+      boat.serveStopResult = result;
+      const from = boat.calls.length;
+      const err = await m.resume(s.sandboxId).then(
+        () => assert.fail("resume should fail"),
+        (e: Error) => e,
+      );
+      assert.match(err.message, /could not stop the old t3 serve/);
+      assert.match(err.message, why);
+      assert.deepEqual(serveSequence(boat, from), ["stop"]);
+      assert.match(m.find(s.sandboxId)!.error ?? "", /resume failed: could not stop the old t3 serve/);
+    });
+  }
+
+  it("the stop command parses (bash -n) and gates on the lock and the port", () => {
+    assert.match(stopServerCommand, /flock -n "\$L" true/);
+    assert.match(stopServerCommand, new RegExp(`/dev/tcp/127\\.0\\.0\\.1/${T3_PORT}`));
+    const r = spawnSync("bash", ["-n", "-c", stopServerCommand]);
+    assert.equal(r.status, 0, String(r.stderr));
+  });
+
+
   it("refuses a sandbox whose delete is decided (CAS: the GC's decision wins)", async () => {
     const { boat, m } = setup();
     const s = await m.create({ name: "a" });
@@ -1449,5 +1520,228 @@ describe("command builders", () => {
       mkdirSync(empty);
       assert.equal(parseLockfile(spawnSync("bash", ["-c", lockfileCommand(empty)], { encoding: "utf8" }).stdout), null);
     });
+  });
+});
+
+// boat's command answer: only an integer exit code counts. Anything else is flagged, so the stop gate fails closed.
+describe("BoatClient.exec exit code", () => {
+  const cases: [string, unknown, boolean][] = [
+    ["0", 0, false],
+    ["1", 1, false],
+    ['"0" (digits)', "0", false],
+    ["missing", undefined, true],
+    ["null", null, true],
+    ['"" (blank)', "", true],
+    ["false", false, true],
+    ["0.5", 0.5, true],
+  ];
+  for (const [label, code, invalid] of cases) {
+    it(`${label} -> ${invalid ? "invalid" : "valid"}`, async () => {
+      const server: Server = createServer((_req, res) => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ok: true, ...(code === undefined ? {} : { exitCode: code }), stdout: "T3BOAT_SERVE_STOPPED\n", stderr: "" }));
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      try {
+        const client = new BoatClient("test-key", `http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+        const r = await client.exec("bx_abc", "true", 5);
+        assert.equal(r.exitCodeInvalid === true, invalid);
+      } finally {
+        await new Promise<void>((r) => server.close(() => r()));
+      }
+    });
+  }
+});
+
+// The stop command on a real kernel: the real serve.sh (from installScript) started with startServerCommand, and a
+// stand-in `t3` that never listens. Needs Linux (/proc, setsid, flock) and a free port 3773; skipped elsewhere.
+describe("stopServerCommand on Linux", { skip: !existsSync("/proc/self/fdinfo") && "needs Linux /proc" }, () => {
+  const alive = (pid: number) => {
+    try {
+      return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+    } catch {
+      return false;
+    }
+  };
+  const until = (cond: () => boolean, ms = 10_000) => {
+    const end = Date.now() + ms;
+    while (!cond()) {
+      if (Date.now() > end) throw new Error("timed out waiting");
+      spawnSync("sleep", ["0.1"]);
+    }
+  };
+  /** Live (non-zombie) pids in process group `pgid`. */
+  const members = (pgid: number) =>
+    readdirSync("/proc")
+      .filter((d) => /^\d+$/.test(d))
+      .filter((d) => {
+        try {
+          const f = readFileSync(`/proc/${d}/stat`, "utf8").replace(/^.*\) /, "").split(" ");
+          return Number(f[2]) === pgid && f[0] !== "Z";
+        } catch {
+          return false;
+        }
+      })
+      .map(Number);
+  let home: string;
+  let dir: string;
+  let lock: string;
+  const groups: number[] = [];
+  const env = (extra: Record<string, string> = {}) => ({ HOME: home, PATH: process.env.PATH ?? "/usr/bin:/bin", T3BOAT_SERVE_STOP_SECONDS: "3", ...extra });
+  /** Runs `command` in its own process group (like boat's detached command); returns that group id. */
+  const launch = (command: string, extra: Record<string, string> = {}) => {
+    const c = spawn("bash", ["-c", command], { env: env(extra), detached: true, stdio: "ignore" });
+    c.unref();
+    groups.push(c.pid!);
+    return c.pid!;
+  };
+  const stop = () => spawnSync("bash", ["-c", stopServerCommand], { env: env(), encoding: "utf8", timeout: 20_000 });
+  // Probes take the lock for an instant: never probe while a serve.sh may be starting (its `flock -n` would lose).
+  const lockHeld = () => spawnSync("flock", ["-n", lock, "true"]).status !== 0;
+  /** Process groups of the live processes holding the flock on serve.lock (read from /proc: never takes the lock). */
+  const holderGroups = () => {
+    const out = new Set<number>();
+    for (const d of readdirSync("/proc").filter((x) => /^\d+$/.test(x))) {
+      let fds: string[];
+      try {
+        fds = readdirSync(`/proc/${d}/fd`);
+      } catch {
+        continue;
+      }
+      for (const fd of fds) {
+        try {
+          if (readlinkSync(`/proc/${d}/fd/${fd}`) !== lock) continue;
+          if (!/^lock:.*FLOCK/m.test(readFileSync(`/proc/${d}/fdinfo/${fd}`, "utf8"))) continue;
+          out.add(Number(readFileSync(`/proc/${d}/stat`, "utf8").replace(/^.*\) /, "").split(" ")[2]));
+        } catch {
+          // gone meanwhile
+        }
+      }
+    }
+    return [...out];
+  };
+  /** The single group holding the lock, once there is one. */
+  const serverGroup = () => {
+    until(() => holderGroups().length > 0);
+    const g = holderGroups();
+    assert.equal(g.length, 1, `one holder group, got ${g.join(",")}`);
+    return g[0]!;
+  };
+  const cmdline = (pid: number) => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+    } catch {
+      return "";
+    }
+  };
+  const t3 = (body: string) => writeFileSync(join(home, ".local", "bin", "t3"), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "t3boat-stop-"));
+    dir = join(home, ".t3boat");
+    lock = join(dir, "serve.lock");
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    const serve = installScript.split("<<'SERVE'\n")[1]!.split("\nSERVE\n")[0]!;
+    writeFileSync(join(dir, "serve.sh"), serve + "\n", { mode: 0o755 });
+    t3("sleep 600"); // a long-running `t3 serve` that inherits the lock fd
+  });
+  afterEach(() => {
+    for (const g of groups.splice(0)) {
+      for (const p of [g, ...members(g)]) {
+        try {
+          process.kill(-p, "SIGKILL");
+        } catch {
+          // gone
+        }
+      }
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("startServerCommand runs serve.sh and t3 serve in their own process group", () => {
+    const parent = launch(startServerCommand);
+    const pgid = serverGroup();
+    assert.notEqual(pgid, parent, "setsid: not the launching command's group");
+    until(() => members(pgid).some((p) => cmdline(p).includes("sleep 600")));
+    const m = members(pgid);
+    assert.ok(m.some((p) => cmdline(p).includes("serve.sh")), "the supervisor is in the group");
+    assert.ok(m.some((p) => cmdline(p).includes("sleep 600")), "its t3 serve is in the same group");
+    assert.ok(!existsSync(join(dir, "serve.pgid")), "no pidfile is written");
+  });
+
+  it("stops the whole group (supervisor and t3 serve) and leaves a process that only has the file open", () => {
+    launch(startServerCommand);
+    const pgid = serverGroup();
+    const tail = launch(`exec tail -f ${lock}`);
+    until(() => alive(tail));
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^T3BOAT_SERVE_STOPPED$/m);
+    assert.deepEqual(members(pgid), [], "nothing left in the server's group");
+    assert.ok(alive(tail), "tail -f on the lock file was not signalled");
+    assert.ok(!lockHeld(), "lock free");
+  });
+
+  it("also stops a t3 serve the supervisor restarted meanwhile (same group)", () => {
+    t3("sleep 0.2"); // t3 serve keeps exiting: serve.sh restarts it every ~2 s
+    launch(startServerCommand);
+    const pgid = serverGroup();
+    spawnSync("sleep", ["2.5"]); // at least one restart happened
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(members(pgid), []);
+  });
+
+  it("KILLs the group when TERM is ignored", () => {
+    t3("trap '' TERM; while :; do sleep 0.1; done");
+    launch(`trap '' TERM; ${startServerCommand}`);
+    const pgid = serverGroup();
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(members(pgid), []);
+  });
+
+  it("stops the group of an older (pre-setsid) flock holder and leaves a process that only has the file open", () => {
+    const old = launch(`exec 9>${lock}; flock 9; exec sleep 600`); // an old serve.sh, in boat's command group
+    until(() => holderGroups().includes(old));
+    const tail = launch(`exec tail -f ${lock}`);
+    until(() => alive(tail));
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(members(old), []);
+    assert.ok(alive(tail), "a process that only has the file open is not a holder");
+  });
+
+  it("a leftover serve.pgid naming another group (this boot) is ignored: only the live holder's group is stopped", () => {
+    const unrelated = launch("exec sleep 600");
+    until(() => alive(unrelated));
+    writeFileSync(join(dir, "serve.pgid"), `${unrelated} ${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}\n`);
+    launch(startServerCommand);
+    const pgid = serverGroup();
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(members(pgid), []);
+    assert.ok(alive(unrelated), "the pidfile's group was not signalled");
+  });
+
+  it("succeeds as soon as the lock is released during the wait, and fails if it never is", () => {
+    // Holders in our own process group are never signalled (it is the stop command's own group).
+    const self = spawnSync("bash", ["-c", `flock ${lock} sleep 1.2 >/dev/null & sleep 0.3; ${stopServerCommand}`], { env: env(), encoding: "utf8", timeout: 20_000 });
+    assert.equal(self.status, 0, self.stderr);
+    const stuck = spawnSync("bash", ["-c", `flock ${lock} sleep 30 >/dev/null 2>&1 & sleep 0.3; ${stopServerCommand}`], { env: env(), encoding: "utf8", timeout: 20_000 });
+    assert.equal(stuck.status, 1);
+    assert.doesNotMatch(stuck.stdout, /T3BOAT_SERVE_STOPPED/);
+    assert.match(stuck.stderr, /did not stop within 3s/);
+    spawnSync("bash", ["-c", `pkill -f 'flock ${lock} sleep 30'`]);
+  });
+
+  it("does nothing on a machine with no server (cold resume: lock free, port closed)", () => {
+    const unrelated = launch("exec sleep 600");
+    until(() => alive(unrelated));
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^T3BOAT_SERVE_STOPPED$/m);
+    assert.ok(alive(unrelated), "lock free and port closed: nothing is signalled");
   });
 });

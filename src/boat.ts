@@ -10,10 +10,17 @@ export interface BoatSandbox {
   [key: string]: unknown;
 }
 
+/** An exit code boat sent as an integer (a number, or a string of digits). */
+function isIntegerCode(code: unknown): boolean {
+  return (typeof code === "number" && Number.isInteger(code)) || (typeof code === "string" && /^-?\d+$/.test(code));
+}
+
 export interface CommandResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** boat's answer had no integer exit code (missing, null, blank, a boolean...; `exitCode` may then read 0). */
+  exitCodeInvalid?: boolean;
 }
 
 /**
@@ -268,10 +275,12 @@ export class BoatClient {
         (timeoutSeconds + EXEC_TRANSPORT_SLACK_SECONDS) * 1000,
       ),
     );
+    const code = res.exitCode ?? res.result?.exitCode;
     return {
-      exitCode: Number(res.exitCode ?? res.result?.exitCode ?? 0),
+      exitCode: Number(code ?? 0),
       stdout: String(res.stdout ?? res.result?.stdout ?? ""),
       stderr: String(res.stderr ?? res.result?.stderr ?? ""),
+      ...(isIntegerCode(code) ? {} : { exitCodeInvalid: true }),
     };
   }
 
