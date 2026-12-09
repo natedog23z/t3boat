@@ -1427,12 +1427,12 @@ export class SandboxManager {
       // Resume: a warm machine can keep the old t3 serve, which holds boat's now-invalid AI placeholders and the
       // supervisor lock (a new serve.sh would just exit). Stop it first so the new one reads the current ones.
       if (opts.relink) {
-        // Start only on proof that the lock and port are free: an explicit exit 0 and the marker. A missing exit
-        // code (incomplete answer) is a failure: the old supervisor may still hold the lock.
+        // Start only on proof that the lock and port are free: an integer exit 0 and the marker. A missing or
+        // non-integer exit code (incomplete answer) is a failure: the old supervisor may still hold the lock.
         const stop = await this.boat.exec(id, stopServerCommand, 60);
-        const stopped = !stop.exitCodeMissing && stop.exitCode === 0 && stop.stdout.split("\n").some((l) => l.trim() === SERVE_STOPPED_MARKER);
+        const stopped = !stop.exitCodeInvalid && stop.exitCode === 0 && stop.stdout.split("\n").some((l) => l.trim() === SERVE_STOPPED_MARKER);
         if (!stopped) {
-          const why = stop.exitCodeMissing ? "boat returned no exit code" : `exit ${stop.exitCode}`;
+          const why = stop.exitCodeInvalid ? "boat returned no integer exit code" : `exit ${stop.exitCode}`;
           throw new Error(`could not stop the old t3 serve before restarting it (${why}):\n${stop.stdout}${stop.stderr}`);
         }
       }

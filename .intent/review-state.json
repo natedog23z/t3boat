@@ -3,44 +3,44 @@
   "baseline": "b33cc2277a6bb20d1e9e386be5b90ed76ffeca24",
   "items": {
     "skill:skills/orchestrate-boat-sandboxes/SKILL.md": {
-      "fingerprint": "f3accb54cc17cd25bc9723d5c4041fe8dd941e51211bbf8d5b530814577fec2e",
+      "fingerprint": "b6282119741df158d3cd23ec3cb3c9fdc47a8b0f23c2ae91a821e908c0e2db35",
       "snapshot": {
         "skills/orchestrate-boat-sandboxes/SKILL.md": "523ab1c6e6e8be94d4ba5ffa59d29e0dba49870f9dad53094f212861fd90e018",
-        "src/boat.ts": "ab910ee4d7fd4c71a33b7b15a9522ede313497675b2d3f78ea5bcf6dd6fd1fa0",
-        "src/bootstrap.ts": "cf6b473d406625cf7de3b9fa784b1be7371db88b27b4e75d128c92e314bb10a7",
+        "src/boat.ts": "9ce62a6c5513be81a87b96af2b0104c5a2dc7b3a9577e8a6cf4d98e69b530317",
+        "src/bootstrap.ts": "c3b19344e4a8c97656e180d0e6affb56c74571558048bdaecae6c62d59be1769",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
         "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
         "src/index.ts": "f181a4df8d7ecf86b2ecc7b1723a099684e11d21fb9631a7c264c8d21222abf1",
         "src/pacing.ts": "c1fe6174543f23f30f8e049e221b6a095b057f60a0fa2956bc9182e318b8b019",
-        "src/sandboxes.ts": "df065c36c6eeea461fdd192440685ac66d1f3b3debb04ca7d345375e4712b25c"
+        "src/sandboxes.ts": "cc40c617e1f3c6a52b49452a917eccbe7d4dd96dee270d05d5cd9f59ba5c8307"
       },
-      "head": "1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14",
+      "head": "7c33cc9d6cb3002cc815f6320576fe26a9e10253",
       "outcome": "no-change",
-      "reason": "QA fix round 1 for the resume stop step: it signals only the serve.sh flock holder (found via fdinfo lock lines) and its t3 serve child with identity rechecks, requires an explicit exit 0 plus marker (a missing boat exit code is a failure, src/boat.ts exitCodeMissing), and rechecks lock and port after every wait. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
+      "reason": "QA fix round 2: serve.sh now runs under setsid and records its process group (with the boot id) in ~/.t3boat/serve.pgid; the resume stop step TERMs then KILLs that group (or, on a VM without the pidfile, the group of the flock holder), replacing the per-PID matching; any non-integer exit code blocks the restart. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
       "evidence": [
-        "Changed: src/boat.ts, src/bootstrap.ts, src/sandboxes.ts at 1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14"
+        "Changed: src/boat.ts, src/bootstrap.ts, src/sandboxes.ts at 7c33cc9d6cb3002cc815f6320576fe26a9e10253"
       ]
     },
     "planning:skills/_artifacts": {
-      "fingerprint": "e274c6d3adb5fc40048496f4819cf9f6c46e22b43d1be5ff0d49a030c248c46e",
+      "fingerprint": "3ff8166858ea95320ada6d8353441fc1e72227f1bcf3bf5728e881202cdac689",
       "snapshot": {
         "skills/_artifacts/domain_map.yaml": "baaaecb7b7a97d3690cfd8ce968dc16100c6d4bbf3d54190cfa9f589d1544518",
         "skills/_artifacts/skill_spec.md": "81393b41fe0623edc46d97f0c355a5e39dae8c86f415624b631d56593e87bf09",
         "skills/_artifacts/skill_tree.yaml": "656907ca90b12262d523052331e94f4169b29ea619b6c83aeb91edd387a5532b",
         "skills/orchestrate-boat-sandboxes/SKILL.md": "523ab1c6e6e8be94d4ba5ffa59d29e0dba49870f9dad53094f212861fd90e018",
-        "src/boat.ts": "ab910ee4d7fd4c71a33b7b15a9522ede313497675b2d3f78ea5bcf6dd6fd1fa0",
-        "src/bootstrap.ts": "cf6b473d406625cf7de3b9fa784b1be7371db88b27b4e75d128c92e314bb10a7",
+        "src/boat.ts": "9ce62a6c5513be81a87b96af2b0104c5a2dc7b3a9577e8a6cf4d98e69b530317",
+        "src/bootstrap.ts": "c3b19344e4a8c97656e180d0e6affb56c74571558048bdaecae6c62d59be1769",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
         "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
         "src/index.ts": "f181a4df8d7ecf86b2ecc7b1723a099684e11d21fb9631a7c264c8d21222abf1",
         "src/pacing.ts": "c1fe6174543f23f30f8e049e221b6a095b057f60a0fa2956bc9182e318b8b019",
-        "src/sandboxes.ts": "df065c36c6eeea461fdd192440685ac66d1f3b3debb04ca7d345375e4712b25c"
+        "src/sandboxes.ts": "cc40c617e1f3c6a52b49452a917eccbe7d4dd96dee270d05d5cd9f59ba5c8307"
       },
-      "head": "1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14",
+      "head": "7c33cc9d6cb3002cc815f6320576fe26a9e10253",
       "outcome": "no-change",
-      "reason": "QA fix round 1 for the resume stop step: it signals only the serve.sh flock holder (found via fdinfo lock lines) and its t3 serve child with identity rechecks, requires an explicit exit 0 plus marker (a missing boat exit code is a failure, src/boat.ts exitCodeMissing), and rechecks lock and port after every wait. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
+      "reason": "QA fix round 2: serve.sh now runs under setsid and records its process group (with the boot id) in ~/.t3boat/serve.pgid; the resume stop step TERMs then KILLs that group (or, on a VM without the pidfile, the group of the flock holder), replacing the per-PID matching; any non-integer exit code blocks the restart. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
       "evidence": [
-        "Changed: src/boat.ts, src/bootstrap.ts, src/sandboxes.ts at 1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14"
+        "Changed: src/boat.ts, src/bootstrap.ts, src/sandboxes.ts at 7c33cc9d6cb3002cc815f6320576fe26a9e10253"
       ]
     },
     "source:.gitignore": {
@@ -224,15 +224,15 @@
       ]
     },
     "source:test/golden-boot.test.ts": {
-      "fingerprint": "2e2da5855a753f5d492838154fa5b4256d45d6387791ee2b4cfacbf84712be24",
+      "fingerprint": "455a656989339778a24ab72f307e2233859ab8ee2b28f918982edc78750aabac",
       "snapshot": {
-        "test/golden-boot.test.ts": "85ecbce909f3de7b8afa1ffa19ff4eaa20fcd536c149f1e94ff0471bd19c658a"
+        "test/golden-boot.test.ts": "d185c34e6fd51e18b7e65ecbc6484768b6045b1f32da652df148d41076dd491e"
       },
-      "head": "1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14",
+      "head": "7c33cc9d6cb3002cc815f6320576fe26a9e10253",
       "outcome": "no-change",
-      "reason": "QA fix round 1 for the resume stop step: it signals only the serve.sh flock holder (found via fdinfo lock lines) and its t3 serve child with identity rechecks, requires an explicit exit 0 plus marker (a missing boat exit code is a failure, src/boat.ts exitCodeMissing), and rechecks lock and port after every wait. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
+      "reason": "QA fix round 2: serve.sh now runs under setsid and records its process group (with the boot id) in ~/.t3boat/serve.pgid; the resume stop step TERMs then KILLs that group (or, on a VM without the pidfile, the group of the flock holder), replacing the per-PID matching; any non-integer exit code blocks the restart. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
       "evidence": [
-        "Changed: test/golden-boot.test.ts at 1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14"
+        "Changed: test/golden-boot.test.ts at 7c33cc9d6cb3002cc815f6320576fe26a9e10253"
       ]
     },
     "source:test/guards.test.ts": {

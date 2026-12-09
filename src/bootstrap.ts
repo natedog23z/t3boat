@@ -60,6 +60,9 @@ cat > "$HOME/.t3boat/serve.sh" <<'SERVE'
 # One supervisor per VM: a second start exits at once.
 exec 9>"$HOME/.t3boat/serve.lock"
 flock -n 9 || exit 0
+# Started under setsid: this script and every t3 serve it runs share one process group. Record it (with this
+# boot's id) so a resume can stop the whole group.
+echo "$(ps -o pgid= -p $$ | tr -d ' ') $(cat /proc/sys/kernel/random/boot_id)" > "$HOME/.t3boat/serve.pgid"
 export PATH="$HOME/.local/bin:$HOME/.t3boat/node/bin:$PATH"
 [ -f "$HOME/.t3boat/env" ] && set -a && . "$HOME/.t3boat/env" && set +a
 while true; do
@@ -73,62 +76,49 @@ log "install done"
 `;
 
 /** Run as a boat *detached* command: boat keeps it alive (sync commands reap their children). */
-export const startServerCommand = `bash "$HOME/.t3boat/serve.sh"`;
+export const startServerCommand = `setsid bash "$HOME/.t3boat/serve.sh"`;
 
 /** Line `stopServerCommand` prints once the old server is gone. */
 export const SERVE_STOPPED_MARKER = "T3BOAT_SERVE_STOPPED";
 
 /**
- * Stops a running serve.sh supervisor and its `t3 serve` before a resume starts the server again. boat gives a
+ * Stops the old serve.sh supervisor and its `t3 serve` before a resume starts the server again. boat gives a
  * resumed sandbox new AI placeholder credentials and invalidates the old ones; a resume within boat's warm window
  * keeps the old processes alive, and a new serve.sh would exit on the held lock, leaving a `t3 serve` whose agents
  * get 401s.
  *
- * Targets only a process that holds the serve.lock flock, and only when it is the serve.sh supervisor, plus its
- * direct `t3 serve` child. A holder is found by the `lock: ... FLOCK` line in /proc/<pid>/fdinfo of its fd to
- * serve.lock: the kernel shows it only on the locked open file description, so a process that merely has the file
- * open (e.g. `tail -f`) is never signalled. (/proc/locks cannot be used: serve.sh takes the lock through a
- * short-lived `flock` child, so the lock's pid reads 0 and the kernel omits it there.) Each target's identity (pid, start time, command line) is recorded once and re-checked right before
- * every signal, so a reused pid is never hit. TERM first, KILL after a third of the limit. Prints the marker and
- * exits 0 only when the lock can be taken and the port is closed (rechecked after every wait, the last included);
- * exits 1 after `T3BOAT_SERVE_STOP_SECONDS` (default 30). Nothing to do on a cold resume.
+ * Nothing to do when the lock is free and the port closed (a cold resume: a stale pidfile is never used). Else it
+ * stops the supervisor's process group: the one in serve.pgid when it was written on this boot, otherwise (a VM
+ * from before serve.pgid) the group of each process that holds the flock (a `lock:` line in its fdinfo for
+ * serve.lock; merely having the file open does not count). TERM, then KILL to the group after a third of the limit.
+ * Prints the marker and exits 0 only once the lock can be taken and the port is closed (checked after every wait,
+ * the last included); exits 1 after `T3BOAT_SERVE_STOP_SECONDS` (default 30).
  */
-export const stopServerCommand = `L="$HOME/.t3boat/serve.lock"
+export const stopServerCommand = `D="$HOME/.t3boat"; L="$D/serve.lock"
 limit="\${T3BOAT_SERVE_STOP_SECONDS:-30}"
-started() { [ -r "/proc/$1/stat" ] && sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f20; }
-cmdline() { tr '\\0' ' ' < "/proc/$1/cmdline" 2>/dev/null; }
-is_sup() { case "$(cmdline "$1")" in "bash $HOME/.t3boat/serve.sh "|*"/bash $HOME/.t3boat/serve.sh ") return 0;; esac; return 1; }
-is_srv() { case "$(cmdline "$1")" in *"/t3 serve --host 0.0.0.0 --port ${T3_PORT} "*) return 0;; esac; return 1; }
-owner() {
+free() { flock -n "$L" true 2>/dev/null && ! (exec 3<>/dev/tcp/127.0.0.1/${T3_PORT}) 2>/dev/null; }
+if free; then echo "${SERVE_STOPPED_MARKER}"; exit 0; fi
+me="$(ps -o pgid= -p $$ | tr -d ' ')"
+G=""
+read -r g b 2>/dev/null < "$D/serve.pgid"
+if [ "$b" = "$(cat /proc/sys/kernel/random/boot_id)" ]; then G="$g"
+else
   for f in /proc/[0-9]*/fd/*; do
     [ "$(readlink "$f" 2>/dev/null)" = "$L" ] || continue
     p="\${f#/proc/}"; p="\${p%%/*}"
-    grep -qs '^lock:.*FLOCK' "/proc/$p/fdinfo/\${f##*/}" && echo "$p"
-  done | sort -u
-}
-free() { flock -n "$L" true 2>/dev/null && ! (exec 3<>/dev/tcp/127.0.0.1/${T3_PORT}) 2>/dev/null; }
-T=""
-for p in $(owner); do
-  is_sup "$p" || continue
-  T="$T $p:$(started "$p"):sup"
-  for c in $(pgrep -P "$p" 2>/dev/null); do is_srv "$c" && T="$T $c:$(started "$c"):srv"; done
-done
-sig() {
-  for t in $T; do
-    p="\${t%%:*}"; r="\${t#*:}"; s="\${r%%:*}"; k="\${r#*:}"
-    [ -n "$s" ] && [ "$(started "$p")" = "$s" ] && "is_$k" "$p" && kill "-$1" "$p" 2>/dev/null
+    grep -qs '^lock:.*FLOCK' "/proc/$p/fdinfo/\${f##*/}" && G="$G $(ps -o pgid= -p "$p" | tr -d ' ')"
   done
-  return 0
-}
-sig TERM
+fi
+groups() { for x in $G; do case "$x" in ''|*[!0-9]*|0|1|"$me") ;; *) echo "$x" ;; esac; done | sort -u; }
+for x in $(groups); do kill -TERM -- "-$x" 2>/dev/null; done
 end=$((SECONDS + limit)); esc=$((SECONDS + limit / 3)); killed=""
 while :; do
   if free; then echo "${SERVE_STOPPED_MARKER}"; exit 0; fi
   [ "$SECONDS" -ge "$end" ] && break
-  if [ -z "$killed" ] && [ "$SECONDS" -ge "$esc" ]; then sig KILL; killed=1; fi
+  if [ -z "$killed" ] && [ "$SECONDS" -ge "$esc" ]; then for x in $(groups); do kill -KILL -- "-$x" 2>/dev/null; done; killed=1; fi
   sleep 0.5
 done
-echo "t3boat: the old t3 serve did not stop within \${limit}s (lock owner: $(owner | tr '\\n' ' '))" >&2
+echo "t3boat: the old t3 serve did not stop within \${limit}s (groups: $(groups | tr '\\n' ' '))" >&2
 exit 1`;
 
 export const healthCommand = `curl -fsS -m 5 http://127.0.0.1:${T3_PORT}/.well-known/t3/environment`;
