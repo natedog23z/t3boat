@@ -3,44 +3,44 @@
   "baseline": "b33cc2277a6bb20d1e9e386be5b90ed76ffeca24",
   "items": {
     "skill:skills/orchestrate-boat-sandboxes/SKILL.md": {
-      "fingerprint": "47e3a559aeeac92c52068860ebe943d77c308fd104be8a742cf9094a4be7c83a",
+      "fingerprint": "f3accb54cc17cd25bc9723d5c4041fe8dd941e51211bbf8d5b530814577fec2e",
       "snapshot": {
         "skills/orchestrate-boat-sandboxes/SKILL.md": "523ab1c6e6e8be94d4ba5ffa59d29e0dba49870f9dad53094f212861fd90e018",
-        "src/boat.ts": "6a8ad59329e3120dc30b8542ac8bb14a31196118aa685919f32bf8c3d5da867f",
-        "src/bootstrap.ts": "38a51e141f09d39b12cb6cac296d269126819f257eae598470d5ff0023fe09ec",
+        "src/boat.ts": "ab910ee4d7fd4c71a33b7b15a9522ede313497675b2d3f78ea5bcf6dd6fd1fa0",
+        "src/bootstrap.ts": "cf6b473d406625cf7de3b9fa784b1be7371db88b27b4e75d128c92e314bb10a7",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
         "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
         "src/index.ts": "f181a4df8d7ecf86b2ecc7b1723a099684e11d21fb9631a7c264c8d21222abf1",
         "src/pacing.ts": "c1fe6174543f23f30f8e049e221b6a095b057f60a0fa2956bc9182e318b8b019",
-        "src/sandboxes.ts": "6e6e80022d9e616081dec9bcff752b47d74dcd44296c885ae0070a60819927a7"
+        "src/sandboxes.ts": "df065c36c6eeea461fdd192440685ac66d1f3b3debb04ca7d345375e4712b25c"
       },
-      "head": "901d0ca6017cac96673a9aba57be37e179931ed2",
+      "head": "1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14",
       "outcome": "no-change",
-      "reason": "Resume now stops the old serve.sh/t3 serve before restarting it (src/bootstrap.ts stopServerCommand, src/sandboxes.ts t3Init). The skill already states that boat_sandbox_resume restarts the T3 server and re-links; tool inputs, outputs and the agent workflow are unchanged, so no guidance changes.",
+      "reason": "QA fix round 1 for the resume stop step: it signals only the serve.sh flock holder (found via fdinfo lock lines) and its t3 serve child with identity rechecks, requires an explicit exit 0 plus marker (a missing boat exit code is a failure, src/boat.ts exitCodeMissing), and rechecks lock and port after every wait. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
       "evidence": [
-        "Changed: src/bootstrap.ts, src/sandboxes.ts at 901d0ca6017cac96673a9aba57be37e179931ed2"
+        "Changed: src/boat.ts, src/bootstrap.ts, src/sandboxes.ts at 1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14"
       ]
     },
     "planning:skills/_artifacts": {
-      "fingerprint": "b2092b1e8beff90ec0d0a5299132b3e9dd5ddea7e7de928262231560c38ac208",
+      "fingerprint": "e274c6d3adb5fc40048496f4819cf9f6c46e22b43d1be5ff0d49a030c248c46e",
       "snapshot": {
         "skills/_artifacts/domain_map.yaml": "baaaecb7b7a97d3690cfd8ce968dc16100c6d4bbf3d54190cfa9f589d1544518",
         "skills/_artifacts/skill_spec.md": "81393b41fe0623edc46d97f0c355a5e39dae8c86f415624b631d56593e87bf09",
         "skills/_artifacts/skill_tree.yaml": "656907ca90b12262d523052331e94f4169b29ea619b6c83aeb91edd387a5532b",
         "skills/orchestrate-boat-sandboxes/SKILL.md": "523ab1c6e6e8be94d4ba5ffa59d29e0dba49870f9dad53094f212861fd90e018",
-        "src/boat.ts": "6a8ad59329e3120dc30b8542ac8bb14a31196118aa685919f32bf8c3d5da867f",
-        "src/bootstrap.ts": "38a51e141f09d39b12cb6cac296d269126819f257eae598470d5ff0023fe09ec",
+        "src/boat.ts": "ab910ee4d7fd4c71a33b7b15a9522ede313497675b2d3f78ea5bcf6dd6fd1fa0",
+        "src/bootstrap.ts": "cf6b473d406625cf7de3b9fa784b1be7371db88b27b4e75d128c92e314bb10a7",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
         "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
         "src/index.ts": "f181a4df8d7ecf86b2ecc7b1723a099684e11d21fb9631a7c264c8d21222abf1",
         "src/pacing.ts": "c1fe6174543f23f30f8e049e221b6a095b057f60a0fa2956bc9182e318b8b019",
-        "src/sandboxes.ts": "6e6e80022d9e616081dec9bcff752b47d74dcd44296c885ae0070a60819927a7"
+        "src/sandboxes.ts": "df065c36c6eeea461fdd192440685ac66d1f3b3debb04ca7d345375e4712b25c"
       },
-      "head": "901d0ca6017cac96673a9aba57be37e179931ed2",
+      "head": "1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14",
       "outcome": "no-change",
-      "reason": "Resume now stops the old serve.sh/t3 serve before restarting it (src/bootstrap.ts stopServerCommand, src/sandboxes.ts t3Init). The skill already states that boat_sandbox_resume restarts the T3 server and re-links; tool inputs, outputs and the agent workflow are unchanged, so no guidance changes.",
+      "reason": "QA fix round 1 for the resume stop step: it signals only the serve.sh flock holder (found via fdinfo lock lines) and its t3 serve child with identity rechecks, requires an explicit exit 0 plus marker (a missing boat exit code is a failure, src/boat.ts exitCodeMissing), and rechecks lock and port after every wait. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
       "evidence": [
-        "Changed: src/bootstrap.ts, src/sandboxes.ts at 901d0ca6017cac96673a9aba57be37e179931ed2"
+        "Changed: src/boat.ts, src/bootstrap.ts, src/sandboxes.ts at 1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14"
       ]
     },
     "source:.gitignore": {
@@ -224,15 +224,15 @@
       ]
     },
     "source:test/golden-boot.test.ts": {
-      "fingerprint": "ca33643bb7e3da8c62733417d13176386342e010bb2df39dd8a698c915fa581e",
+      "fingerprint": "2e2da5855a753f5d492838154fa5b4256d45d6387791ee2b4cfacbf84712be24",
       "snapshot": {
-        "test/golden-boot.test.ts": "a9e36a4534f163e082672b36db28434be20c463be17be0734e9146510857970d"
+        "test/golden-boot.test.ts": "85ecbce909f3de7b8afa1ffa19ff4eaa20fcd536c149f1e94ff0471bd19c658a"
       },
-      "head": "901d0ca6017cac96673a9aba57be37e179931ed2",
+      "head": "1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14",
       "outcome": "no-change",
-      "reason": "Resume now stops the old serve.sh/t3 serve before restarting it (src/bootstrap.ts stopServerCommand, src/sandboxes.ts t3Init). The skill already states that boat_sandbox_resume restarts the T3 server and re-links; tool inputs, outputs and the agent workflow are unchanged, so no guidance changes.",
+      "reason": "QA fix round 1 for the resume stop step: it signals only the serve.sh flock holder (found via fdinfo lock lines) and its t3 serve child with identity rechecks, requires an explicit exit 0 plus marker (a missing boat exit code is a failure, src/boat.ts exitCodeMissing), and rechecks lock and port after every wait. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
       "evidence": [
-        "Changed: test/golden-boot.test.ts at 901d0ca6017cac96673a9aba57be37e179931ed2"
+        "Changed: test/golden-boot.test.ts at 1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14"
       ]
     },
     "source:test/guards.test.ts": {
@@ -248,15 +248,15 @@
       ]
     },
     "source:test/helpers/fake-boat.ts": {
-      "fingerprint": "b0aa1cd53c429ca2cab613c48e7582a75147f56bf6a6781e31faa5cc0e0661c6",
+      "fingerprint": "e9afedbe1b675cfd7dd39a6f008f2177085e251bc6d450fe53cb60f2c3758982",
       "snapshot": {
-        "test/helpers/fake-boat.ts": "adba4a5ed344c1253150324ea8b03b6ba01bce69c8aa911a11583a1c713bcbb6"
+        "test/helpers/fake-boat.ts": "7c191478c09747fd4c4f24683cf4867bed59cae7d0fa36bdc7b4fd95bb0a76a9"
       },
-      "head": "901d0ca6017cac96673a9aba57be37e179931ed2",
+      "head": "1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14",
       "outcome": "no-change",
-      "reason": "Resume now stops the old serve.sh/t3 serve before restarting it (src/bootstrap.ts stopServerCommand, src/sandboxes.ts t3Init). The skill already states that boat_sandbox_resume restarts the T3 server and re-links; tool inputs, outputs and the agent workflow are unchanged, so no guidance changes.",
+      "reason": "QA fix round 1 for the resume stop step: it signals only the serve.sh flock holder (found via fdinfo lock lines) and its t3 serve child with identity rechecks, requires an explicit exit 0 plus marker (a missing boat exit code is a failure, src/boat.ts exitCodeMissing), and rechecks lock and port after every wait. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
       "evidence": [
-        "Changed: test/helpers/fake-boat.ts at 901d0ca6017cac96673a9aba57be37e179931ed2"
+        "Changed: test/helpers/fake-boat.ts at 1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14"
       ]
     },
     "source:test/helpers/round4.ts": {

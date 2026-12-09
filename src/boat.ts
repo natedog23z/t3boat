@@ -14,6 +14,8 @@ export interface CommandResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** boat's answer had no exit code (`exitCode` then reads 0). Callers that must not assume success check it. */
+  exitCodeMissing?: boolean;
 }
 
 /**
@@ -268,10 +270,12 @@ export class BoatClient {
         (timeoutSeconds + EXEC_TRANSPORT_SLACK_SECONDS) * 1000,
       ),
     );
+    const code = res.exitCode ?? res.result?.exitCode;
     return {
-      exitCode: Number(res.exitCode ?? res.result?.exitCode ?? 0),
+      exitCode: Number(code ?? 0),
       stdout: String(res.stdout ?? res.result?.stdout ?? ""),
       stderr: String(res.stderr ?? res.result?.stderr ?? ""),
+      ...(code === undefined || code === null ? { exitCodeMissing: true } : {}),
     };
   }
 

@@ -1,7 +1,7 @@
 // Golden boot: bake, snapshot boot, cold fallback, staleness, pruning, timing and resume, all against the
 // in-process boat fake (no network). Also the fetch-first checkout on real local git repos.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import {
   bakeScrubCommand,
   depsInstallCommand,
   healthCommand,
+  installScript,
   lockfileCommand,
   parseHeadSha,
   parseLockfile,
@@ -1221,26 +1222,37 @@ describe("resume", () => {
     });
   }
 
-  it("a stop that cannot free the lock fails the resume without starting a second server", async () => {
-    const { boat, m } = setup();
-    const s = await m.create({ name: "a" });
-    await park(m, boat, s);
-    boat.serveStopExitCode = 1;
-    const from = boat.calls.length;
-    await assert.rejects(m.resume(s.sandboxId), /could not stop the old t3 serve/);
-    assert.deepEqual(serveSequence(boat, from), ["stop"]);
-    assert.match(m.find(s.sandboxId)!.error ?? "", /resume failed: could not stop the old t3 serve/);
-  });
+  // Only proof that the lock and port are free (explicit exit 0 and the marker) lets the new server start.
+  const unproven: [string, { exitCode: number; stdout: string; stderr: string; exitCodeMissing?: boolean }, RegExp][] = [
+    ["a stop that cannot free the lock (exit 1)", { exitCode: 1, stdout: "", stderr: "did not stop\n" }, /exit 1/],
+    ["an answer without an exit code", { exitCode: 0, stdout: "T3BOAT_SERVE_STOPPED\n", stderr: "", exitCodeMissing: true }, /no exit code/],
+    ["exit 0 without the marker (incomplete output)", { exitCode: 0, stdout: "", stderr: "" }, /exit 0/],
+  ];
+  for (const [label, result, why] of unproven) {
+    it(`${label} fails the resume without starting a second server`, async () => {
+      const { boat, m } = setup();
+      const s = await m.create({ name: "a" });
+      await park(m, boat, s);
+      boat.serveStopResult = result;
+      const from = boat.calls.length;
+      const err = await m.resume(s.sandboxId).then(
+        () => assert.fail("resume should fail"),
+        (e: Error) => e,
+      );
+      assert.match(err.message, /could not stop the old t3 serve/);
+      assert.match(err.message, why);
+      assert.deepEqual(serveSequence(boat, from), ["stop"]);
+      assert.match(m.find(s.sandboxId)!.error ?? "", /resume failed: could not stop the old t3 serve/);
+    });
+  }
 
-  it("the stop command signals the serve.lock holders, then waits for the lock and the port", () => {
-    assert.match(stopServerCommand, /serve\.lock/);
-    assert.match(stopServerCommand, /kill -TERM \$h/);
-    assert.match(stopServerCommand, /kill -KILL \$h/);
+  it("the stop command parses (bash -n) and gates on the lock and the port", () => {
+    assert.match(stopServerCommand, /flock -n "\$L" true/);
     assert.match(stopServerCommand, new RegExp(`/dev/tcp/127\\.0\\.0\\.1/${T3_PORT}`));
-    assert.match(stopServerCommand, /T3BOAT_SERVE_STOPPED/);
     const r = spawnSync("bash", ["-n", "-c", stopServerCommand]);
     assert.equal(r.status, 0, String(r.stderr));
   });
+
 
   it("refuses a sandbox whose delete is decided (CAS: the GC's decision wins)", async () => {
     const { boat, m } = setup();
@@ -1505,5 +1517,100 @@ describe("command builders", () => {
       mkdirSync(empty);
       assert.equal(parseLockfile(spawnSync("bash", ["-c", lockfileCommand(empty)], { encoding: "utf8" }).stdout), null);
     });
+  });
+});
+
+// The stop command on a real kernel: the real serve.sh supervisor (from installScript) with a stand-in `t3` that
+// does not listen. Needs Linux (/proc fdinfo, flock, pgrep) and a free port 3773; skipped elsewhere.
+describe("stopServerCommand on Linux", { skip: !existsSync("/proc/self/fdinfo") && "needs Linux /proc" }, () => {
+  const alive = (pid: number) => {
+    try {
+      return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+    } catch {
+      return false;
+    }
+  };
+  const until = (cond: () => boolean, ms = 10_000) => {
+    const end = Date.now() + ms;
+    while (!cond()) {
+      if (Date.now() > end) throw new Error("timed out waiting");
+      spawnSync("sleep", ["0.1"]);
+    }
+  };
+  let home: string;
+  let lock: string;
+  const spawned: number[] = [];
+  const env = () => ({ HOME: home, PATH: process.env.PATH ?? "/usr/bin:/bin", T3BOAT_SERVE_STOP_SECONDS: "3" });
+  const start = (cmd: string, args: string[]) => {
+    const c = spawn(cmd, args, { env: env(), detached: true, stdio: "ignore" });
+    c.unref();
+    spawned.push(c.pid!);
+    return c.pid!;
+  };
+  const stop = () => spawnSync("bash", ["-c", stopServerCommand], { env: env(), encoding: "utf8", timeout: 20_000 });
+  const lockHeld = () => spawnSync("flock", ["-n", lock, "true"]).status !== 0;
+  const childT3 = (sup: number) =>
+    Number(spawnSync("pgrep", ["-P", String(sup)], { encoding: "utf8" }).stdout.trim().split("\n")[0] || 0);
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "t3boat-stop-"));
+    lock = join(home, ".t3boat", "serve.lock");
+    mkdirSync(join(home, ".t3boat"), { recursive: true });
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    const serve = installScript.split("<<'SERVE'\n")[1]!.split("\nSERVE\n")[0]!;
+    writeFileSync(join(home, ".t3boat", "serve.sh"), serve + "\n", { mode: 0o755 });
+    // Stand-in for `t3 serve`: same command line shape, inherits the lock fd like the real one, never listens.
+    writeFileSync(join(home, ".local", "bin", "t3"), "#!/usr/bin/env bash\ntrap 'kill $! 2>/dev/null; exit 0' TERM\nsleep 600 & wait\n", {
+      mode: 0o755,
+    });
+  });
+  afterEach(() => {
+    for (const p of spawned.splice(0)) {
+      try {
+        process.kill(-p, "SIGKILL");
+      } catch {
+        // gone
+      }
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("stops the flock owner (serve.sh) and its t3 serve, and leaves a process that only has the file open", () => {
+    const sup = start("bash", [join(home, ".t3boat", "serve.sh")]);
+    until(() => lockHeld() && childT3(sup) > 0);
+    const t3 = childT3(sup);
+    const tail = start("tail", ["-f", lock]); // has serve.lock open, does not hold the flock
+    until(() => alive(tail));
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^T3BOAT_SERVE_STOPPED$/m);
+    assert.ok(!alive(sup), "supervisor stopped");
+    assert.ok(!alive(t3), "t3 serve stopped");
+    assert.ok(alive(tail), "tail -f on the lock file was not signalled");
+    assert.ok(!lockHeld(), "lock free");
+  });
+
+  it("never signals a lock owner that is not serve.sh: it waits, then fails without starting anything", () => {
+    const other = start("flock", [lock, "sleep", "600"]);
+    until(lockHeld);
+    const r = stop();
+    assert.equal(r.status, 1);
+    assert.doesNotMatch(r.stdout, /T3BOAT_SERVE_STOPPED/);
+    assert.match(r.stderr, /did not stop within 3s/);
+    assert.ok(alive(other), "the unrelated lock owner was not signalled");
+  });
+
+  it("succeeds as soon as the lock is released during the wait", () => {
+    start("flock", [lock, "sleep", "1.2"]);
+    until(lockHeld);
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^T3BOAT_SERVE_STOPPED$/m);
+  });
+
+  it("does nothing on a machine with no server (cold resume)", () => {
+    const r = stop();
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^T3BOAT_SERVE_STOPPED$/m);
   });
 });

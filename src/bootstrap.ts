@@ -82,22 +82,54 @@ export const SERVE_STOPPED_MARKER = "T3BOAT_SERVE_STOPPED";
  * Stops a running serve.sh supervisor and its `t3 serve` before a resume starts the server again. boat gives a
  * resumed sandbox new AI placeholder credentials and invalidates the old ones; a resume within boat's warm window
  * keeps the old processes alive, and a new serve.sh would exit on the held lock, leaving a `t3 serve` whose agents
- * get 401s. Signals every process holding serve.lock (the supervisor, `t3 serve` and children that inherited the
- * lock fd), escalates to KILL after ~10 s, and exits 0 once the lock is free and the port closed (1 after ~30 s).
- * A no-op when nothing runs (a cold resume).
+ * get 401s.
+ *
+ * Targets only a process that holds the serve.lock flock, and only when it is the serve.sh supervisor, plus its
+ * direct `t3 serve` child. A holder is found by the `lock: ... FLOCK` line in /proc/<pid>/fdinfo of its fd to
+ * serve.lock: the kernel shows it only on the locked open file description, so a process that merely has the file
+ * open (e.g. `tail -f`) is never signalled. (/proc/locks cannot be used: serve.sh takes the lock through a
+ * short-lived `flock` child, so the lock's pid reads 0 and the kernel omits it there.) Each target's identity (pid, start time, command line) is recorded once and re-checked right before
+ * every signal, so a reused pid is never hit. TERM first, KILL after a third of the limit. Prints the marker and
+ * exits 0 only when the lock can be taken and the port is closed (rechecked after every wait, the last included);
+ * exits 1 after `T3BOAT_SERVE_STOP_SECONDS` (default 30). Nothing to do on a cold resume.
  */
-export const stopServerCommand = [
-  `L="$HOME/.t3boat/serve.lock";`,
-  `holders() { for f in /proc/[0-9]*/fd/*; do [ "$(readlink "$f" 2>/dev/null)" = "$L" ] || continue; p="\${f#/proc/}"; p="\${p%%/*}"; [ "$p" != "$$" ] && echo "$p"; done | sort -u; };`,
-  `listening() { (exec 3<>/dev/tcp/127.0.0.1/${T3_PORT}) 2>/dev/null; };`,
-  `for i in $(seq 1 60); do`,
-  `  h="$(holders)";`,
-  `  if [ -z "$h" ] && ! listening; then echo "${SERVE_STOPPED_MARKER}"; exit 0; fi;`,
-  `  if [ -n "$h" ]; then if [ "$i" -gt 20 ]; then kill -KILL $h 2>/dev/null; else kill -TERM $h 2>/dev/null; fi; fi;`,
-  `  sleep 0.5;`,
-  `done;`,
-  `echo "t3boat: the old t3 serve did not stop (lock holders: $(holders | tr '\\n' ' '))" >&2; exit 1`,
-].join(" ");
+export const stopServerCommand = `L="$HOME/.t3boat/serve.lock"
+limit="\${T3BOAT_SERVE_STOP_SECONDS:-30}"
+started() { [ -r "/proc/$1/stat" ] && sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f20; }
+cmdline() { tr '\\0' ' ' < "/proc/$1/cmdline" 2>/dev/null; }
+is_sup() { case "$(cmdline "$1")" in "bash $HOME/.t3boat/serve.sh "|*"/bash $HOME/.t3boat/serve.sh ") return 0;; esac; return 1; }
+is_srv() { case "$(cmdline "$1")" in *"/t3 serve --host 0.0.0.0 --port ${T3_PORT} "*) return 0;; esac; return 1; }
+owner() {
+  for f in /proc/[0-9]*/fd/*; do
+    [ "$(readlink "$f" 2>/dev/null)" = "$L" ] || continue
+    p="\${f#/proc/}"; p="\${p%%/*}"
+    grep -qs '^lock:.*FLOCK' "/proc/$p/fdinfo/\${f##*/}" && echo "$p"
+  done | sort -u
+}
+free() { flock -n "$L" true 2>/dev/null && ! (exec 3<>/dev/tcp/127.0.0.1/${T3_PORT}) 2>/dev/null; }
+T=""
+for p in $(owner); do
+  is_sup "$p" || continue
+  T="$T $p:$(started "$p"):sup"
+  for c in $(pgrep -P "$p" 2>/dev/null); do is_srv "$c" && T="$T $c:$(started "$c"):srv"; done
+done
+sig() {
+  for t in $T; do
+    p="\${t%%:*}"; r="\${t#*:}"; s="\${r%%:*}"; k="\${r#*:}"
+    [ -n "$s" ] && [ "$(started "$p")" = "$s" ] && "is_$k" "$p" && kill "-$1" "$p" 2>/dev/null
+  done
+  return 0
+}
+sig TERM
+end=$((SECONDS + limit)); esc=$((SECONDS + limit / 3)); killed=""
+while :; do
+  if free; then echo "${SERVE_STOPPED_MARKER}"; exit 0; fi
+  [ "$SECONDS" -ge "$end" ] && break
+  if [ -z "$killed" ] && [ "$SECONDS" -ge "$esc" ]; then sig KILL; killed=1; fi
+  sleep 0.5
+done
+echo "t3boat: the old t3 serve did not stop within \${limit}s (lock owner: $(owner | tr '\\n' ' '))" >&2
+exit 1`;
 
 export const healthCommand = `curl -fsS -m 5 http://127.0.0.1:${T3_PORT}/.well-known/t3/environment`;
 
