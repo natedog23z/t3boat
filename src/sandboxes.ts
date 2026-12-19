@@ -303,7 +303,7 @@ export type BoatApi = Pick<
 >;
 
 /** The local T3 operations the manager uses. */
-export type LocalT3Api = Pick<LocalT3, "cli" | "home" | "linkedEnvironmentsEnabled" | "version" | "link" | "unlink" | "list">;
+export type LocalT3Api = Pick<LocalT3, "cli" | "home" | "checkLinks" | "version" | "link" | "unlink" | "list">;
 
 export interface ManagerOptions {
   t3?: LocalT3Api;
@@ -986,12 +986,9 @@ export class SandboxManager {
   }
 
   async preflight(): Promise<void> {
-    if (!this.skipLink && !this.t3.linkedEnvironmentsEnabled()) {
-      throw new Error(
-        `Linked environments are off in ${this.t3.home}/userdata/settings.json. ` +
-          `Turn on the Linked environments beta in T3 Code settings ("linkedEnvironmentsEnabled": true) and retry.`,
-      );
-    }
+    if (this.skipLink) return;
+    const result = await this.t3.checkLinks();
+    if ("problem" in result) throw new Error(result.problem);
   }
 
   async create(opts: CreateOptions, report: Progress = () => {}): Promise<ManagedSandbox> {

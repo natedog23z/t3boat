@@ -58,7 +58,7 @@ export interface DoctorBoat {
 export interface DoctorDeps {
   /** undefined when BOAT_API_KEY is not set. */
   boat: DoctorBoat | undefined;
-  t3: Pick<LocalT3Api, "cli" | "home" | "version" | "linkedEnvironmentsEnabled" | "list">;
+  t3: Pick<LocalT3Api, "cli" | "home" | "version" | "checkLinks">;
   env: NodeJS.ProcessEnv;
   /** Treat unknown checks as failures. Default: T3BOAT_DOCTOR_STRICT=1. */
   strict?: boolean;
@@ -154,8 +154,9 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 
   // 4. Local T3 Code: CLI, version, linked environments.
   const skipLink = env.T3BOAT_SKIP_LINK === "1";
+  let v: string | undefined;
   try {
-    const v = await deps.t3.version();
+    v = await deps.t3.version();
     add({ name: "t3Cli", status: "ok", detail: `t3 ${v} at ${deps.t3.cli}` });
   } catch (e) {
     add({
@@ -165,22 +166,12 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
       fix: "Install T3 Code (https://t3.codes) or set T3BOAT_T3_CLI to its `t3` binary.",
     });
   }
-  const linked = deps.t3.linkedEnvironmentsEnabled();
-  add(
-    linked
-      ? { name: "linkedEnvironments", status: "ok", detail: `linked environments are on in ${deps.t3.home}` }
-      : {
-          name: "linkedEnvironments",
-          status: skipLink ? "info" : "fail",
-          detail: `linked environments are off in ${deps.t3.home}/userdata/settings.json${skipLink ? " (T3BOAT_SKIP_LINK=1)" : ""}`,
-          fix: 'Turn on the Linked environments beta in T3 Code settings ("linkedEnvironmentsEnabled": true).',
-        },
-  );
-  try {
-    const links = await deps.t3.list();
-    add({ name: "t3Links", status: "info", detail: `${links.length} linked environment(s)` });
-  } catch (e) {
-    add({ name: "t3Links", status: "info", detail: "could not list linked environments (`t3 environment list` failed)" });
+  const links = v ? await deps.t3.checkLinks(v) : { problem: "Cannot verify the local T3 version." };
+  if ("problem" in links) {
+    add({ name: "linkedEnvironments", status: skipLink ? "info" : "fail", detail: links.problem });
+  } else {
+    add({ name: "linkedEnvironments", status: "ok", detail: `T3 peer links available in ${deps.t3.home}` });
+    add({ name: "t3Links", status: "info", detail: `${links.count} linked environment(s)` });
   }
 
   // 5. Effective limits & owner allowlist.
