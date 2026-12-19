@@ -44,6 +44,30 @@ export function secretArgs(args: string[]): string[] {
   return out;
 }
 
+// T3 0.1.16 has no JSON mode for policy show. Accept only a recognized,
+// synchronized policy report. Never include raw policy or CLI output in errors.
+function peerPolicyProblem(output: string): string | null {
+  const report = output.trim().replaceAll("\r\n", "\n");
+  const unknown = "Cannot verify the running T3 link policy. Check t3 policy show for this T3 home.";
+  const match = report.match(/^The running server \(pid \d+, started [^)]+\) (.+)$/m);
+  if (!match || !report.endsWith(match[0])) return unknown;
+  if (report.startsWith("No managed policy on this machine.") &&
+      match[1] === "runs without a policy, as installed.") return null;
+  if (!report.startsWith("Managed by ") || match[1] !== "loaded this policy.") return unknown;
+  const body = report.slice(0, match.index).trimEnd();
+  const limits = body.split("\nLimits:\n");
+  if (limits.length === 1 && !/limits:|linkedEnvironments/i.test(body)) return null;
+  if (limits.length !== 2) return unknown;
+  try {
+    const data = JSON.parse(limits[1]);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return unknown;
+    if (data.linkedEnvironments === false) return "Managed T3 policy prohibits linked environments.";
+    return data.linkedEnvironments === undefined || data.linkedEnvironments === true ? null : unknown;
+  } catch {
+    return unknown;
+  }
+}
+
 export class LocalT3 {
   readonly cli: string;
   readonly home: string;
@@ -82,13 +106,32 @@ export class LocalT3 {
     return m[1];
   }
 
-  /** Peer links are gated by the `linkedEnvironmentsEnabled` setting on both sides. */
-  linkedEnvironmentsEnabled(): boolean {
+  /** Check the same CLI and T3 home that will create the link, before any rental. */
+  async checkLinks(version?: string): Promise<{ count: number } | { problem: string }> {
+    const v = version ?? await this.version().catch(() => "");
+    if (!/^\d+\.\d+\.\d+$/.test(v)) return { problem: "Cannot verify the local T3 version." };
+    const [major, minor, patch] = v.split(".").map(Number);
+    if (major === 0 && (minor === 0 || (minor === 1 && patch < 16))) {
+      const path = join(this.home, "userdata", "settings.json");
+      try {
+        const settings = JSON.parse(readFileSync(path, "utf8"));
+        if (settings?.linkedEnvironmentsEnabled !== true) {
+          return { problem: `T3 ${v} requires Linked environments in Settings → Labs (${path}).` };
+        }
+      } catch {
+        return { problem: `Cannot read valid legacy T3 settings at ${path}.` };
+      }
+    } else {
+      // 0.1.16 retired the user flag. An empty list is normal before the first rental
+      // and does not establish permission. Check the running server's policy separately.
+      const policy = await this.t3(["policy", "show"], 15_000).catch(() => "");
+      const problem = peerPolicyProblem(policy);
+      if (problem) return { problem };
+    }
     try {
-      const settings = JSON.parse(readFileSync(join(this.home, "userdata", "settings.json"), "utf8"));
-      return settings.linkedEnvironmentsEnabled === true;
+      return { count: (await this.list()).length };
     } catch {
-      return false;
+      return { problem: "Cannot read T3 peer links. Check t3 environment list --json." };
     }
   }
 
@@ -107,8 +150,9 @@ export class LocalT3 {
 
   async list(): Promise<LinkedEnvironment[]> {
     const out = await this.t3(["environment", "list", "--json"]);
-    const parsed = JSON.parse(out || "[]");
-    const rows: any[] = Array.isArray(parsed) ? parsed : (parsed.links ?? parsed.environments ?? []);
+    const parsed = JSON.parse(out);
+    const rows: any[] = Array.isArray(parsed) ? parsed : (parsed?.links ?? parsed?.environments);
+    if (!Array.isArray(rows)) throw new Error("Unexpected T3 environment list response");
     return rows.map((r) => ({ ...r, environmentId: r.environmentId ?? r.id }));
   }
 

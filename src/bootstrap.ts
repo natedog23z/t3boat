@@ -45,13 +45,13 @@ npm_install() { npm install -g --prefix "$HOME/.local" --no-fund --no-audit "$@"
 command -v claude >/dev/null || { log "installing claude"; npm_install @anthropic-ai/claude-code; }
 command -v codex >/dev/null || { log "installing codex"; npm_install @openai/codex || log "codex install failed (continuing)"; }
 
-# 4. Server settings: peer links must be enabled on this side too.
-mkdir -p "${T3_HOME}/userdata"
-settings="${T3_HOME}/userdata/settings.json"
-if [ -s "$settings" ] && command -v jq >/dev/null; then
-  jq '.linkedEnvironmentsEnabled = true' "$settings" > "$settings.tmp" && mv "$settings.tmp" "$settings"
-else
-  echo '{"linkedEnvironmentsEnabled":true}' > "$settings"
+# 4. Only older peers require the Labs flag. Leave modern settings untouched.
+if ! ver_ge "$(t3 --version | sed -n 's/^t3 v//p')" "0.1.16"; then
+  mkdir -p "${T3_HOME}/userdata"
+  settings="${T3_HOME}/userdata/settings.json"
+  node -e 'const fs = require("node:fs"), path = process.argv[1];
+    const settings = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, "utf8")) : {};
+    fs.writeFileSync(path, JSON.stringify({...settings, linkedEnvironmentsEnabled: true}));' "$settings"
 fi
 
 # 5. Supervisor: restarts t3 serve if it exits; credentials come from the boat env.

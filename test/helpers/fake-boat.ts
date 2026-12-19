@@ -347,8 +347,8 @@ export class FakeT3 implements LocalT3Api {
   readonly home = "/nonexistent/fake-t3-home";
   readonly links: string[] = [];
   readonly unlinks: string[] = [];
-  linkedEnvironmentsEnabled() {
-    return true;
+  async checkLinks(): Promise<{ count: number } | { problem: string }> {
+    return { count: this.links.length };
   }
   async version() {
     return "0.0.0-test";

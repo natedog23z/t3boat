@@ -139,7 +139,7 @@ describe("runDoctor", () => {
         ping: async () => {},
         proxy: async () => Promise.reject(new BoatError(500, "internal", `account ${email} is suspended: contact billing`, false)),
       }),
-      t3: { ...new FakeT3(), cli: "fake-t3", home: "/x", linkedEnvironmentsEnabled: () => true, version: async () => Promise.reject(new Error(`t3 crashed for ${email}`)), list: async () => Promise.reject(new Error(`list failed ${email}`)) },
+      t3: { ...new FakeT3(), cli: "fake-t3", home: "/x", checkLinks: async () => ({ count: 0 }), version: async () => Promise.reject(new Error(`t3 crashed for ${email}`)) },
       env: { T3BOAT_MAX_SIZE: `huge-${email}` },
     });
     const all = JSON.stringify(r) + formatDoctor(r);

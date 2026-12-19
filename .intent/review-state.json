@@ -3,44 +3,48 @@
   "baseline": "b33cc2277a6bb20d1e9e386be5b90ed76ffeca24",
   "items": {
     "skill:skills/orchestrate-boat-sandboxes/SKILL.md": {
-      "fingerprint": "7beffe8ccfc7b9969e4177ac9c3acf7452464b6239d7498163b7f1589579d174",
+      "fingerprint": "8aed7bb93e7c38169c33f917b26aa3549383d16c5e98249ed134bdf5b1862047",
       "snapshot": {
         "skills/orchestrate-boat-sandboxes/SKILL.md": "523ab1c6e6e8be94d4ba5ffa59d29e0dba49870f9dad53094f212861fd90e018",
         "src/boat.ts": "9ce62a6c5513be81a87b96af2b0104c5a2dc7b3a9577e8a6cf4d98e69b530317",
-        "src/bootstrap.ts": "cb6b6e38b7ad472af7634c663c5ffd8d033d1ef647b863e3543e258b52a9a1c3",
+        "src/bootstrap.ts": "a96234d87697582c21bb8d891849a7628936b297c946b23761ece40adf86abca",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
         "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
         "src/index.ts": "f181a4df8d7ecf86b2ecc7b1723a099684e11d21fb9631a7c264c8d21222abf1",
         "src/pacing.ts": "c1fe6174543f23f30f8e049e221b6a095b057f60a0fa2956bc9182e318b8b019",
-        "src/sandboxes.ts": "cc40c617e1f3c6a52b49452a917eccbe7d4dd96dee270d05d5cd9f59ba5c8307"
+        "src/sandboxes.ts": "7a6116a78362dda5e7076f8dbddf1c112bb00b29dd89f1651a51f18c4bb05527"
       },
-      "head": "1f30cad2e53e2810e884ac4c2b3907cde51fd903",
+      "head": "90eda6b47bd9c6653dab2e2793aecbea83dc7fcf",
       "outcome": "no-change",
-      "reason": "PR #23 cleanup: drop the serve.pgid/boot_id pidfile (serve.sh is back to main unchanged). serve.sh still starts under setsid; the resume stop step finds the live flock holders of serve.lock in /proc, TERMs their process groups, re-queries and KILLs the groups after a third of the limit, and succeeds only once the lock is free and the port closed. This removes a same-boot stale-pidfile case that signalled the wrong group and timed out. Tool inputs, outputs and the agent workflow are unchanged; the skill says only that resume restarts the T3 server, which stays accurate.",
+      "reason": "Operator-only peer link detection changed. The orchestration task, create inputs, linking lifecycle, delegation and cleanup requirements remain the same. The skill spec keeps host diagnostics in the README.",
       "evidence": [
-        "Changed: src/bootstrap.ts on top of 1f30cad2e53e2810e884ac4c2b3907cde51fd903"
+        "skills/_artifacts/skill_spec.md (operator scope), domain_map.yaml and skill_tree.yaml match the unchanged orchestration API.",
+        "README.md documents the version boundary. src/t3local.ts, src/doctor.ts and src/sandboxes.ts share the check. Typecheck and all 744 tests passed including test/peer-links.test.ts.",
+        "T3 0.1.16 live cold boot, linked Opus 5.5 High task and independent rerun passed 5 tests. Destroyed with zero remaining links or sandboxes. No fresh-consumer skill study."
       ]
     },
     "planning:skills/_artifacts": {
-      "fingerprint": "e9937553309ce88aacd2ee4d90b7de6e33493c3d5d182b32f20872f2e6cf361c",
+      "fingerprint": "bf243b9e636367f0a4530d3f6264252ef63923a5fbdf2b2ef629abfd2cb330ef",
       "snapshot": {
         "skills/_artifacts/domain_map.yaml": "baaaecb7b7a97d3690cfd8ce968dc16100c6d4bbf3d54190cfa9f589d1544518",
         "skills/_artifacts/skill_spec.md": "81393b41fe0623edc46d97f0c355a5e39dae8c86f415624b631d56593e87bf09",
         "skills/_artifacts/skill_tree.yaml": "656907ca90b12262d523052331e94f4169b29ea619b6c83aeb91edd387a5532b",
         "skills/orchestrate-boat-sandboxes/SKILL.md": "523ab1c6e6e8be94d4ba5ffa59d29e0dba49870f9dad53094f212861fd90e018",
         "src/boat.ts": "9ce62a6c5513be81a87b96af2b0104c5a2dc7b3a9577e8a6cf4d98e69b530317",
-        "src/bootstrap.ts": "cb6b6e38b7ad472af7634c663c5ffd8d033d1ef647b863e3543e258b52a9a1c3",
+        "src/bootstrap.ts": "a96234d87697582c21bb8d891849a7628936b297c946b23761ece40adf86abca",
         "src/golden.ts": "6a1195d3e224e9c1b7e43b2d50550aab5b04f0034615fe0df92c6a5dcdde8d5b",
         "src/guards.ts": "e112b029c68fca4eef53b626f02147b58618d2bc5a52acbd5e8f8e759e6b65af",
         "src/index.ts": "f181a4df8d7ecf86b2ecc7b1723a099684e11d21fb9631a7c264c8d21222abf1",
         "src/pacing.ts": "c1fe6174543f23f30f8e049e221b6a095b057f60a0fa2956bc9182e318b8b019",
-        "src/sandboxes.ts": "cc40c617e1f3c6a52b49452a917eccbe7d4dd96dee270d05d5cd9f59ba5c8307"
+        "src/sandboxes.ts": "7a6116a78362dda5e7076f8dbddf1c112bb00b29dd89f1651a51f18c4bb05527"
       },
-      "head": "1f30cad2e53e2810e884ac4c2b3907cde51fd903",
+      "head": "90eda6b47bd9c6653dab2e2793aecbea83dc7fcf",
       "outcome": "no-change",
-      "reason": "PR #23 cleanup: drop the serve.pgid/boot_id pidfile (serve.sh is back to main unchanged). serve.sh still starts under setsid; the resume stop step finds the live flock holders of serve.lock in /proc, TERMs their process groups, re-queries and KILLs the groups after a third of the limit, and succeeds only once the lock is free and the port closed. This removes a same-boot stale-pidfile case that signalled the wrong group and timed out. Tool inputs, outputs and the agent workflow are unchanged; the skill says only that resume restarts the T3 server, which stays accurate.",
+      "reason": "Operator-only peer link detection changed. The orchestration task, create inputs, linking lifecycle, delegation and cleanup requirements remain the same. The skill spec keeps host diagnostics in the README.",
       "evidence": [
-        "Changed: src/bootstrap.ts on top of 1f30cad2e53e2810e884ac4c2b3907cde51fd903"
+        "skills/_artifacts/skill_spec.md (operator scope), domain_map.yaml and skill_tree.yaml match the unchanged orchestration API.",
+        "README.md documents the version boundary. src/t3local.ts, src/doctor.ts and src/sandboxes.ts share the check. Typecheck and all 744 tests passed including test/peer-links.test.ts.",
+        "T3 0.1.16 live cold boot, linked Opus 5.5 High task and independent rerun passed 5 tests. Destroyed with zero remaining links or sandboxes. No fresh-consumer skill study."
       ]
     },
     "source:.gitignore": {
@@ -80,15 +84,17 @@
       ]
     },
     "source:README.md": {
-      "fingerprint": "4276fb151233bb19e5dce5b7ea34d3bdffc3102805cf5c6ff9c1ee8cd3f2e0e9",
+      "fingerprint": "65d1323b58a898123d6d4df36c8783c9714870d4a2f7a767fd3128538f84eb62",
       "snapshot": {
-        "README.md": "8c2fe1b283d9be4c8a4fa35192f7fafd46e5f9d149675e2e53740cf6a16cd81e"
+        "README.md": "40437cfb9c7ce71a44f0ff812741c8ef7ca741d00771fe827004d40ba0b28155"
       },
-      "head": "6da7a891a3c3dd758c148957c5dd6cab780fee57",
+      "head": "90eda6b47bd9c6653dab2e2793aecbea83dc7fcf",
       "outcome": "updated",
-      "reason": "README documents boat_sandbox_park (tools table, lifecycle diagram, Park section, CLI), the fail-fast Boat limit rule (Boat limits section, start pacing bullet, env table, known limits) and the assumed 429/stop shapes; the skill carries the agent-facing subset.",
+      "reason": "Updated operator guidance for the retired Labs setting and live policy checks on modern T3.",
       "evidence": [
-        "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed"
+        "skills/_artifacts/skill_spec.md (operator scope), domain_map.yaml and skill_tree.yaml match the unchanged orchestration API.",
+        "README.md documents the version boundary. src/t3local.ts, src/doctor.ts and src/sandboxes.ts share the check. Typecheck and all 744 tests passed including test/peer-links.test.ts.",
+        "T3 0.1.16 live cold boot, linked Opus 5.5 High task and independent rerun passed 5 tests. Destroyed with zero remaining links or sandboxes. No fresh-consumer skill study."
       ]
     },
     "source:src/boat.ts": {
@@ -116,15 +122,17 @@
       ]
     },
     "source:src/doctor.ts": {
-      "fingerprint": "76c2d8ccb200345b3cc1aade1ba2f5addd04f889685e164101ff5e318c6b90f6",
+      "fingerprint": "75ef707a68abe3fa9f1f3c5433562592050af8bdbb42b14905b7984ffdbf2647",
       "snapshot": {
-        "src/doctor.ts": "1a616166dee60a504035a48f3ff7cd97bf37d0e6b661fa49b33816e7a4f190ed"
+        "src/doctor.ts": "fc9cda22e4230952ffc1d23956f89aac405cd17f319c5e3b97790de278d81c05"
       },
-      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
-      "outcome": "updated",
-      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
+      "head": "90eda6b47bd9c6653dab2e2793aecbea83dc7fcf",
+      "outcome": "no-change",
+      "reason": "Operator-only peer link detection changed. The orchestration task, create inputs, linking lifecycle, delegation and cleanup requirements remain the same. The skill spec keeps host diagnostics in the README.",
       "evidence": [
-        "Changed: src/doctor.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
+        "skills/_artifacts/skill_spec.md (operator scope), domain_map.yaml and skill_tree.yaml match the unchanged orchestration API.",
+        "README.md documents the version boundary. src/t3local.ts, src/doctor.ts and src/sandboxes.ts share the check. Typecheck and all 744 tests passed including test/peer-links.test.ts.",
+        "T3 0.1.16 live cold boot, linked Opus 5.5 High task and independent rerun passed 5 tests. Destroyed with zero remaining links or sandboxes. No fresh-consumer skill study."
       ]
     },
     "source:src/redact.ts": {
@@ -152,15 +160,17 @@
       ]
     },
     "source:src/t3local.ts": {
-      "fingerprint": "4fcb29c7b2d066de89b770bbfc51d04efe1f6a8610ac419270465b4707fb8eef",
+      "fingerprint": "6dc8f718dd2ae5fb1fc115435130cb9dd65a3ab10f9c1a8dbf09f31b5e510ab5",
       "snapshot": {
-        "src/t3local.ts": "12fb3440f0be612d91d5049f02f6fbe84c20e9bbf63d73adc65c6fa43417176b"
+        "src/t3local.ts": "65fcaf69c3a28945afdd7ba3c12cbb78ed7039e1e11cdd72ddfa8c506e23dda3"
       },
-      "head": "f179dc0a3f2b86216ec6fa8b7072a81fbd03f98d",
-      "outcome": "out-of-scope",
-      "reason": "Local T3 CLI linking used by the server; internal.",
+      "head": "90eda6b47bd9c6653dab2e2793aecbea83dc7fcf",
+      "outcome": "no-change",
+      "reason": "Operator-only peer link detection changed. The orchestration task, create inputs, linking lifecycle, delegation and cleanup requirements remain the same. The skill spec keeps host diagnostics in the README.",
       "evidence": [
-        "Read at main f179dc0 while rewriting the skill; recorded in skill_spec.md Decisions (operator setup stays out of the skill)."
+        "skills/_artifacts/skill_spec.md (operator scope), domain_map.yaml and skill_tree.yaml match the unchanged orchestration API.",
+        "README.md documents the version boundary. src/t3local.ts, src/doctor.ts and src/sandboxes.ts share the check. Typecheck and all 744 tests passed including test/peer-links.test.ts.",
+        "T3 0.1.16 live cold boot, linked Opus 5.5 High task and independent rerun passed 5 tests. Destroyed with zero remaining links or sandboxes. No fresh-consumer skill study."
       ]
     },
     "source:test/auth-hardening.test.ts": {
@@ -212,15 +222,17 @@
       ]
     },
     "source:test/doctor.test.ts": {
-      "fingerprint": "dea1f6187ed15f5ea3de3ee49a28a9c9cfecda9618dda5de5a534ee9be95aea9",
+      "fingerprint": "1762f27beaae87353b8d881785168a2df308c9bb58c2792545427b6f318112ee",
       "snapshot": {
-        "test/doctor.test.ts": "3018da72b11165d19f7ba38f1df7478a27c7333a32908359e78ddb29a61885c5"
+        "test/doctor.test.ts": "e01e3b2bf28bd557ab1b601b249811934b2e24cba01e541c7660bd4b621bb427"
       },
-      "head": "db8daee2cda5ccc903b1c9dc19e54663f797c84c",
-      "outcome": "updated",
-      "reason": "Updated SKILL.md owner allowlist guidance (T3BOAT_ALLOWED_OWNERS required, no default); RE2-safe ref JSON Schema preserves runtime isValidRef behavior",
+      "head": "90eda6b47bd9c6653dab2e2793aecbea83dc7fcf",
+      "outcome": "no-change",
+      "reason": "Operator-only peer link detection changed. The orchestration task, create inputs, linking lifecycle, delegation and cleanup requirements remain the same. The skill spec keeps host diagnostics in the README.",
       "evidence": [
-        "Changed: test/doctor.test.ts at db8daee2cda5ccc903b1c9dc19e54663f797c84c"
+        "skills/_artifacts/skill_spec.md (operator scope), domain_map.yaml and skill_tree.yaml match the unchanged orchestration API.",
+        "README.md documents the version boundary. src/t3local.ts, src/doctor.ts and src/sandboxes.ts share the check. Typecheck and all 744 tests passed including test/peer-links.test.ts.",
+        "T3 0.1.16 live cold boot, linked Opus 5.5 High task and independent rerun passed 5 tests. Destroyed with zero remaining links or sandboxes. No fresh-consumer skill study."
       ]
     },
     "source:test/golden-boot.test.ts": {
@@ -248,15 +260,17 @@
       ]
     },
     "source:test/helpers/fake-boat.ts": {
-      "fingerprint": "e9afedbe1b675cfd7dd39a6f008f2177085e251bc6d450fe53cb60f2c3758982",
+      "fingerprint": "acec99a28757ac83fc69b0c45c53031fe8e6f73caad5ae9a50c7dbce2c97470c",
       "snapshot": {
-        "test/helpers/fake-boat.ts": "7c191478c09747fd4c4f24683cf4867bed59cae7d0fa36bdc7b4fd95bb0a76a9"
+        "test/helpers/fake-boat.ts": "a1e30892e76f95550072744e753e5f485059c9c6527b0f6dffa49d5d2b0f6084"
       },
-      "head": "1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14",
+      "head": "90eda6b47bd9c6653dab2e2793aecbea83dc7fcf",
       "outcome": "no-change",
-      "reason": "QA fix round 1 for the resume stop step: it signals only the serve.sh flock holder (found via fdinfo lock lines) and its t3 serve child with identity rechecks, requires an explicit exit 0 plus marker (a missing boat exit code is a failure, src/boat.ts exitCodeMissing), and rechecks lock and port after every wait. Tool inputs, outputs and the agent workflow are unchanged; the skill's statement that resume restarts the T3 server stays accurate.",
+      "reason": "Operator-only peer link detection changed. The orchestration task, create inputs, linking lifecycle, delegation and cleanup requirements remain the same. The skill spec keeps host diagnostics in the README.",
       "evidence": [
-        "Changed: test/helpers/fake-boat.ts at 1a8842803bf4f21f8f47b5346aeb19a4a4d6aa14"
+        "skills/_artifacts/skill_spec.md (operator scope), domain_map.yaml and skill_tree.yaml match the unchanged orchestration API.",
+        "README.md documents the version boundary. src/t3local.ts, src/doctor.ts and src/sandboxes.ts share the check. Typecheck and all 744 tests passed including test/peer-links.test.ts.",
+        "T3 0.1.16 live cold boot, linked Opus 5.5 High task and independent rerun passed 5 tests. Destroyed with zero remaining links or sandboxes. No fresh-consumer skill study."
       ]
     },
     "source:test/helpers/round4.ts": {
@@ -377,6 +391,20 @@
       "reason": "New tests (evidence for the skill update): fail-fast create/resume under 5 s with nextStartAt, concurrency refusal, single wait and retry, no third attempt, pacer cap, real-client single request, park, refused stop, park then resume re-links, CLI park.",
       "evidence": [
         "npm run typecheck, npm run build, npm test (726 pass, 0 fail) at 6da7a89; intent validate skills: 1 skill passed"
+      ]
+    },
+    "source:test/peer-links.test.ts": {
+      "fingerprint": "0d7e37906409ea3c76686072bb991dd24c27e9c33102868abe835d08bd2a287e",
+      "snapshot": {
+        "test/peer-links.test.ts": "99b4463588e922eb3c755d8b2ffa23d9ff393fd3110b6598c14da15710496360"
+      },
+      "head": "90eda6b47bd9c6653dab2e2793aecbea83dc7fcf",
+      "outcome": "no-change",
+      "reason": "Operator-only peer link detection changed. The orchestration task, create inputs, linking lifecycle, delegation and cleanup requirements remain the same. The skill spec keeps host diagnostics in the README.",
+      "evidence": [
+        "skills/_artifacts/skill_spec.md (operator scope), domain_map.yaml and skill_tree.yaml match the unchanged orchestration API.",
+        "README.md documents the version boundary. src/t3local.ts, src/doctor.ts and src/sandboxes.ts share the check. Typecheck and all 744 tests passed including test/peer-links.test.ts.",
+        "T3 0.1.16 live cold boot, linked Opus 5.5 High task and independent rerun passed 5 tests. Destroyed with zero remaining links or sandboxes. No fresh-consumer skill study."
       ]
     }
   }
